@@ -328,6 +328,17 @@ if(INFERENCE_BUILD_RUNTIME)
         target_compile_options(inference_generate PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
+    if(INFERENCE_BUILD_TESTS)
+        # Separate-process smoke testing for the packaged HTTP server.
+        add_executable(inference_fake_daemon tests/fake_inference_daemon.cpp)
+        target_compile_features(inference_fake_daemon PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(inference_fake_daemon PRIVATE /W4 /permissive- /EHsc)
+        else()
+            target_compile_options(inference_fake_daemon PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+    endif()
+
     install(TARGETS inference_daemon inference_generate
         RUNTIME DESTINATION bin
     )

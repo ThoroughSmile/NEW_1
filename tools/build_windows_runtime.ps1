@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9._-]{1,80}$')]
-    [string]$Version = "0.1.0-preview.3",
+    [string]$Version = "0.1.0-preview.4",
     [string]$OutputDirectory = "",
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
@@ -121,6 +121,19 @@ foreach ($Name in @("inference_daemon.exe", "inference_server.exe")) {
 }
 
 Invoke-Checked (Join-Path $PackageDirectory "bin\inference_server.exe") @("--help") $PackageDirectory
+
+$FakeDaemon = @(
+    (Join-Path $BuildDirectory "Release\inference_fake_daemon.exe"),
+    (Join-Path $BuildDirectory "inference_fake_daemon.exe")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $FakeDaemon) {
+    throw "The compiled fake daemon for the packaged-server acceptance test was not found."
+}
+Invoke-Checked $Python @(
+    (Join-Path $RepositoryRoot "tests\test_packaged_server.py"),
+    "--server-executable", (Join-Path $PackageDirectory "bin\inference_server.exe"),
+    "--daemon-executable", $FakeDaemon
+) $RepositoryRoot
 
 Write-Host ""
 Write-Host "Windows inference runtime package created and verified:" -ForegroundColor Green
