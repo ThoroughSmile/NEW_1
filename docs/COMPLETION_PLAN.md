@@ -13,11 +13,18 @@ The 4K initial context is an engineering starting point, not a model limitation.
 
 ## Gate 1 — model file ingestion
 
-- [ ] Read GGUF v2/v3 headers, metadata, arrays, tensor descriptors, alignment and data offsets.
-- [ ] Validate all lengths, dimensions, offsets and integer arithmetic before allocating or reading tensor data.
-- [ ] Support the exact scalar and quantized tensor encodings needed by the target GGUF.
-- [ ] Load the tokenizer vocabulary, merges, token scores/types, special token IDs and chat template from GGUF metadata.
-- [ ] Produce an auditable model manifest listing architecture, dimensions, tensor names/types/shapes, quantization and tokenizer metadata.
+Completed in the initial parser/inspection milestone:
+
+- [x] Read GGUF v2/v3 headers, scalar metadata, typed arrays, tensor descriptors, alignment and data offsets.
+- [x] Apply bounded reads and checked dimension/offset/byte-size arithmetic; validate known storage layouts and overlapping tensor ranges. Unknown types remain explicit and prevent a full-validation result.
+- [x] Add a standalone `inference_model_inspect` command that reports architecture settings, tokenizer counts/special IDs, tensor shapes, storage-type totals and validation status.
+- [x] Add focused parser tests for metadata arrays, known type sizes, overflow, alignment, out-of-file ranges, overlaps and unknown types.
+
+Remaining before Gate 1 exits:
+
+- [ ] Run the inspector against the actual Qwen3.5-0.8B Q4_K_M file and confirm every tensor type used by that file is supported.
+- [ ] Decode and validate the tokenizer vocabulary, merges, token scores/types, special token IDs and chat template into a runtime-ready tokenizer object.
+- [ ] Produce a complete, machine-readable manifest covering all model dimensions, tensor names/types/shapes, per-tensor byte sizes and tokenizer metadata.
 
 Exit: load the target GGUF and validate every required tensor range and metadata field without invoking a third-party inference runtime.
 

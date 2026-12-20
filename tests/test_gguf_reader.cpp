@@ -74,7 +74,7 @@ void write_fixture(const std::filesystem::path& path,
 
     write_string(output, "general.architecture");
     write_little_endian(output, std::uint32_t{8});
-    write_string(output, "qwen3_5");
+    write_string(output, "qwen35");
 
     write_string(output, "tokenizer.ggml.tokens");
     write_little_endian(output, std::uint32_t{9});
@@ -106,7 +106,7 @@ void test_reads_header_metadata_arrays_and_tensor_info() {
         require(file.metadata_count == 3 && file.metadata.size() == 3,
                 "metadata count and values are read");
         require(file.alignment == 64, "declared alignment is applied");
-        require(file.get_string("general.architecture") == "qwen3_5",
+        require(file.get_string("general.architecture") == "qwen35",
                 "architecture metadata is available");
         require(file.get_unsigned("general.alignment") == 64,
                 "unsigned metadata is available");
