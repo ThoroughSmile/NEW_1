@@ -35,6 +35,9 @@ def main() -> int:
     parser.add_argument("--version", default="0.1.0-preview.1")
     args = parser.parse_args()
 
+    if not args.version or any(character in args.version for character in ("/", "\\", "\0")):
+        raise SystemExit("Version must be a non-empty filename-safe value.")
+
     repository = Path(__file__).resolve().parents[1]
     build_dir = args.build_dir.resolve()
     output_dir = args.output_dir.resolve()
@@ -51,26 +54,30 @@ def main() -> int:
 
     extension = ".exe" if system == "windows" else ""
     daemon_name = "inference_daemon" + extension
-    candidates = [
+    daemon_candidates = [
         build_dir / daemon_name,
         build_dir / "Release" / daemon_name,
     ]
-    daemon_source = next((path for path in candidates if path.is_file()), None)
+    daemon_source = next((path for path in daemon_candidates if path.is_file()), None)
     if daemon_source is None:
         raise SystemExit("inference_daemon was not found. Build with INFERENCE_BUILD_RUNTIME=ON first.")
 
-    with tempfile.TemporaryDirectory(prefix="inference-runtime-package-") as temporary:
-        root = Path(temporary)
-        binary_dir = root / "bin"
-        binary_dir.mkdir(parents=True)
-        daemon_target = binary_dir / daemon_name
-        shutil.copy2(daemon_source, daemon_target)
-        if system != "windows":
-            daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
+    package_root = output_dir / f"package-{system}-{architecture}-{args.version}"
+    if package_root.exists():
+        shutil.rmtree(package_root)
+    binary_dir = package_root / "bin"
+    binary_dir.mkdir(parents=True)
 
-        pyinstaller_work = root / "pyinstaller-work"
-        pyinstaller_dist = root / "pyinstaller-dist"
-        pyinstaller_spec = root / "pyinstaller-spec"
+    daemon_target = binary_dir / daemon_name
+    shutil.copy2(daemon_source, daemon_target)
+    if system != "windows":
+        daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
+
+    with tempfile.TemporaryDirectory(prefix="inference-server-build-") as temporary:
+        scratch = Path(temporary)
+        pyinstaller_work = scratch / "work"
+        pyinstaller_dist = scratch / "dist"
+        pyinstaller_spec = scratch / "spec"
         run([
             sys.executable, "-m", "PyInstaller",
             "--onefile", "--clean", "--noconfirm", "--console",
@@ -89,47 +96,55 @@ def main() -> int:
         if system != "windows":
             server_target.chmod(server_target.stat().st_mode | 0o111)
 
-        (root / "PACKAGE_README.txt").write_text(
-            "Custom Inference Engine runtime package\n"
-            f"Version: {args.version}\n"
-            "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
-            "Workspace imports this package through Settings > Manage Inference.\n",
-            encoding="utf-8",
-        )
+    (package_root / "PACKAGE_README.txt").write_text(
+        "Custom Inference Engine runtime package\n"
+        f"Version: {args.version}\n"
+        f"Platform: {system}-{architecture}\n"
+        "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
+        "In Workspace, open Settings > Manage Inference and import this extracted folder.\n",
+        encoding="utf-8",
+    )
 
-        files = {}
-        for path in sorted(binary_dir.iterdir()):
-            if not path.is_file():
-                raise SystemExit(f"Unexpected package entry: {path}")
-            files[path.name] = {
-                "size": path.stat().st_size,
-                "sha256": sha256_file(path),
-            }
-        manifest = {
-            "format_version": 1,
-            "engine": "custom-inference-engine",
-            "version": args.version,
-            "platform": f"{system}-{architecture}",
-            "backend": "cpu",
-            "model": "qwen3.5-0.8b",
-            "max_context": 4096,
-            "files": files,
+    files = {}
+    for path in sorted(binary_dir.iterdir()):
+        if not path.is_file():
+            raise SystemExit(f"Unexpected package entry: {path}")
+        files[path.name] = {
+            "size": path.stat().st_size,
+            "sha256": sha256_file(path),
         }
-        (root / "runtime-manifest.json").write_text(
-            json.dumps(manifest, indent=2) + "\n",
-            encoding="utf-8",
-        )
 
-        archive_name = f"inference-runtime-{system}-{architecture}-{args.version}.zip"
-        archive_path = output_dir / archive_name
-        temporary_archive = archive_path.with_suffix(".zip.pending")
-        with zipfile.ZipFile(temporary_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-            for path in sorted(root.rglob("*")):
-                if path.is_file():
-                    archive.write(path, path.relative_to(root).as_posix())
-        os.replace(temporary_archive, archive_path)
+    manifest = {
+        "format_version": 1,
+        "engine": "custom-inference-engine",
+        "version": args.version,
+        "platform": f"{system}-{architecture}",
+        "backend": "cpu",
+        "model": "qwen3.5-0.8b",
+        "max_context": 4096,
+        "files": files,
+    }
+    (package_root / "runtime-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
-    print(f"Created runtime package: {archive_path}")
+    archive_name = f"inference-runtime-{system}-{architecture}-{args.version}.zip"
+    archive_path = output_dir / archive_name
+    temporary_archive = archive_path.with_suffix(".zip.pending")
+    with zipfile.ZipFile(
+        temporary_archive,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=6,
+    ) as archive:
+        for path in sorted(package_root.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(package_root).as_posix())
+    os.replace(temporary_archive, archive_path)
+
+    print(f"Created extracted runtime package: {package_root}")
+    print(f"Created portable archive: {archive_path}")
     return 0
 
 

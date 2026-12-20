@@ -45,7 +45,7 @@ python -m pip install pyinstaller
 python tools/package_runtime.py --build-dir build --output-dir dist --version 0.1.0-preview.1
 ```
 
-The ZIP contains the native daemon, a self-contained HTTP server executable, and `runtime-manifest.json` with SHA-256 hashes. The package workflow builds Windows x64 and Linux x64 artifacts.
+The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. The package workflow publishes the extracted folder directly as an artifact, so Workspace only needs one extraction step.
 
 ## Documentation
 

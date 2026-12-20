@@ -3,8 +3,18 @@ name: Native runtime package
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "runtime-v*"
+    branches: [main]
+    paths:
+      - ".github/workflows/package.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "include/**"
+      - "src/**"
+      - "shaders/**"
+      - "tools/inference_daemon.cpp"
+      - "tools/inference_server.py"
+      - "tools/package_runtime.py"
+      - "tests/**"
 
 permissions:
   contents: read
@@ -37,10 +47,16 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Assemble runtime package
-        run: python tools/package_runtime.py --build-dir build --output-dir dist --version 0.1.0-preview.1
-      - name: Upload runtime package
+        run: python tools/package_runtime.py --build-dir build --output-dir dist --version "0.1.0-preview.${{ github.run_number }}"
+      - name: Upload extracted runtime package
         uses: actions/upload-artifact@v4
         with:
           name: inference-runtime-${{ matrix.platform }}
-          path: dist/*.zip
+          path: dist/package-*/
+          if-no-files-found: error
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: inference-runtime-archive-${{ matrix.platform }}
+          path: dist/inference-runtime-*.zip
           if-no-files-found: error
