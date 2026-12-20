@@ -32,7 +32,8 @@ double median(std::vector<double> values) {
 bool benchmark_workload(
     inference::VulkanMatmulExecutor& gpu,
     const Workload& workload,
-    std::span<const float> rhs
+    std::span<const float> rhs,
+    inference::VulkanWeightHandle weight_handle
 ) {
     const std::size_t lhs_count =
         static_cast<std::size_t>(workload.rows) * workload.reduction;
@@ -65,11 +66,22 @@ bool benchmark_workload(
 
     // Warm both implementations. The fixed RHS was uploaded once by main().
     inference::matmul_f32_optimized(a, b, cpu_result);
-    const auto gpu_warmup = gpu.multiply_with_resident_rhs(
-        lhs, gpu_output, workload.rows, workload.reduction, workload.columns);
-    if (!gpu_warmup.success) {
-        std::cerr << "GPU warm-up failed for " << workload.name
-                  << ": " << gpu_warmup.diagnostic << '\n';
+    const auto warmup_upload = gpu.upload_lhs(lhs, workload.rows, workload.reduction);
+    if (!warmup_upload.success) {
+        std::cerr << "GPU activation warm-up failed for " << workload.name
+                  << ": " << warmup_upload.diagnostic << '\n';
+        return false;
+    }
+    const auto warmup_compute = gpu.multiply_resident(weight_handle, workload.columns);
+    if (!warmup_compute.success) {
+        std::cerr << "GPU resident-pool warm-up failed for " << workload.name
+                  << ": " << warmup_compute.diagnostic << '\n';
+        return false;
+    }
+    const auto warmup_readback = gpu.download_lhs(gpu_output);
+    if (!warmup_readback.success) {
+        std::cerr << "GPU warm-up readback failed for " << workload.name
+                  << ": " << warmup_readback.diagnostic << '\n';
         return false;
     }
 
@@ -103,32 +115,46 @@ bool benchmark_workload(
         cpu_times.push_back(
             std::chrono::duration<double, std::micro>(cpu_stop - cpu_start).count());
 
-        const auto gpu_result = gpu.multiply_with_resident_rhs(
-            lhs, gpu_output,
-            workload.rows, workload.reduction, workload.columns);
-        if (!gpu_result.success) {
-            std::cerr << "GPU resident-weight execution failed for " << workload.name
-                      << ": " << gpu_result.diagnostic << '\n';
+        const auto activation_upload = gpu.upload_lhs(
+            lhs, workload.rows, workload.reduction);
+        if (!activation_upload.success) {
+            std::cerr << "GPU activation upload failed for " << workload.name
+                      << ": " << activation_upload.diagnostic << '\n';
             return false;
         }
-        gpu_total_times.push_back(gpu_result.timings.total_us);
-        gpu_dispatch_times.push_back(gpu_result.timings.dispatch_wait_us);
+        const auto gpu_compute = gpu.multiply_resident(weight_handle, workload.columns);
+        if (!gpu_compute.success) {
+            std::cerr << "GPU resident-pool matrix execution failed for " << workload.name
+                      << ": " << gpu_compute.diagnostic << '\n';
+            return false;
+        }
+        const auto readback = gpu.download_lhs(gpu_output);
+        if (!readback.success) {
+            std::cerr << "GPU output readback failed for " << workload.name
+                      << ": " << readback.diagnostic << '\n';
+            return false;
+        }
+        gpu_total_times.push_back(
+            activation_upload.total_us + gpu_compute.timings.total_us + readback.timings.total_us);
+        gpu_dispatch_times.push_back(gpu_compute.timings.dispatch_wait_us);
         if (!gpu_timestamp_support_initialized) {
-            gpu_timestamps_supported = gpu_result.timings.gpu_timestamps_available;
+            gpu_timestamps_supported = gpu_compute.timings.gpu_timestamps_available;
             gpu_timestamp_support_initialized = true;
-        } else if (gpu_timestamps_supported != gpu_result.timings.gpu_timestamps_available) {
+        } else if (gpu_timestamps_supported != gpu_compute.timings.gpu_timestamps_available) {
             std::cerr << "GPU timestamp support changed during a single benchmark workload.\n";
             return false;
         }
-        if (gpu_result.timings.gpu_timing_valid) {
-            gpu_device_execution_times.push_back(gpu_result.timings.device_execution_us);
+        if (gpu_compute.timings.gpu_timing_valid) {
+            gpu_device_execution_times.push_back(gpu_compute.timings.device_execution_us);
         } else {
             gpu_device_timing_valid = false;
         }
-        gpu_activation_upload_times.push_back(gpu_result.timings.upload_us);
-        gpu_readback_times.push_back(gpu_result.timings.readback_us);
-        if (gpu_result.timings.buffers_reallocated) {
-            std::cerr << "Unexpected GPU buffer reallocation during steady-state benchmark.\n";
+        gpu_activation_upload_times.push_back(activation_upload.upload_us);
+        gpu_readback_times.push_back(readback.timings.readback_us);
+        if (activation_upload.buffers_reallocated
+            || gpu_compute.timings.buffers_reallocated
+            || readback.timings.buffers_reallocated) {
+            std::cerr << "Unexpected GPU allocation or pool growth during steady-state benchmark.\n";
             return false;
         }
     }
@@ -213,7 +239,7 @@ int main() {
         resident_rhs[i] = static_cast<float>((i * 29U) % 97U) / 97.0F - 0.5F;
     }
 
-    const auto weight_upload = gpu.upload_rhs(
+    const auto weight_upload = gpu.upload_weight(
         resident_rhs, weight_reduction, weight_columns);
     if (!weight_upload.success) {
         std::cerr << "GPU resident-weight upload failed: "
@@ -228,11 +254,11 @@ int main() {
               << ", logical_processors=" << cpu_devices.front().logical_processors
               << ", gpu=" << selected_gpu->name
               << ", gpu_type=" << selected_gpu->physical_device_type << '\n';
-    std::cout << "# median of 5 steady-state runs; one RHS is uploaded once and reused across both workloads\n";
+    std::cout << "# median of 5 steady-state runs; one pooled weight tensor is uploaded once and reused across both workloads\n";
     std::cout << "# RHS allocation=" << weight_upload.allocation_us
               << " us, upload=" << weight_upload.upload_us
               << " us, total=" << weight_upload.total_us << " us\n";
-    std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_resident_total_median_us,"
+    std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_pooled_weight_total_median_us,"
                  "gpu_activation_upload_median_us,gpu_dispatch_wait_median_us,"
                  "gpu_device_execution_median_us,gpu_timestamp_status,"
                  "gpu_readback_median_us,cpu_over_gpu_speedup,max_abs_error\n";
@@ -243,7 +269,7 @@ int main() {
     };
 
     for (const auto& workload : workloads) {
-        if (!benchmark_workload(gpu, workload, resident_rhs)) {
+        if (!benchmark_workload(gpu, workload, resident_rhs, weight_upload.handle)) {
             return 1;
         }
     }
