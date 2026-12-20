@@ -1,5 +1,6 @@
 #include "inference/cpu/matmul_f32.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -16,9 +17,15 @@ void validate_view(const float* data, std::size_t rows, std::size_t columns,
     }
 }
 
+void clear_output(MatrixViewF32 output) {
+    for (std::size_t row = 0; row < output.rows; ++row) {
+        std::fill_n(output.data + row * output.row_stride, output.columns, 0.0F);
+    }
+}
+
 } // namespace
 
-void matmul_f32_reference(
+void validate_matmul_f32(
     ConstMatrixViewF32 lhs,
     ConstMatrixViewF32 rhs,
     MatrixViewF32 output
@@ -33,21 +40,62 @@ void matmul_f32_reference(
     if (output.rows != lhs.rows || output.columns != rhs.columns) {
         throw std::invalid_argument("output dimensions do not match matrix multiplication result");
     }
+}
+
+void matmul_f32_reference(
+    ConstMatrixViewF32 lhs,
+    ConstMatrixViewF32 rhs,
+    MatrixViewF32 output
+) {
+    validate_matmul_f32(lhs, rhs, output);
+    clear_output(output);
 
     for (std::size_t row = 0; row < output.rows; ++row) {
-        for (std::size_t column = 0; column < output.columns; ++column) {
-            output.data[row * output.row_stride + column] = 0.0F;
-        }
-    }
-
-    // i-k-j order reuses each lhs value and walks rhs/output rows contiguously.
-    for (std::size_t row = 0; row < lhs.rows; ++row) {
         for (std::size_t inner = 0; inner < lhs.columns; ++inner) {
             const float lhs_value = lhs.data[row * lhs.row_stride + inner];
             const float* rhs_row = rhs.data + inner * rhs.row_stride;
             float* output_row = output.data + row * output.row_stride;
+
             for (std::size_t column = 0; column < rhs.columns; ++column) {
                 output_row[column] += lhs_value * rhs_row[column];
+            }
+        }
+    }
+}
+
+void matmul_f32_blocked(
+    ConstMatrixViewF32 lhs,
+    ConstMatrixViewF32 rhs,
+    MatrixViewF32 output
+) {
+    validate_matmul_f32(lhs, rhs, output);
+    clear_output(output);
+
+    constexpr std::size_t block_rows = 16;
+    constexpr std::size_t block_reduction = 64;
+    constexpr std::size_t block_columns = 128;
+
+    for (std::size_t row_base = 0; row_base < lhs.rows; row_base += block_rows) {
+        const auto row_end = std::min(lhs.rows, row_base + block_rows);
+        for (std::size_t reduction_base = 0;
+             reduction_base < lhs.columns;
+             reduction_base += block_reduction) {
+            const auto reduction_end = std::min(lhs.columns, reduction_base + block_reduction);
+            for (std::size_t column_base = 0;
+                 column_base < rhs.columns;
+                 column_base += block_columns) {
+                const auto column_end = std::min(rhs.columns, column_base + block_columns);
+
+                for (std::size_t row = row_base; row < row_end; ++row) {
+                    float* output_row = output.data + row * output.row_stride;
+                    for (std::size_t inner = reduction_base; inner < reduction_end; ++inner) {
+                        const float lhs_value = lhs.data[row * lhs.row_stride + inner];
+                        const float* rhs_row = rhs.data + inner * rhs.row_stride;
+                        for (std::size_t column = column_base; column < column_end; ++column) {
+                            output_row[column] += lhs_value * rhs_row[column];
+                        }
+                    }
+                }
             }
         }
     }

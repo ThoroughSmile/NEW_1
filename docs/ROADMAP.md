@@ -7,20 +7,22 @@
 - [x] Exact-match measured cost profiles.
 - [x] Windows/Linux build-and-test workflow.
 
-## Stage 1 — benchmark laboratory
-- [x] CPU backend discovery and implemented-kernel reporting.
-- [x] Repeatable F32 matrix microbenchmark for prefill-like and decode-like shapes.
-- [x] Optional Vulkan SDK detection without making Vulkan mandatory for CPU builds.
+## Stage 1 — CPU and device baseline
+- [x] CPU backend discovery and vendor/architecture reporting.
+- [x] Runtime CPU feature detection.
+- [x] Portable cache-blocked CPU F32 kernel.
+- [x] Runtime-dispatched AVX2 CPU F32 kernel where supported.
+- [x] Parallel row execution for sufficiently large F32 workloads.
+- [x] Reference-vs-optimized matrix correctness tests.
+- [x] CPU microbenchmark for prefill-like and decode-like shapes.
+- [x] Optional Vulkan SDK detection.
 - [x] Vulkan loader/device/compute-queue/memory-budget discovery.
-- [x] Device capability probe executable.
-- [ ] Runtime CPU feature detection and SIMD dispatch.
-- [ ] Quantized CPU matrix microbenchmarks and memory-bandwidth measurement.
-- [ ] Persist benchmark results with hardware/build metadata.
+- [x] Device capability probe.
+- [ ] Benchmark persistence with hardware/build metadata.
 
-Exit condition: reproducible CPU baseline and Vulkan capability/transfer report from actual hardware.
+Exit condition: reproducible CPU reference and optimized baselines, plus GPU capability report from actual hardware.
 
 ## Stage 2 — Vulkan compute backend
-- [ ] Vulkan instance/device discovery verified on physical hardware.
 - [ ] Device buffer allocator and tensor-residency tracking.
 - [ ] Upload/download/synchronization tests.
 - [ ] First F32 matrix multiplication shader.
@@ -59,8 +61,8 @@ Exit condition: correct, repeatable text generation without an external inferenc
 Exit condition: a heterogeneous plan beats the best single-device plan end-to-end and passes correctness tests.
 
 ## Stage 6 — optimization and expansion
-- [ ] AVX2 and additional x86 kernel variants.
-- [ ] ARM NEON and later SVE variants.
+- [ ] Additional x86 SIMD variants.
+- [ ] ARM NEON and later SVE kernels.
 - [ ] Quantized CPU matrix kernels.
 - [ ] Specialized Vulkan kernels and fusion.
 - [ ] CUDA backend.

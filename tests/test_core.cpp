@@ -1,6 +1,7 @@
 #include "inference/core/kernel_request.hpp"
 #include "inference/core/device.hpp"
 #include "inference/cpu/cpu_backend.hpp"
+#include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/planning/cost_model.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -21,14 +23,56 @@ void test_reference_matmul() {
     const float lhs[] = {1, 2, 3, 4, 5, 6};
     const float rhs[] = {7, 8, 9, 10, 11, 12};
     float output[] = {-1, -1, -1, -1};
-
     inference::matmul_f32_reference(
         {lhs, 2, 3, 3}, {rhs, 3, 2, 2}, {output, 2, 2, 2});
+    require(std::fabs(output[0] - 58.0F) < 1e-5F, "reference [0,0]");
+    require(std::fabs(output[1] - 64.0F) < 1e-5F, "reference [0,1]");
+    require(std::fabs(output[2] - 139.0F) < 1e-5F, "reference [1,0]");
+    require(std::fabs(output[3] - 154.0F) < 1e-5F, "reference [1,1]");
+}
 
-    require(std::fabs(output[0] - 58.0F) < 1e-5F, "matmul [0,0]");
-    require(std::fabs(output[1] - 64.0F) < 1e-5F, "matmul [0,1]");
-    require(std::fabs(output[2] - 139.0F) < 1e-5F, "matmul [1,0]");
-    require(std::fabs(output[3] - 154.0F) < 1e-5F, "matmul [1,1]");
+void test_optimized_matmul_matches_reference_with_tails() {
+    constexpr std::size_t rows = 7, reduction = 19, columns = 11;
+    std::vector<float> lhs(rows * reduction);
+    std::vector<float> rhs(reduction * columns);
+    std::vector<float> reference(rows * columns);
+    std::vector<float> optimized(rows * columns);
+
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        lhs[i] = static_cast<float>((i * 7U) % 31U) / 17.0F - 0.5F;
+    }
+    for (std::size_t i = 0; i < rhs.size(); ++i) {
+        rhs[i] = static_cast<float>((i * 11U) % 37U) / 19.0F - 0.5F;
+    }
+
+    const inference::ConstMatrixViewF32 a{lhs.data(), rows, reduction, reduction};
+    const inference::ConstMatrixViewF32 b{rhs.data(), reduction, columns, columns};
+    inference::matmul_f32_reference(
+        a, b, {reference.data(), rows, columns, columns});
+    inference::matmul_f32_optimized(
+        a, b, {optimized.data(), rows, columns, columns});
+
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        require(std::fabs(reference[i] - optimized[i]) < 1e-4F,
+                "optimized matmul must match the reference kernel");
+    }
+}
+
+void test_optimized_matmul_parallel_shape() {
+    constexpr std::size_t rows = 32, reduction = 128, columns = 96;
+    std::vector<float> lhs(rows * reduction, 0.25F);
+    std::vector<float> rhs(reduction * columns, 0.5F);
+    std::vector<float> output(rows * columns);
+    inference::matmul_f32_optimized(
+        {lhs.data(), rows, reduction, reduction},
+        {rhs.data(), reduction, columns, columns},
+        {output.data(), rows, columns, columns});
+
+    const float expected = static_cast<float>(reduction) * 0.125F;
+    for (const auto value : output) {
+        require(std::fabs(value - expected) < 1e-3F,
+                "parallel optimized matmul result");
+    }
 }
 
 void test_matmul_rejects_invalid_dimensions() {
@@ -37,12 +81,12 @@ void test_matmul_rejects_invalid_dimensions() {
     float output[] = {0, 0};
     bool threw = false;
     try {
-        inference::matmul_f32_reference(
+        inference::matmul_f32_optimized(
             {lhs, 2, 2, 2}, {rhs, 3, 1, 1}, {output, 2, 1, 1});
     } catch (const std::invalid_argument&) {
         threw = true;
     }
-    require(threw, "matmul must reject mismatched dimensions");
+    require(threw, "optimized matmul must reject mismatched dimensions");
 }
 
 void test_cpu_backend() {
@@ -52,12 +96,13 @@ void test_cpu_backend() {
     require(backend.kind() == inference::DeviceKind::Cpu, "CPU backend kind");
     require(devices.size() == 1, "host CPU device is enumerated");
     require(devices.front().logical_processors > 0, "logical processor count");
+    require(!devices.front().vendor.empty(), "CPU vendor string");
 
     inference::KernelRequest request;
     request.operation = inference::OperationKind::MatrixMultiply;
     request.activation_type = inference::ScalarType::F32;
     request.weight_type = inference::ScalarType::F32;
-    require(backend.supports(request), "reference F32 matmul is supported");
+    require(backend.supports(request), "F32 matrix multiplication is supported");
 
     request.operation = inference::OperationKind::QuantizedMatrixMultiply;
     require(!backend.supports(request), "unimplemented quantized matmul is not advertised");
@@ -135,6 +180,8 @@ void test_cost_model_rejects_invalid_measurements() {
 int main() {
     try {
         test_reference_matmul();
+        test_optimized_matmul_matches_reference_with_tails();
+        test_optimized_matmul_parallel_shape();
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
         test_vulkan_discovery_contract();

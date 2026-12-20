@@ -8,31 +8,57 @@ project(CustomInferenceEngine VERSION 0.1.0
 option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
 option(INFERENCE_BUILD_BENCHMARKS "Build benchmark and diagnostic tools" ON)
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
+option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
     find_package(Vulkan QUIET)
 endif()
 
+set(INFERENCE_HAS_AVX2_KERNEL 0)
+set(INFERENCE_CPU_SOURCES)
+if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86|X86")
+    if(MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        list(APPEND INFERENCE_CPU_SOURCES src/cpu/matmul_f32_avx2.cpp)
+        set(INFERENCE_HAS_AVX2_KERNEL 1)
+        if(MSVC)
+            set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        else()
+            set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+        endif()
+    endif()
+endif()
+
 add_library(inference_core
     src/core/device.cpp
+    src/cpu/cpu_features.cpp
     src/cpu/cpu_backend.cpp
     src/cpu/matmul_f32.cpp
+    src/cpu/matmul_f32_dispatch.cpp
     src/planning/cost_model.cpp
     src/vulkan/vulkan_backend.cpp
+    ${INFERENCE_CPU_SOURCES}
 )
 add_library(inference::core ALIAS inference_core)
 
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_compile_features(inference_core PUBLIC cxx_std_20)
+target_compile_definitions(inference_core PRIVATE
+    INFERENCE_HAS_VULKAN=$<BOOL:${Vulkan_FOUND}>
+    INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
+)
 
 if(Vulkan_FOUND)
     target_link_libraries(inference_core PRIVATE Vulkan::Vulkan)
-    target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_VULKAN=1)
     message(STATUS "Vulkan backend: enabled")
 else()
-    target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_VULKAN=0)
     message(STATUS "Vulkan backend: disabled (Vulkan SDK/loader development files not found)")
+endif()
+
+if(INFERENCE_HAS_AVX2_KERNEL)
+    message(STATUS "AVX2 CPU kernel: compiled (runtime capability check remains enabled)")
+else()
+    message(STATUS "AVX2 CPU kernel: not compiled; portable blocked kernel will be used")
 endif()
 
 if(MSVC)

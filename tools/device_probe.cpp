@@ -31,8 +31,14 @@ int main() {
     const auto cpu_devices = cpu.enumerate_devices();
     std::cout << "CPU backend: " << cpu.name() << '\n';
     for (const auto& device : cpu_devices) {
-        std::cout << "  " << device.name
-                  << " | logical processors: " << device.logical_processors << '\n';
+        std::cout << "  " << device.name << " (" << device.vendor << ", "
+                  << device.architecture << ")"
+                  << " | logical processors: " << device.logical_processors << '\n'
+                  << "    AVX2: " << inference::to_string(device.features.cpu_avx2) << '\n'
+                  << "    FMA: " << inference::to_string(device.features.cpu_fma) << '\n'
+                  << "    AVX-512F: " << inference::to_string(device.features.cpu_avx512f) << '\n'
+                  << "    NEON: " << inference::to_string(device.features.cpu_neon) << '\n'
+                  << "    SVE: " << inference::to_string(device.features.cpu_sve) << '\n';
     }
 
     inference::VulkanBackend vulkan;
@@ -66,15 +72,7 @@ int main() {
                   << (device.memory.unified_with_system_memory ? "yes" : "no/unknown") << '\n'
                   << "    subgroup operations: "
                   << inference::to_string(device.features.subgroup_operations)
-                  << " (subgroup size " << device.features.subgroup_size << ")\n"
-                  << "    FP16 arithmetic: "
-                  << inference::to_string(device.features.fp16_arithmetic) << '\n'
-                  << "    BF16 arithmetic: "
-                  << inference::to_string(device.features.bf16_arithmetic) << '\n'
-                  << "    INT8 dot product: "
-                  << inference::to_string(device.features.int8_dot_product) << '\n'
-                  << "    cooperative matrix: "
-                  << inference::to_string(device.features.cooperative_matrix) << '\n';
+                  << " (subgroup size " << device.features.subgroup_size << ")\n";
     }
 
     std::cout << "\nGPU inference kernels: not implemented yet.\n";
