@@ -90,6 +90,7 @@ bool run_vulkan_matmul_diagnostic(const inference::VulkanDiscoveryResult& report
     std::cout << "\nVulkan F32 matmul: CPU reference comparison passed on "
               << selected->name << " (" << selected->physical_device_type << ").\n"
               << std::fixed << std::setprecision(2)
+              << "  buffers: " << (result.timings.buffers_reallocated ? "allocated/grown" : "reused") << "\n"
               << "  allocation: " << result.timings.allocation_us << " us\n"
               << "  upload/staging: " << result.timings.upload_us << " us\n"
               << "  dispatch + fence wait: " << result.timings.dispatch_wait_us << " us\n"
