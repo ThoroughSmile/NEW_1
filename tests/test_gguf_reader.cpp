@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -56,7 +57,8 @@ std::filesystem::path fixture_path() {
 void write_fixture(const std::filesystem::path& path,
                    std::uint64_t second_tensor_offset = 64,
                    const std::array<char, 4>& magic = {'G', 'G', 'U', 'F'},
-                   std::uint32_t version = 3) {
+                   std::uint32_t version = 3,
+                   const std::vector<std::uint64_t>& first_tensor_dimensions = {1024, 8}) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     require(static_cast<bool>(output), "could not create GGUF test fixture");
     output.write(magic.data(), static_cast<std::streamsize>(magic.size()));
@@ -80,7 +82,7 @@ void write_fixture(const std::filesystem::path& path,
     write_string(output, "hello");
     write_string(output, "world");
 
-    write_tensor(output, "token_embd.weight", {1024, 8}, 1, 0);
+    write_tensor(output, "token_embd.weight", first_tensor_dimensions, 1, 0);
     write_tensor(output, "blk.0.attn_norm.weight", {1024}, 0, second_tensor_offset);
 
     const auto position = static_cast<std::uint64_t>(output.tellp());
@@ -108,13 +110,15 @@ void test_reads_header_metadata_arrays_and_tensor_info() {
                 "unsigned metadata is available");
         require(file.tensors[0].name == "token_embd.weight"
                     && file.tensors[0].dimensions == std::vector<std::uint64_t>{1024, 8}
+                    && file.tensors[0].element_count == 8192
                     && file.tensors[0].ggml_type == 1,
                 "tensor name, dimensions and storage type are preserved");
         require(file.tensors[1].offset == 64
                     && file.tensors[1].absolute_file_offset == file.tensor_data_offset + 64,
                 "tensor offsets are resolved against the aligned data section");
         const auto* tokens = file.find_metadata("tokenizer.ggml.tokens");
-        require(tokens && tokens->is_array() && tokens->array()->size() == 3,
+        require(tokens && tokens->is_array() && tokens->array()->size() == 3
+                    && tokens->array_element_type == 8,
                 "tokenizer token array is retained");
         require(std::get<std::string>((*tokens->array())[1]) == "hello",
                 "tokenizer token contents are retained");
@@ -160,6 +164,20 @@ void test_rejects_tensor_offset_outside_file() {
     require(rejected, "tensor offsets outside the file are rejected");
 }
 
+void test_rejects_tensor_dimension_product_overflow() {
+    const auto path = fixture_path();
+    write_fixture(path, 64, {'G', 'G', 'U', 'F'}, 3,
+                  {std::numeric_limits<std::uint64_t>::max(), 2});
+    bool rejected = false;
+    try {
+        (void)inference::GGUFReader{}.read(path);
+    } catch (const inference::GGUFError&) {
+        rejected = true;
+    }
+    std::filesystem::remove(path);
+    require(rejected, "tensor dimension products that overflow are rejected");
+}
+
 } // namespace
 
 int main() {
@@ -167,6 +185,7 @@ int main() {
         test_reads_header_metadata_arrays_and_tensor_info();
         test_rejects_invalid_magic_and_version();
         test_rejects_tensor_offset_outside_file();
+        test_rejects_tensor_dimension_product_overflow();
         std::cout << "All GGUF reader tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

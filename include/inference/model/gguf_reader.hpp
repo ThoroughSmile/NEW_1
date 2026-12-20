@@ -22,6 +22,7 @@ using GGUFScalar = std::variant<
 struct GGUFMetadataValue {
     // Original GGUF metadata value type ID, as defined by the GGUF format.
     std::uint32_t type{0};
+    std::uint32_t array_element_type{0}; // Meaningful only when type == 9 (array).
     std::variant<GGUFScalar, std::vector<GGUFScalar>> value{GGUFScalar{std::uint64_t{0}}};
 
     [[nodiscard]] bool is_array() const noexcept;
@@ -32,6 +33,7 @@ struct GGUFMetadataValue {
 struct GGUFTensorInfo {
     std::string name;
     std::vector<std::uint64_t> dimensions;
+    std::uint64_t element_count{0};
     std::uint32_t ggml_type{0};
     std::uint64_t offset{0};             // Relative to the start of tensor data.
     std::uint64_t absolute_file_offset{0};

@@ -216,6 +216,7 @@ GGUFFile GGUFReader::read(const std::filesystem::path& path) const {
         metadata.type = type;
         if (type == kGGUFArray) {
             const auto element_type = read_value_type(input);
+            metadata.array_element_type = element_type;
             if (element_type == kGGUFArray) {
                 throw GGUFError("Nested GGUF metadata arrays are not supported.");
             }
@@ -256,9 +257,14 @@ GGUFFile GGUFReader::read(const std::filesystem::path& path) const {
         }
 
         tensor.dimensions.reserve(dimension_count);
+        tensor.element_count = 1;
         for (std::uint32_t dimension = 0; dimension < dimension_count; ++dimension) {
             const auto extent = read_little_endian<std::uint64_t>(input);
             if (extent == 0) throw GGUFError("GGUF tensor dimensions must be non-zero.");
+            if (tensor.element_count > std::numeric_limits<std::uint64_t>::max() / extent) {
+                throw GGUFError("GGUF tensor element count overflows 64-bit arithmetic.");
+            }
+            tensor.element_count *= extent;
             tensor.dimensions.push_back(extent);
         }
 
