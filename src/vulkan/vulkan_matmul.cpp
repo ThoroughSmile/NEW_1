@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -60,10 +61,18 @@ struct VulkanMatmulExecutor::Impl {
         bool host_coherent{false};
     };
 
+    struct ResidentWeight {
+        Buffer buffer;
+        std::uint32_t reduction{0};
+        std::uint32_t columns{0};
+    };
+
     // These buffers remain allocated for the lifetime of the executor and grow
     // independently when a larger workload arrives.
     Buffer device_a, device_b, device_c;
     Buffer staging_a, staging_b, staging_c;
+    std::unordered_map<VulkanWeightHandle, ResidentWeight> resident_weights;
+    VulkanWeightHandle next_weight_handle{1};
 
     ~Impl() {
         cleanup();
@@ -94,6 +103,10 @@ struct VulkanMatmulExecutor::Impl {
             cleanup_buffer(staging_c);
             cleanup_buffer(staging_b);
             cleanup_buffer(staging_a);
+            for (auto& entry : resident_weights) {
+                cleanup_buffer(entry.second.buffer);
+            }
+            resident_weights.clear();
             cleanup_buffer(device_c);
             cleanup_buffer(device_b);
             cleanup_buffer(device_a);
@@ -127,6 +140,7 @@ struct VulkanMatmulExecutor::Impl {
         resident_lhs_shader_written = false;
         resident_lhs_rows = 0;
         resident_lhs_columns = 0;
+        next_weight_handle = 1;
         initialized = false;
     }
 
@@ -577,6 +591,142 @@ struct VulkanMatmulExecutor::Impl {
     }
 
 
+
+    VulkanWeightUploadResult upload_weight(
+        std::span<const float> weights,
+        std::uint32_t reduction,
+        std::uint32_t columns
+    ) {
+        VulkanWeightUploadResult result;
+        if (!initialized) {
+            result.diagnostic = "Vulkan executor is not initialized.";
+            return result;
+        }
+        if (reduction == 0 || columns == 0) {
+            result.diagnostic = "Resident weight dimensions must be non-zero.";
+            return result;
+        }
+        if (static_cast<std::size_t>(reduction)
+            > std::numeric_limits<std::size_t>::max() / columns) {
+            result.diagnostic = "Resident weight element count overflows size_t.";
+            return result;
+        }
+
+        const std::size_t count = static_cast<std::size_t>(reduction) * columns;
+        if (weights.size() < count) {
+            result.diagnostic = "Weight span is smaller than the requested matrix shape.";
+            return result;
+        }
+        if (count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
+            result.diagnostic = "Resident weight byte size overflows VkDeviceSize.";
+            return result;
+        }
+
+        const VkDeviceSize byte_count = static_cast<VkDeviceSize>(count * sizeof(float));
+        if (byte_count > max_storage_buffer_range) {
+            result.diagnostic = "Resident weight exceeds this Vulkan device's maxStorageBufferRange.";
+            return result;
+        }
+        if (next_weight_handle == 0) {
+            result.diagnostic = "Resident weight handle space is exhausted.";
+            return result;
+        }
+
+        const auto start_total = std::chrono::steady_clock::now();
+        VulkanWeightHandle pending_handle = 0;
+        bool pending_weight_inserted = false;
+        bool submission_started = false;
+        try {
+            const auto start_allocation = std::chrono::steady_clock::now();
+            const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+            const VulkanWeightHandle handle = next_weight_handle;
+            pending_handle = handle;
+            auto [entry, inserted] = resident_weights.try_emplace(handle);
+            if (!inserted) {
+                result.diagnostic = "Resident weight handle collision.";
+                return result;
+            }
+            pending_weight_inserted = true;
+            entry->second.reduction = reduction;
+            entry->second.columns = columns;
+
+            const bool weight_reallocated = ensure_buffer(
+                entry->second.buffer, byte_count,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            const bool staging_reallocated = ensure_buffer(
+                staging_b, byte_count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                host_visible, host_preferred);
+            result.buffers_reallocated = weight_reallocated || staging_reallocated;
+            result.allocation_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_allocation).count();
+
+            const auto start_upload = std::chrono::steady_clock::now();
+            map_and_write(staging_b, weights.data(), byte_count);
+            submission_started = true;
+            submit([&](VkCommandBuffer command) {
+                VkBufferMemoryBarrier host_barrier{};
+                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+                host_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.buffer = staging_b.handle;
+                host_barrier.offset = 0;
+                host_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
+
+                VkBufferMemoryBarrier destination_barrier{};
+                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                destination_barrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.buffer = entry->second.buffer.handle;
+                destination_barrier.offset = 0;
+                destination_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
+
+                VkBufferCopy copy{0, 0, byte_count};
+                vkCmdCopyBuffer(command, staging_b.handle, entry->second.buffer.handle, 1, &copy);
+            });
+            result.upload_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_upload).count();
+
+            result.handle = handle;
+            ++next_weight_handle;
+            result.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.success = true;
+            result.diagnostic = "Weight uploaded and retained in its own Vulkan device-memory slot.";
+            return result;
+        } catch (const std::exception& error) {
+            result.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.diagnostic = error.what();
+            if (submission_started) {
+                cleanup();
+            } else if (pending_weight_inserted) {
+                const auto pending = resident_weights.find(pending_handle);
+                if (pending != resident_weights.end()) {
+                    cleanup_buffer(pending->second.buffer);
+                    resident_weights.erase(pending);
+                }
+            }
+            return result;
+        }
+    }
+
     VulkanBufferUploadResult upload_lhs(
         std::span<const float> lhs,
         std::uint32_t rows,
@@ -689,7 +839,12 @@ struct VulkanMatmulExecutor::Impl {
         }
     }
 
-    VulkanMatmulResult multiply_resident(std::uint32_t columns) {
+    VulkanMatmulResult multiply_resident_with_weight(
+        Buffer& weight_buffer,
+        std::uint32_t weight_reduction,
+        std::uint32_t weight_columns,
+        std::uint32_t columns
+    ) {
         VulkanMatmulResult result;
         if (!initialized) {
             result.diagnostic = "Vulkan executor is not initialized.";
@@ -699,13 +854,13 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "No device-resident activation is available.";
             return result;
         }
-        if (!resident_rhs_valid) {
-            result.diagnostic = "No resident RHS weights are available.";
+        if (weight_buffer.handle == VK_NULL_HANDLE) {
+            result.diagnostic = "Selected resident weight handle is no longer valid.";
             return result;
         }
         if (columns == 0 || resident_lhs_rows == 0 || resident_lhs_columns == 0
-            || resident_lhs_columns != resident_rhs_reduction
-            || columns != resident_rhs_columns) {
+            || resident_lhs_columns != weight_reduction
+            || columns != weight_columns) {
             result.diagnostic =
                 "Resident activation and RHS dimensions do not match the requested output.";
             return result;
@@ -762,7 +917,7 @@ struct VulkanMatmulExecutor::Impl {
 
             VkDescriptorBufferInfo buffer_infos[3]{};
             buffer_infos[0] = {device_a.handle, 0, lhs_bytes};
-            buffer_infos[1] = {device_b.handle, 0, rhs_bytes};
+            buffer_infos[1] = {weight_buffer.handle, 0, rhs_bytes};
             buffer_infos[2] = {device_c.handle, 0, output_bytes};
 
             VkWriteDescriptorSet writes[3]{};
@@ -801,7 +956,7 @@ struct VulkanMatmulExecutor::Impl {
                 rhs_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
                 rhs_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 rhs_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                rhs_barrier.buffer = device_b.handle;
+                rhs_barrier.buffer = weight_buffer.handle;
                 rhs_barrier.offset = 0;
                 rhs_barrier.size = VK_WHOLE_SIZE;
                 vkCmdPipelineBarrier(command,
@@ -853,6 +1008,53 @@ struct VulkanMatmulExecutor::Impl {
             cleanup();
             return result;
         }
+    }
+
+
+    VulkanMatmulResult multiply_resident(std::uint32_t columns) {
+        if (!resident_rhs_valid) {
+            VulkanMatmulResult result;
+            result.diagnostic = "No resident RHS weights are available.";
+            return result;
+        }
+        return multiply_resident_with_weight(
+            device_b, resident_rhs_reduction, resident_rhs_columns, columns);
+    }
+
+    VulkanMatmulResult multiply_resident(
+        VulkanWeightHandle weight,
+        std::uint32_t columns
+    ) {
+        const auto found = resident_weights.find(weight);
+        if (found == resident_weights.end()) {
+            VulkanMatmulResult result;
+            result.diagnostic = "Unknown or released resident weight handle.";
+            return result;
+        }
+        return multiply_resident_with_weight(
+            found->second.buffer, found->second.reduction, found->second.columns, columns);
+    }
+
+    bool release_weight(VulkanWeightHandle weight, std::string& diagnostic) {
+        if (!initialized) {
+            diagnostic = "Vulkan executor is not initialized.";
+            return false;
+        }
+        const auto found = resident_weights.find(weight);
+        if (found == resident_weights.end()) {
+            diagnostic = "Unknown or already released resident weight handle.";
+            return false;
+        }
+        const auto wait_result = vkDeviceWaitIdle(device);
+        if (wait_result != VK_SUCCESS) {
+            diagnostic = "vkDeviceWaitIdle failed while releasing resident weight (VkResult "
+                + std::to_string(wait_result) + ").";
+            return false;
+        }
+        cleanup_buffer(found->second.buffer);
+        resident_weights.erase(found);
+        diagnostic = "Resident weight released.";
+        return true;
     }
 
     VulkanMatmulResult download_lhs(std::span<float> output) {
@@ -1247,6 +1449,25 @@ struct VulkanMatmulExecutor::Impl {
     }
 
 #else
+    VulkanWeightUploadResult upload_weight(
+        std::span<const float>, std::uint32_t, std::uint32_t
+    ) {
+        VulkanWeightUploadResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
+    VulkanMatmulResult multiply_resident(VulkanWeightHandle, std::uint32_t) {
+        VulkanMatmulResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
+    bool release_weight(VulkanWeightHandle, std::string& diagnostic) {
+        diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return false;
+    }
+
     VulkanBufferUploadResult upload_lhs(
         std::span<const float>, std::uint32_t, std::uint32_t
     ) {
@@ -1311,6 +1532,28 @@ bool VulkanMatmulExecutor::initialize(const std::string& device_id, std::string&
 
 bool VulkanMatmulExecutor::ready() const noexcept {
     return impl_ && impl_->initialized;
+}
+
+VulkanWeightUploadResult VulkanMatmulExecutor::upload_weight(
+    std::span<const float> weights,
+    std::uint32_t reduction,
+    std::uint32_t columns
+) {
+    return impl_->upload_weight(weights, reduction, columns);
+}
+
+VulkanMatmulResult VulkanMatmulExecutor::multiply_resident(
+    VulkanWeightHandle weight,
+    std::uint32_t columns
+) {
+    return impl_->multiply_resident(weight, columns);
+}
+
+bool VulkanMatmulExecutor::release_weight(
+    VulkanWeightHandle weight,
+    std::string& diagnostic
+) {
+    return impl_->release_weight(weight, diagnostic);
 }
 
 VulkanBufferUploadResult VulkanMatmulExecutor::upload_lhs(

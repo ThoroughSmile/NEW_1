@@ -259,7 +259,8 @@ void test_vulkan_matmul_when_available() {
     require(!mismatched_resident.success,
             "resident RHS rejects an incompatible reduction dimension");
 
-    // Chain two projections without reading the intermediate activation back.
+
+    // Keep multiple projections resident simultaneously and select them by handle.
     const auto missing_activation = executor.multiply_resident(columns);
     require(!missing_activation.success,
             "resident multiply rejects a missing initial activation");
@@ -285,48 +286,85 @@ void test_vulkan_matmul_when_available() {
     const auto activation_upload = executor.upload_lhs(lhs, rows, reduction);
     require(activation_upload.success,
             "initial resident activation upload: " + activation_upload.diagnostic);
+
     std::vector<float> incompatible_rhs((reduction - 1U) * columns, 0.25F);
-    const auto incompatible_weights = executor.upload_rhs(
+    const auto incompatible_weight = executor.upload_weight(
         incompatible_rhs, reduction - 1U, columns);
-    require(incompatible_weights.success,
-            "incompatible test weights upload: " + incompatible_weights.diagnostic);
-    const auto incompatible_chain_step = executor.multiply_resident(columns);
-    require(!incompatible_chain_step.success,
-            "resident multiply rejects mismatched activation and weight dimensions");
+    require(incompatible_weight.success && incompatible_weight.handle != 0,
+            "upload independent incompatible weight slot: " + incompatible_weight.diagnostic);
+    const auto incompatible_step = executor.multiply_resident(
+        incompatible_weight.handle, columns);
+    require(!incompatible_step.success,
+            "selected resident weight rejects incompatible activation dimensions");
 
-    const auto first_chain_weights = executor.upload_rhs(rhs, reduction, columns);
-    require(first_chain_weights.success,
-            "first chain weight upload: " + first_chain_weights.diagnostic);
-    const auto first_chain_step = executor.multiply_resident(columns);
-    require(first_chain_step.success,
-            "first device-resident chain operation: " + first_chain_step.diagnostic);
-    require(first_chain_step.timings.readback_us == 0.0,
-            "device-resident operation does not read its output back");
-    require(first_chain_step.timings.upload_us == 0.0,
-            "device-resident operation does not upload its input");
-
-    const auto second_chain_weights = executor.upload_rhs(
+    const auto first_weight = executor.upload_weight(rhs, reduction, columns);
+    require(first_weight.success && first_weight.handle != 0,
+            "upload first independent resident weight: " + first_weight.diagnostic);
+    const auto second_weight = executor.upload_weight(
         second_rhs, columns, chained_columns);
-    require(second_chain_weights.success,
-            "second chain weight upload: " + second_chain_weights.diagnostic);
-    const auto second_chain_step = executor.multiply_resident(chained_columns);
+    require(second_weight.success && second_weight.handle != 0,
+            "upload second independent resident weight: " + second_weight.diagnostic);
+    require(first_weight.handle != second_weight.handle
+                && first_weight.handle != incompatible_weight.handle
+                && second_weight.handle != incompatible_weight.handle,
+            "each resident weight receives a unique handle");
+
+    const auto first_chain_step = executor.multiply_resident(
+        first_weight.handle, columns);
+    require(first_chain_step.success,
+            "first handle-selected resident operation: " + first_chain_step.diagnostic);
+    require(first_chain_step.timings.readback_us == 0.0
+                && first_chain_step.timings.upload_us == 0.0,
+            "handle-selected resident operation has no host activation transfer");
+
+    const auto second_chain_step = executor.multiply_resident(
+        second_weight.handle, chained_columns);
     require(second_chain_step.success,
-            "second device-resident chain operation: " + second_chain_step.diagnostic);
-    require(second_chain_step.timings.readback_us == 0.0,
-            "second device-resident operation does not read its output back");
+            "second handle-selected resident operation: " + second_chain_step.diagnostic);
+    require(second_chain_step.timings.readback_us == 0.0
+                && second_chain_step.timings.upload_us == 0.0,
+            "second handle-selected operation has no host activation transfer");
 
     const auto chain_readback = executor.download_lhs(chained_actual);
     require(chain_readback.success,
             "final chain activation download: " + chain_readback.diagnostic);
     for (std::size_t i = 0; i < chained_actual.size(); ++i) {
         require(std::fabs(chained_actual[i] - chained_expected[i]) < 1e-4F,
-                "two-operation GPU-resident chain matches CPU reference");
+                "two-operation chain using separately resident weights matches CPU reference");
     }
 
-    std::vector<float> undersized_output(chained_actual.size() - 1);
+    std::string release_diagnostic;
+    require(executor.release_weight(first_weight.handle, release_diagnostic),
+            "first resident weight can be released: " + release_diagnostic);
+    require(!executor.release_weight(first_weight.handle, release_diagnostic),
+            "a resident weight cannot be released more than once");
+    const auto released_weight_step = executor.multiply_resident(
+        first_weight.handle, columns);
+    require(!released_weight_step.success,
+            "released resident weight handles cannot be reused");
+
+    const auto remaining_activation = executor.upload_lhs(intermediate, rows, columns);
+    require(remaining_activation.success,
+            "new activation upload after releasing one weight: " + remaining_activation.diagnostic);
+    const auto remaining_weight_step = executor.multiply_resident(
+        second_weight.handle, chained_columns);
+    require(remaining_weight_step.success,
+            "independent second weight remains usable after releasing the first: "
+                + remaining_weight_step.diagnostic);
+    std::vector<float> remaining_output(rows * chained_columns);
+    const auto remaining_readback = executor.download_lhs(remaining_output);
+    require(remaining_readback.success,
+            "remaining weight result readback: " + remaining_readback.diagnostic);
+    for (std::size_t i = 0; i < remaining_output.size(); ++i) {
+        require(std::fabs(remaining_output[i] - chained_expected[i]) < 1e-4F,
+                "retained second weight still produces the expected output");
+    }
+
+    std::vector<float> undersized_output(remaining_output.size() - 1);
     const auto undersized_readback = executor.download_lhs(undersized_output);
     require(!undersized_readback.success,
             "resident activation readback rejects undersized output spans");
+
 }
 
 void test_feature_unknown_is_not_reported_as_unsupported() {

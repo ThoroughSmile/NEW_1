@@ -25,6 +25,19 @@ struct VulkanBufferUploadResult {
     double total_us{0.0};
 };
 
+// Opaque executor-local identifier. Zero is reserved as invalid.
+using VulkanWeightHandle = std::uint64_t;
+
+struct VulkanWeightUploadResult {
+    bool success{false};
+    VulkanWeightHandle handle{0};
+    bool buffers_reallocated{false};
+    std::string diagnostic;
+    double allocation_us{0.0};
+    double upload_us{0.0};
+    double total_us{0.0};
+};
+
 struct VulkanMatmulResult {
     bool success{false};
     std::string diagnostic;
@@ -54,7 +67,24 @@ public:
         std::uint32_t columns
     );
 
-    // Multiply the current device-resident activation by the resident KxN RHS.
+    // Upload a weight matrix into a persistent, independently addressable device slot.
+    // The returned handle remains valid until release_weight() or executor destruction.
+    [[nodiscard]] VulkanWeightUploadResult upload_weight(
+        std::span<const float> weights,
+        std::uint32_t reduction,
+        std::uint32_t columns
+    );
+
+    // Multiply the current activation using a selected persistent weight slot.
+    [[nodiscard]] VulkanMatmulResult multiply_resident(
+        VulkanWeightHandle weight,
+        std::uint32_t columns
+    );
+
+    // Release a previously uploaded weight slot. Unknown or already released handles fail.
+    [[nodiscard]] bool release_weight(VulkanWeightHandle weight, std::string& diagnostic);
+
+    // Multiply the current activation by the legacy single resident RHS slot.
     // The result stays on the GPU and becomes the activation for the next operation.
     [[nodiscard]] VulkanMatmulResult multiply_resident(std::uint32_t columns);
 

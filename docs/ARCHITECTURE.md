@@ -57,7 +57,7 @@ The VK_EXT_memory_budget extension can provide a changing memory budget and usag
 
 Device discovery is not GPU execution. The Vulkan backend does not advertise an inference kernel until an actual implementation is registered and tested.
 
-The initial F32 executor has a one-shot path, a resident-RHS path for repeated host activations, and a device-resident activation chain. The chain uploads an initial activation, replaces the resident RHS weights for each projection, executes the next matrix operation against the activation already on the GPU, and swaps two device-local buffers so the output becomes the next input. Only an explicit final download returns the activation to host memory. This is a narrow diagnostic path: it currently retains one RHS matrix at a time and is not yet a general tensor manager, graph executor, or full-model weight store.
+The initial F32 executor has a one-shot path, a legacy single-RHS path for repeated host activations, and a device-resident activation chain. The chain can select among multiple independently uploaded weight slots by handle, allowing several projection matrices to remain allocated on the GPU simultaneously. Two device-local activation buffers alternate roles, while only an explicit final download returns the activation to host memory. Weight slots are individually releasable. This remains a narrow diagnostic storage mechanism: it is not yet a general tensor manager, packed model-weight allocator, graph executor, or full-model loader.
 
 Correctness-first reference kernels establish expected behavior. Optimized kernels must pass differential tests against them.
 
