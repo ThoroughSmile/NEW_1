@@ -30,7 +30,7 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/inference_device_probe
 ```
 
-The device probe reports Vulkan devices and capabilities when the Vulkan SDK is available. It does not execute GPU inference kernels yet.
+The device probe reports Vulkan devices and capabilities when the Vulkan SDK is available. The repository now includes an initial F32 matrix compute shader and optional SPIR-V build step; the Vulkan execution path that creates buffers, dispatches it, and validates results is still under development.
 
 ## Documentation
 

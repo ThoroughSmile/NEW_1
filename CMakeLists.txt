@@ -15,6 +15,62 @@ if(INFERENCE_ENABLE_VULKAN)
     find_package(Vulkan QUIET)
 endif()
 
+# Shader compilation is optional. Without a compiler, Vulkan device discovery
+# still builds but no compute shader is generated.
+set(INFERENCE_HAS_VULKAN_MATMUL 0)
+if(Vulkan_FOUND)
+    find_program(INFERENCE_GLSLC
+        NAMES glslc
+        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32"
+    )
+    find_program(INFERENCE_GLSLANG_VALIDATOR
+        NAMES glslangValidator
+        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32"
+    )
+
+    if(INFERENCE_GLSLC OR INFERENCE_GLSLANG_VALIDATOR)
+        set(INFERENCE_SHADER_SOURCE "${PROJECT_SOURCE_DIR}/shaders/matmul_f32.comp")
+        set(INFERENCE_SHADER_BINARY "${CMAKE_CURRENT_BINARY_DIR}/shaders/matmul_f32.comp.spv")
+        set(INFERENCE_SHADER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/matmul_f32_shader.hpp")
+
+        if(INFERENCE_GLSLC)
+            add_custom_command(
+                OUTPUT "${INFERENCE_SHADER_BINARY}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+                COMMAND "${INFERENCE_GLSLC}" --target-env=vulkan1.1 -O
+                        -o "${INFERENCE_SHADER_BINARY}" "${INFERENCE_SHADER_SOURCE}"
+                DEPENDS "${INFERENCE_SHADER_SOURCE}"
+                VERBATIM
+            )
+        else()
+            add_custom_command(
+                OUTPUT "${INFERENCE_SHADER_BINARY}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+                COMMAND "${INFERENCE_GLSLANG_VALIDATOR}" -V --target-env vulkan1.1
+                        -S comp -o "${INFERENCE_SHADER_BINARY}" "${INFERENCE_SHADER_SOURCE}"
+                DEPENDS "${INFERENCE_SHADER_SOURCE}"
+                VERBATIM
+            )
+        endif()
+
+        add_custom_command(
+            OUTPUT "${INFERENCE_SHADER_HEADER}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+            COMMAND ${CMAKE_COMMAND}
+                -DINPUT_FILE="${INFERENCE_SHADER_BINARY}"
+                -DOUTPUT_FILE="${INFERENCE_SHADER_HEADER}"
+                -P "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
+            DEPENDS "${INFERENCE_SHADER_BINARY}" "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
+            VERBATIM
+        )
+        add_custom_target(inference_shaders DEPENDS "${INFERENCE_SHADER_HEADER}")
+        set(INFERENCE_HAS_VULKAN_MATMUL 1)
+        message(STATUS "Vulkan F32 shader: will be compiled and embedded")
+    else()
+        message(STATUS "Vulkan F32 shader: disabled (glslc/glslangValidator not found)")
+    endif()
+endif()
+
 set(INFERENCE_HAS_AVX2_KERNEL 0)
 set(INFERENCE_CPU_SOURCES)
 if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86|X86")
@@ -44,11 +100,16 @@ add_library(inference_core
 add_library(inference::core ALIAS inference_core)
 
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
+if(INFERENCE_HAS_VULKAN_MATMUL)
+    target_include_directories(inference_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    add_dependencies(inference_core inference_shaders)
+endif()
 target_compile_features(inference_core PUBLIC cxx_std_20)
 target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_VULKAN=$<BOOL:${Vulkan_FOUND}>
     INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
+    INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
 )
 
 if(Vulkan_FOUND)

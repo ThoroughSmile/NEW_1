@@ -1,0 +1,41 @@
+#version 450
+
+// Correctness-first baseline: one invocation computes one output element.
+// Later tiled kernels will reuse A/B data through workgroup shared memory.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer MatrixA {
+    float values[];
+} matrix_a;
+
+layout(set = 0, binding = 1, std430) readonly buffer MatrixB {
+    float values[];
+} matrix_b;
+
+layout(set = 0, binding = 2, std430) writeonly buffer MatrixC {
+    float values[];
+} matrix_c;
+
+layout(push_constant) uniform MatrixShape {
+    uint rows;
+    uint reduction;
+    uint columns;
+} shape;
+
+void main() {
+    const uint column = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+
+    if (row >= shape.rows || column >= shape.columns) {
+        return;
+    }
+
+    float accumulator = 0.0;
+    const uint a_base = row * shape.reduction;
+    for (uint inner = 0; inner < shape.reduction; ++inner) {
+        accumulator += matrix_a.values[a_base + inner]
+            * matrix_b.values[inner * shape.columns + column];
+    }
+
+    matrix_c.values[row * shape.columns + column] = accumulator;
+}

@@ -19,6 +19,7 @@
 - [x] Optional Vulkan SDK detection.
 - [x] Vulkan loader/device/compute-queue/memory-budget discovery.
 - [x] Device capability probe.
+- [x] Initial F32 matrix compute shader and optional SPIR-V embedding build step.
 - [ ] Benchmark persistence with hardware/build metadata.
 
 Exit condition: reproducible CPU reference and optimized baselines, plus GPU capability report from actual hardware.
@@ -26,7 +27,7 @@ Exit condition: reproducible CPU reference and optimized baselines, plus GPU cap
 ## Stage 2 — Vulkan compute backend
 - [ ] Device buffer allocator and tensor-residency tracking.
 - [ ] Upload/download/synchronization tests.
-- [ ] First F32 matrix multiplication shader.
+- [ ] Vulkan F32 matrix multiplication runtime, buffer upload/readback, and correctness comparison.
 - [ ] Differential correctness and dispatch/transfer microbenchmarks.
 
 Exit condition: a real Vulkan compute kernel runs and passes correctness tests. Device detection alone does not count.
