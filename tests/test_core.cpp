@@ -210,7 +210,6 @@ void test_vulkan_matmul_when_available() {
         require(std::fabs(actual[i] - expected[i]) < 1e-4F,
                 "reused Vulkan buffers preserve output correctness");
     }
-}
 
     // Upload the fixed RHS once, then invoke the resident-weight path repeatedly.
     const auto weight_upload = executor.upload_rhs(rhs, reduction, columns);
@@ -259,7 +258,7 @@ void test_vulkan_matmul_when_available() {
         lhs, actual, rows, reduction + 1U, columns);
     require(!mismatched_resident.success,
             "resident RHS rejects an incompatible reduction dimension");
-
+}
 
 void test_feature_unknown_is_not_reported_as_unsupported() {
     inference::DeviceFeatures features;
