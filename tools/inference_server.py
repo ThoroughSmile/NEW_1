@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import json
 import math
 import os
@@ -71,6 +72,22 @@ class DaemonBridge:
             self._process.stdin.flush()
 
             content_parts: list[str] = []
+            utf8_decoder = codecs.getincrementaldecoder("utf-8")()
+            callback_error: Exception | None = None
+            decode_error: UnicodeDecodeError | None = None
+
+            def deliver(piece: str) -> None:
+                nonlocal callback_error
+                if not piece:
+                    return
+                content_parts.append(piece)
+                if on_chunk is not None and callback_error is None:
+                    try:
+                        on_chunk(piece)
+                    except Exception as exc:
+                        # Drain through DONE to keep the next request synchronized.
+                        callback_error = exc
+
             while True:
                 line = self._process.stdout.readline()
                 if not line:
@@ -81,12 +98,27 @@ class DaemonBridge:
                     raise RuntimeError("Inference daemon emitted a non-ASCII protocol record.") from exc
 
                 if record[0] == "CHUNK" and len(record) == 2:
-                    piece = base64.b64decode(record[1], validate=True).decode("utf-8")
-                    content_parts.append(piece)
-                    if on_chunk is not None:
-                        on_chunk(piece)
+                    try:
+                        raw = base64.b64decode(record[1], validate=True)
+                    except (ValueError, base64.binascii.Error) as exc:
+                        raise RuntimeError("Inference daemon emitted invalid base64 content.") from exc
+                    if decode_error is None:
+                        try:
+                            deliver(utf8_decoder.decode(raw, final=False))
+                        except UnicodeDecodeError as exc:
+                            # Drain the response before reporting invalid model output.
+                            decode_error = exc
                     continue
                 if record[0] == "DONE" and len(record) == 4:
+                    if decode_error is None:
+                        try:
+                            deliver(utf8_decoder.decode(b"", final=True))
+                        except UnicodeDecodeError as exc:
+                            decode_error = exc
+                    if decode_error is not None:
+                        raise RuntimeError("Inference daemon emitted invalid UTF-8 output.") from decode_error
+                    if callback_error is not None:
+                        raise RuntimeError("Streaming callback failed after the daemon response was drained.") from callback_error
                     return {
                         "content": "".join(content_parts),
                         "finish_reason": record[1],
@@ -231,10 +263,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+        client_disconnected = False
+
         def emit(payload: dict[str, Any]) -> None:
+            nonlocal client_disconnected
+            if client_disconnected:
+                return
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            self.wfile.write(("data: " + encoded + "\n\n").encode("utf-8"))
-            self.wfile.flush()
+            try:
+                self.wfile.write(("data: " + encoded + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+            except OSError:
+                # Keep consuming the daemon's response even if the HTTP client
+                # has gone away, so the next request starts on a clean boundary.
+                client_disconnected = True
 
         try:
             def on_chunk(piece: str) -> None:
@@ -261,8 +303,12 @@ class Handler(BaseHTTPRequestHandler):
                     "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
                 },
             })
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+            if not client_disconnected:
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    client_disconnected = True
         except Exception as exc:
             emit({"error": {"message": str(exc), "type": "server_error"}})
 
