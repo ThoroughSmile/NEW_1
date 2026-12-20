@@ -21,6 +21,7 @@ from typing import Any
 
 MODEL_ID = "qwen3.5-0.8b"
 MAX_BODY_BYTES = 1_048_576
+MAX_CONTEXT_TOKENS = 32_768
 
 
 class DaemonBridge:
@@ -362,8 +363,8 @@ def main() -> int:
         parser.error("The first-release server is restricted to loopback addresses.")
     if not (1 <= args.port <= 65535):
         parser.error("Port must be between 1 and 65535.")
-    if not (1 <= args.max_context <= 4096):
-        parser.error("max-context must be between 1 and 4096 in the first release.")
+    if not (1 <= args.max_context <= MAX_CONTEXT_TOKENS):
+        parser.error(f"max-context must be between 1 and {MAX_CONTEXT_TOKENS} tokens in this runtime build.")
     if not args.model_id.strip() or len(args.model_id) > 4096:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
 
