@@ -134,7 +134,7 @@ def main() -> int:
         "platform": f"{system}-{architecture}",
         "backend": "cpu",
         "model": "qwen3.5-0.8b",
-        "max_context": 4096,
+        "max_context": 32768,
         "files": files,
     }
     (package_root / "runtime-manifest.json").write_text(
