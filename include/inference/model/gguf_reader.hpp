@@ -30,6 +30,14 @@ struct GGUFMetadataValue {
     [[nodiscard]] const std::vector<GGUFScalar>* array() const noexcept;
 };
 
+struct GGMLTypeInfo {
+    std::uint32_t block_elements{1};
+    std::uint32_t bytes_per_block{0};
+    bool quantized{false};
+};
+
+[[nodiscard]] std::optional<GGMLTypeInfo> get_ggml_type_info(std::uint32_t type) noexcept;
+
 struct GGUFTensorInfo {
     std::string name;
     std::vector<std::uint64_t> dimensions;
@@ -37,6 +45,7 @@ struct GGUFTensorInfo {
     std::uint32_t ggml_type{0};
     std::uint64_t offset{0};             // Relative to the start of tensor data.
     std::uint64_t absolute_file_offset{0};
+    std::optional<std::uint64_t> byte_size;
 };
 
 struct GGUFReadLimits {
@@ -44,7 +53,7 @@ struct GGUFReadLimits {
     std::uint64_t max_tensors{1'000'000};
     std::uint64_t max_array_elements{1'000'000};
     std::uint64_t max_string_bytes{64ULL * 1024ULL * 1024ULL};
-    std::uint32_t max_dimensions{8};
+    std::uint32_t max_dimensions{4};
     std::uint32_t max_alignment{1U << 20U};
 };
 
@@ -55,6 +64,7 @@ struct GGUFFile {
     std::uint64_t metadata_count{0};
     std::uint32_t alignment{32};
     std::uint64_t tensor_data_offset{0};
+    bool tensor_ranges_validated{true};
     std::map<std::string, GGUFMetadataValue, std::less<>> metadata;
     std::vector<GGUFTensorInfo> tensors;
 

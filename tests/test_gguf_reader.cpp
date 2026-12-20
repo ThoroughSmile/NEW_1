@@ -55,10 +55,11 @@ std::filesystem::path fixture_path() {
 }
 
 void write_fixture(const std::filesystem::path& path,
-                   std::uint64_t second_tensor_offset = 64,
+                   std::uint64_t second_tensor_offset = 16384,
                    const std::array<char, 4>& magic = {'G', 'G', 'U', 'F'},
                    std::uint32_t version = 3,
-                   const std::vector<std::uint64_t>& first_tensor_dimensions = {1024, 8}) {
+                   const std::vector<std::uint64_t>& first_tensor_dimensions = {1024, 8},
+                   std::uint32_t second_tensor_type = 0) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     require(static_cast<bool>(output), "could not create GGUF test fixture");
     output.write(magic.data(), static_cast<std::streamsize>(magic.size()));
@@ -83,12 +84,12 @@ void write_fixture(const std::filesystem::path& path,
     write_string(output, "world");
 
     write_tensor(output, "token_embd.weight", first_tensor_dimensions, 1, 0);
-    write_tensor(output, "blk.0.attn_norm.weight", {1024}, 0, second_tensor_offset);
+    write_tensor(output, "blk.0.attn_norm.weight", {1024}, second_tensor_type, second_tensor_offset);
 
     const auto position = static_cast<std::uint64_t>(output.tellp());
     const auto aligned = (position + 63U) & ~std::uint64_t{63U};
     for (auto padding = position; padding < aligned; ++padding) output.put('\0');
-    for (std::uint64_t index = 0; index < 256; ++index) output.put('\0');
+    for (std::uint64_t index = 0; index < 32768; ++index) output.put('\0');
     output.close();
     require(static_cast<bool>(output), "could not finish GGUF test fixture");
 }
@@ -111,10 +112,12 @@ void test_reads_header_metadata_arrays_and_tensor_info() {
         require(file.tensors[0].name == "token_embd.weight"
                     && file.tensors[0].dimensions == std::vector<std::uint64_t>{1024, 8}
                     && file.tensors[0].element_count == 8192
-                    && file.tensors[0].ggml_type == 1,
+                    && file.tensors[0].ggml_type == 1
+                    && file.tensors[0].byte_size == 16384,
                 "tensor name, dimensions and storage type are preserved");
-        require(file.tensors[1].offset == 64
-                    && file.tensors[1].absolute_file_offset == file.tensor_data_offset + 64,
+        require(file.tensor_ranges_validated && file.tensors[1].offset == 16384
+                    && file.tensors[1].absolute_file_offset == file.tensor_data_offset + 16384
+                    && file.tensors[1].byte_size == 4096,
                 "tensor offsets are resolved against the aligned data section");
         const auto* tokens = file.find_metadata("tokenizer.ggml.tokens");
         require(tokens && tokens->is_array() && tokens->array()->size() == 3
@@ -153,7 +156,7 @@ void test_rejects_invalid_magic_and_version() {
 
 void test_rejects_tensor_offset_outside_file() {
     const auto path = fixture_path();
-    write_fixture(path, 4096);
+    write_fixture(path, 65536);
     bool rejected = false;
     try {
         (void)inference::GGUFReader{}.read(path);
@@ -162,6 +165,62 @@ void test_rejects_tensor_offset_outside_file() {
     }
     std::filesystem::remove(path);
     require(rejected, "tensor offsets outside the file are rejected");
+}
+
+void test_rejects_overlapping_known_tensor_ranges() {
+    const auto path = fixture_path();
+    write_fixture(path, 64);
+    bool rejected = false;
+    try {
+        (void)inference::GGUFReader{}.read(path);
+    } catch (const inference::GGUFError&) {
+        rejected = true;
+    }
+    std::filesystem::remove(path);
+    require(rejected, "overlapping tensor payload ranges are rejected");
+}
+
+void test_reports_unknown_tensor_storage_without_claiming_full_validation() {
+    const auto path = fixture_path();
+    write_fixture(path, 16384, {'G', 'G', 'U', 'F'}, 3, {1024, 8}, 999);
+    try {
+        const auto file = inference::GGUFReader{}.read(path);
+        require(!file.tensor_ranges_validated && !file.tensors[1].byte_size,
+                "unknown tensor encodings remain inspectable but are not marked validated");
+    } catch (...) {
+        std::filesystem::remove(path);
+        throw;
+    }
+    std::filesystem::remove(path);
+}
+
+void test_reports_target_quantization_layouts() {
+    const auto q4_k = inference::get_ggml_type_info(12);
+    const auto q5_k = inference::get_ggml_type_info(13);
+    const auto q6_k = inference::get_ggml_type_info(14);
+    const auto q8_0 = inference::get_ggml_type_info(8);
+    require(q4_k && q4_k->block_elements == 256 && q4_k->bytes_per_block == 144,
+            "Q4_K block layout");
+    require(q5_k && q5_k->block_elements == 256 && q5_k->bytes_per_block == 176,
+            "Q5_K block layout");
+    require(q6_k && q6_k->block_elements == 256 && q6_k->bytes_per_block == 210,
+            "Q6_K block layout");
+    require(q8_0 && q8_0->block_elements == 32 && q8_0->bytes_per_block == 34,
+            "Q8_0 block layout");
+    require(!inference::get_ggml_type_info(999), "unknown GGML type is not guessed");
+}
+
+void test_rejects_quantized_first_dimension_misalignment() {
+    const auto path = fixture_path();
+    write_fixture(path, 16384, {'G', 'G', 'U', 'F'}, 3, {1023, 8}, 12);
+    bool rejected = false;
+    try {
+        (void)inference::GGUFReader{}.read(path);
+    } catch (const inference::GGUFError&) {
+        rejected = true;
+    }
+    std::filesystem::remove(path);
+    require(rejected, "quantized tensors reject first dimensions not divisible by block size");
 }
 
 void test_rejects_tensor_dimension_product_overflow() {
@@ -185,7 +244,11 @@ int main() {
         test_reads_header_metadata_arrays_and_tensor_info();
         test_rejects_invalid_magic_and_version();
         test_rejects_tensor_offset_outside_file();
+        test_rejects_overlapping_known_tensor_ranges();
+        test_reports_unknown_tensor_storage_without_claiming_full_validation();
         test_rejects_tensor_dimension_product_overflow();
+        test_reports_target_quantization_layouts();
+        test_rejects_quantized_first_dimension_misalignment();
         std::cout << "All GGUF reader tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

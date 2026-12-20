@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <set>
+#include <utility>
 #include <type_traits>
 #include <utility>
 
@@ -142,6 +143,35 @@ const GGUFScalar* GGUFMetadataValue::scalar() const noexcept {
 
 const std::vector<GGUFScalar>* GGUFMetadataValue::array() const noexcept {
     return std::get_if<std::vector<GGUFScalar>>(&value);
+}
+
+
+std::optional<GGMLTypeInfo> get_ggml_type_info(std::uint32_t type) noexcept {
+    // Block layouts follow ggml's public GGML_TYPE_* definitions. Q4_K_M is
+    // a file-level mix of tensor encodings, not a single per-tensor type.
+    switch (type) {
+    case 0: return GGMLTypeInfo{1, 4, false};   // F32
+    case 1: return GGMLTypeInfo{1, 2, false};   // F16
+    case 2: return GGMLTypeInfo{32, 18, true};  // Q4_0
+    case 3: return GGMLTypeInfo{32, 20, true};  // Q4_1
+    case 6: return GGMLTypeInfo{32, 22, true};  // Q5_0
+    case 7: return GGMLTypeInfo{32, 24, true};  // Q5_1
+    case 8: return GGMLTypeInfo{32, 34, true};  // Q8_0
+    case 9: return GGMLTypeInfo{32, 40, true};  // Q8_1
+    case 10: return GGMLTypeInfo{256, 84, true}; // Q2_K
+    case 11: return GGMLTypeInfo{256, 110, true}; // Q3_K
+    case 12: return GGMLTypeInfo{256, 144, true}; // Q4_K
+    case 13: return GGMLTypeInfo{256, 176, true}; // Q5_K
+    case 14: return GGMLTypeInfo{256, 210, true}; // Q6_K
+    case 15: return GGMLTypeInfo{256, 292, true}; // Q8_K
+    case 24: return GGMLTypeInfo{1, 1, false};   // I8
+    case 25: return GGMLTypeInfo{1, 2, false};   // I16
+    case 26: return GGMLTypeInfo{1, 4, false};   // I32
+    case 27: return GGMLTypeInfo{1, 8, false};   // I64
+    case 28: return GGMLTypeInfo{1, 8, false};   // F64
+    case 30: return GGMLTypeInfo{1, 2, false};   // BF16
+    default: return std::nullopt;
+    }
 }
 
 const GGUFMetadataValue* GGUFFile::find_metadata(std::string_view key) const noexcept {
@@ -291,6 +321,35 @@ GGUFFile GGUFReader::read(const std::filesystem::path& path) const {
             throw GGUFError("GGUF tensor absolute byte offset overflows 64-bit arithmetic.");
         }
         tensor.absolute_file_offset = file.tensor_data_offset + tensor.offset;
+
+        const auto type_info = get_ggml_type_info(tensor.ggml_type);
+        if (!type_info) {
+            file.tensor_ranges_validated = false;
+            continue;
+        }
+        if (tensor.dimensions.front() % type_info->block_elements != 0) {
+            throw GGUFError("GGUF tensor's first dimension is not divisible by its storage block size.");
+        }
+        const auto blocks = tensor.element_count / type_info->block_elements;
+        if (blocks > std::numeric_limits<std::uint64_t>::max() / type_info->bytes_per_block) {
+            throw GGUFError("GGUF tensor byte size overflows 64-bit arithmetic.");
+        }
+        tensor.byte_size = blocks * type_info->bytes_per_block;
+        if (*tensor.byte_size > data_size - tensor.offset) {
+            throw GGUFError("GGUF tensor payload extends beyond the end of the file.");
+        }
+    }
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> validated_ranges;
+    for (const auto& tensor : file.tensors) {
+        if (!tensor.byte_size) continue;
+        validated_ranges.emplace_back(tensor.offset, tensor.offset + *tensor.byte_size);
+    }
+    std::sort(validated_ranges.begin(), validated_ranges.end());
+    for (std::size_t index = 1; index < validated_ranges.size(); ++index) {
+        if (validated_ranges[index].first < validated_ranges[index - 1].second) {
+            throw GGUFError("GGUF tensor payload ranges overlap.");
+        }
     }
 
     return file;
