@@ -99,6 +99,7 @@ add_library(inference_core
     src/cpu/cpu_features.cpp
     src/cpu/cpu_backend.cpp
     src/cpu/matmul_f32.cpp
+    src/cpu/sampling.cpp
     src/cpu/matmul_f32_dispatch.cpp
     src/planning/cost_model.cpp
     src/vulkan/vulkan_backend.cpp
@@ -231,6 +232,16 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_cpu_operator_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_cpu_operator_tests COMMAND inference_cpu_operator_tests)
+
+    add_executable(inference_sampling_tests tests/test_sampling.cpp)
+    target_link_libraries(inference_sampling_tests PRIVATE inference::core)
+    target_compile_features(inference_sampling_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_sampling_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_sampling_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_sampling_tests COMMAND inference_sampling_tests)
 
     add_executable(inference_qwen35_recurrent_tests tests/test_qwen35_recurrent.cpp)
     target_link_libraries(inference_qwen35_recurrent_tests PRIVATE inference::core)
