@@ -36,10 +36,11 @@ class DaemonBridge:
         assert self._process.stdout is not None
         ready = self._process.stdout.readline()
         if ready != b"READY\n":
-            self._process.terminate()
+            detail = ready.decode("utf-8", errors="replace").strip()
+            self.close()
             raise RuntimeError(
-                "Inference daemon did not become ready: "
-                + ready.decode("utf-8", errors="replace").strip()
+                "Inference daemon did not become ready"
+                + (f": {detail}" if detail else ".")
             )
 
     @staticmethod
@@ -185,6 +186,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "ok", "model": self.model_id})
             return
         if self.path == "/v1/models":
+            if not self.bridge.is_alive:
+                self._send_json(503, {
+                    "error": {
+                        "message": "Inference daemon is not running",
+                        "type": "server_error",
+                    }
+                })
+                return
             self._send_json(200, {
                 "object": "list",
                 "data": [{"id": self.model_id, "object": "model", "owned_by": "local"}],
