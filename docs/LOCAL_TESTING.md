@@ -47,6 +47,14 @@ python tools/package_runtime.py --build-dir build-local --output-dir dist --vers
 
 The package builder creates an extracted runtime folder and a ZIP archive. It verifies the native daemon and frozen HTTP server are present and writes a SHA-256 manifest. A failed freezer step must not leave an incomplete package folder.
 
+For a repeatable Windows x64 Release build, test and package in one step, run:
+
+```powershell
+.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.2
+```
+
+The script creates an isolated `.package-venv`, installs PyInstaller if needed, configures the Visual Studio x64 generator with Vulkan disabled, runs the full CTest suite, then verifies the extracted package and ZIP. It requires Windows x64, Visual Studio C++ x64 build tools, CMake 3.24+, and Python 3.10+. The output is written to `dist-windows\` by default.
+
 ## Release validation still required
 
 Passing the unit and integration tests does not establish real-model correctness or performance. Before calling a Windows package ready for use, validate it with the target Qwen3.5-0.8B GGUF model, compare generated output against a trusted reference, measure prompt prefill and decode speed, and complete an import-and-chat smoke test through AI Workspace. Vulkan model execution is a separate milestone; the current Vulkan code is a diagnostic F32 matrix path, not the Qwen model execution backend.

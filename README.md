@@ -47,6 +47,14 @@ python tools/package_runtime.py --build-dir build --output-dir dist --version 0.
 
 The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. Build the package on its target operating system; a Windows package must be built on Windows. See [Local build and test workflow](docs/LOCAL_TESTING.md) for the repeatable local procedure. GitHub is used for source organization, not automated builds or tests.
 
+On Windows, run the repeatable native build, test and package script from PowerShell:
+
+```powershell
+.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.2
+```
+
+It configures an x64 Release build with Vulkan disabled, builds the native runtime, runs CTest, creates an isolated PyInstaller environment, assembles the package, and validates both executable hashes against the manifest. It requires CMake 3.24+, Visual Studio C++ x64 build tools, and Python 3.10+. The AI Workspace repository provides a one-click launcher that runs this engine build and then builds the app installer.
+
 ## Documentation
 
 - [Architecture and heterogeneous execution](docs/ARCHITECTURE.md)
