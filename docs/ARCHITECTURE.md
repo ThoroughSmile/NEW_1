@@ -57,6 +57,8 @@ The VK_EXT_memory_budget extension can provide a changing memory budget and usag
 
 Device discovery is not GPU execution. The Vulkan backend does not advertise an inference kernel until an actual implementation is registered and tested.
 
+The initial F32 executor has both a one-shot matrix path and a resident-RHS path. The resident path uploads fixed weights once and reuses the device buffer while accepting new activation matrices. The current diagnostic executor reads each output back to host memory, so it does not yet support chaining multiple model operations without intermediate readback. Production graph execution must extend this to device-resident intermediate tensors.
+
 Correctness-first reference kernels establish expected behavior. Optimized kernels must pass differential tests against them.
 
 ### Memory manager

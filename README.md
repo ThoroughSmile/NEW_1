@@ -31,7 +31,7 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/inference_gpu_microbench
 ```
 
-The device probe reports Vulkan devices and capabilities when the Vulkan SDK is available. When both Vulkan and a GLSL-to-SPIR-V compiler are available, the engine also builds a baseline F32 matrix shader and exposes a standalone Vulkan execution test. That test compares compute results with the CPU reference. The separate GPU microbenchmark requires a physical integrated or discrete GPU and exits with code 2 when none is available; it does not count software Vulkan devices as GPUs. These are diagnostic matrix kernels, not a model inference runtime.
+The device probe reports Vulkan devices and capabilities when the Vulkan SDK is available. When both Vulkan and a GLSL-to-SPIR-V compiler are available, the engine builds a baseline F32 matrix shader and exposes a standalone Vulkan execution test that compares results with the CPU reference. The Vulkan executor also exposes a resident-RHS path: fixed weights can be uploaded once, then reused while new activation matrices are uploaded for subsequent operations. The GPU microbenchmark uses one resident projection weight across decode-like and prefill-like shapes; it requires a physical integrated or discrete GPU and exits with code 2 when none is available. It does not count software Vulkan devices as GPUs. These are diagnostic matrix kernels, not a model inference runtime. The current path still reads each output back to host memory; persistent device-to-device graph execution remains future work.
 
 ## Documentation
 

@@ -28,6 +28,7 @@
 - [x] CPU-versus-GPU diagnostic benchmark for Qwen-sized projection shapes.
 - [x] Explicit resident-RHS upload path for fixed model weights and changing activations.
 - [x] Steady-state benchmark separates one-time weight upload from per-operation activation upload.
+- [ ] Add device-resident output handles and device-to-device operation chaining to avoid per-layer readback.
 - [ ] Add GPU timestamp queries to isolate device execution.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 
