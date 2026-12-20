@@ -27,6 +27,7 @@ public:
         std::uint64_t max_decoded_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL);
 
     [[nodiscard]] const DecodedF32Tensor& tensor(std::string_view name);
+    [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
     [[nodiscard]] std::span<const float> embedding_row(std::uint32_t token_id);
 
     // Weight layout follows GGUF/ggml: dimensions [input, output], with input

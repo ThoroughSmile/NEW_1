@@ -20,6 +20,10 @@ Qwen35WeightStore::Qwen35WeightStore(
     }
 }
 
+bool Qwen35WeightStore::has_tensor(std::string_view name) const noexcept {
+    return model_.find_tensor(name) != nullptr;
+}
+
 const DecodedF32Tensor& Qwen35WeightStore::tensor(std::string_view name) {
     const auto cached = tensors_.find(name);
     if (cached != tensors_.end()) return cached->second;

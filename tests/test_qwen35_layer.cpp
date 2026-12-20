@@ -1,0 +1,73 @@
+#include "inference/cpu/qwen35_layer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void require(bool condition,const std::string& message){if(!condition)throw std::runtime_error(message);}
+void put_f16(std::vector<std::byte>& storage,std::size_t offset,std::uint16_t bits){
+    storage[offset]=static_cast<std::byte>(bits&0xffU);
+    storage[offset+1]=static_cast<std::byte>((bits>>8U)&0xffU);
+}
+void add_zero_f16_tensor(inference::GGUFLoadedModel& model,const std::string& name,
+                         std::vector<std::uint64_t> dims,bool ones=false){
+    std::uint64_t count=1;for(auto d:dims)count*=d;
+    const auto offset=model.tensor_storage.size();
+    const auto bytes=static_cast<std::size_t>(count*2U);
+    model.tensor_storage.resize(offset+bytes,std::byte{0});
+    if(ones)for(std::size_t i=0;i<count;++i)put_f16(model.tensor_storage,offset+i*2U,0x3c00U);
+    inference::GGUFTensorInfo t;t.name=name;t.dimensions=std::move(dims);t.ggml_type=1;
+    t.element_count=count;t.offset=offset;t.absolute_file_offset=offset;t.byte_size=bytes;
+    model.file.tensors.push_back(std::move(t));
+}
+inference::GGUFLoadedModel make_zero_block_weights(){
+    inference::GGUFLoadedModel m;m.file.tensor_ranges_validated=true;
+    add_zero_f16_tensor(m,"blk.0.attn_norm.weight",{1024},true);
+    add_zero_f16_tensor(m,"blk.0.attn_qkv_gate.weight",{1024,8192});
+    add_zero_f16_tensor(m,"blk.0.ssm_conv1d.weight",{4,6144});
+    add_zero_f16_tensor(m,"blk.0.ssm_dt.bias",{16});
+    add_zero_f16_tensor(m,"blk.0.ssm_a",{16});
+    add_zero_f16_tensor(m,"blk.0.ssm_beta_alpha.weight",{1024,32});
+    add_zero_f16_tensor(m,"blk.0.ssm_norm.weight",{128},true);
+    add_zero_f16_tensor(m,"blk.0.ssm_out.weight",{2048,1024});
+    add_zero_f16_tensor(m,"blk.0.post_attention_norm.weight",{1024},true);
+    add_zero_f16_tensor(m,"blk.0.ffn_gate.weight",{1024,3584});
+    add_zero_f16_tensor(m,"blk.0.ffn_up.weight",{1024,3584});
+    add_zero_f16_tensor(m,"blk.0.ffn_down.weight",{3584,1024});
+    return m;
+}
+inference::Qwen35Config config(){
+    inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;
+    c.ssm_convolution_kernel=4;c.ssm_inner_size=2048;c.ssm_state_size=128;
+    c.ssm_time_step_rank=16;c.ssm_group_count=16;c.recurrent_layers.assign(24,true);
+    return c;
+}
+void test_zero_weights_preserve_residual_and_advance_state(){
+    auto model=make_zero_block_weights();inference::Qwen35WeightStore weights(model);
+    inference::Qwen35RecurrentLayerState state;std::vector<float> input(1024),output(1024);
+    for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<float>(i%11)*0.1F-0.4F;
+    inference::qwen35_recurrent_block_step_f32(weights,config(),0,input,state,output);
+    for(std::size_t i=0;i<input.size();++i)require(std::abs(output[i]-input[i])<1e-5F,"zero recurrent/FFN weights preserve the residual");
+    require(weights.cached_tensor_count()==12,"recurrent block materializes only its twelve required tensors");
+    require(weights.decoded_bytes()>0,"lazy weight cache tracks decoded data");
+    require(std::all_of(state.delta.values.begin(),state.delta.values.end(),[](float v){return v==0.0F;}),"zero recurrent inputs keep the delta state zero");
+}
+void test_rejects_non_recurrent_layer_and_bad_hidden_shape(){
+    auto model=make_zero_block_weights();inference::Qwen35WeightStore weights(model);
+    auto c=config();c.recurrent_layers[0]=false;inference::Qwen35RecurrentLayerState state;
+    std::vector<float> x(1024),y(1024);bool rejected=false;
+    try{inference::qwen35_recurrent_block_step_f32(weights,c,0,x,state,y);}catch(const std::invalid_argument&){rejected=true;}
+    require(rejected,"full attention layer cannot enter recurrent block");
+    c=config();rejected=false;std::vector<float> short_x(8);
+    try{inference::qwen35_recurrent_block_step_f32(weights,c,0,short_x,state,y);}catch(const std::invalid_argument&){rejected=true;}
+    require(rejected,"wrong hidden size rejected");
+}
+}
+int main(){try{test_zero_weights_preserve_residual_and_advance_state();test_rejects_non_recurrent_layer_and_bad_hidden_shape();std::cout<<"Qwen3.5 recurrent block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
