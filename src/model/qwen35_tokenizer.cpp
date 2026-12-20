@@ -453,7 +453,7 @@ std::optional<std::uint32_t> Qwen35Tokenizer::token_id(std::string_view token) c
     return found->second;
 }
 
-bool Qwen35Tokenizer::is_end_of_turn(std::uint32_t token) const noexcept {
+bool Qwen35Tokenizer::is_end_of_turn(std::uint32_t token) const {
     if (eos_token_id_ && token == *eos_token_id_) return true;
     const auto is_id = [&](std::string_view spelling) {
         const auto found = token_to_id_.find(std::string(spelling));

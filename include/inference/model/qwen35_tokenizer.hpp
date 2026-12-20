@@ -19,7 +19,7 @@ public:
     [[nodiscard]] static Qwen35Tokenizer from_gguf(const GGUFFile& file);
 
     [[nodiscard]] std::optional<std::uint32_t> token_id(std::string_view token) const;
-    [[nodiscard]] bool is_end_of_turn(std::uint32_t token) const noexcept;
+    [[nodiscard]] bool is_end_of_turn(std::uint32_t token) const;
     [[nodiscard]] std::string format_user_prompt(std::string_view prompt) const;
 
     [[nodiscard]] std::vector<std::uint32_t> encode(

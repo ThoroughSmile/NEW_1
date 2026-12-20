@@ -26,9 +26,20 @@ bool parse_count(std::string_view value, std::size_t& result) {
 
 std::uint32_t greedy_token(const std::vector<float>& logits) {
     if (logits.empty()) throw std::runtime_error("Model returned an empty vocabulary logit vector.");
-    const auto best = std::max_element(logits.begin(), logits.end());
-    if (!std::isfinite(*best)) throw std::runtime_error("Model logits contain no finite maximum.");
-    return static_cast<std::uint32_t>(std::distance(logits.begin(), best));
+    std::size_t best_index = 0;
+    float best_value = -std::numeric_limits<float>::infinity();
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        const float value = logits[i];
+        if (std::isnan(value)) throw std::runtime_error("Model logits contain NaN.");
+        if (value > best_value) {
+            best_value = value;
+            best_index = i;
+        }
+    }
+    if (!std::isfinite(best_value)) {
+        throw std::runtime_error("Model logits contain no finite candidate token.");
+    }
+    return static_cast<std::uint32_t>(best_index);
 }
 
 } // namespace
