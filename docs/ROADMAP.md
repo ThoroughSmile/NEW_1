@@ -32,10 +32,10 @@
 - [x] Move uploaded activations and generated outputs into the shared aligned tensor pool; retire prior internal activation slots after each completed operation.
 - [x] Add independently addressable resident F32 weight slots with handle-based selection and explicit release.
 - [x] Suballocate persistent F32 tensors from a shared aligned Vulkan buffer; retain shape metadata, coalesce released ranges, and grow with optional memory-budget headroom checks.
-- [ ] Add GPU timestamp queries to isolate device execution.
+- [x] Add optional Vulkan timestamp queries to isolate device execution from host submit-to-fence time.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 
-Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload (including host staging), dispatch/fence completion, and readback. The current dispatch timing is a host wall-clock measurement, not a GPU timestamp.
+Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload (including host staging), device execution where timestamps are supported, host dispatch/fence completion, and readback.
 
 ## Stage 3 — graph and model ingestion
 - [ ] Tensor metadata and storage abstractions.

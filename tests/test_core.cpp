@@ -434,6 +434,11 @@ void test_vulkan_matmul_when_available() {
     require(first_chain_step.timings.readback_us == 0.0
                 && first_chain_step.timings.upload_us == 0.0,
             "handle-selected resident operation has no host activation transfer");
+    require(first_chain_step.timings.gpu_timestamps_available
+                == first_chain_step.timings.gpu_timing_valid
+                && std::isfinite(first_chain_step.timings.device_execution_us)
+                && first_chain_step.timings.device_execution_us >= 0.0,
+            "device timestamp availability and measured duration are reported consistently");
     const auto after_first_chain = executor.tensor_pool_stats();
     require(after_first_chain.resident_tensor_count == 4
                 && after_first_chain.resident_weight_count == 4,
@@ -446,6 +451,11 @@ void test_vulkan_matmul_when_available() {
     require(second_chain_step.timings.readback_us == 0.0
                 && second_chain_step.timings.upload_us == 0.0,
             "second handle-selected operation has no host activation transfer");
+    require(second_chain_step.timings.gpu_timestamps_available
+                == second_chain_step.timings.gpu_timing_valid
+                && std::isfinite(second_chain_step.timings.device_execution_us)
+                && second_chain_step.timings.device_execution_us >= 0.0,
+            "second operation reports valid device timing or an explicit unsupported state");
     const auto after_second_chain = executor.tensor_pool_stats();
     require(after_second_chain.resident_tensor_count == 4
                 && after_second_chain.resident_weight_count == 4,

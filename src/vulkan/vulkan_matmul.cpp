@@ -47,6 +47,9 @@ struct VulkanMatmulExecutor::Impl {
     VkCommandPool command_pool{VK_NULL_HANDLE};
     VkCommandBuffer command_buffer{VK_NULL_HANDLE};
     VkFence fence{VK_NULL_HANDLE};
+    VkQueryPool timestamp_query_pool{VK_NULL_HANDLE};
+    std::uint32_t timestamp_valid_bits{0};
+    double timestamp_period_ns{0.0};
     VkDescriptorSetLayout descriptor_set_layout{VK_NULL_HANDLE};
     VkDescriptorPool descriptor_pool{VK_NULL_HANDLE};
     VkDescriptorSet descriptor_set{VK_NULL_HANDLE};
@@ -117,6 +120,9 @@ struct VulkanMatmulExecutor::Impl {
             tensor_allocator.reset();
             cleanup_buffer(tensor_pool);
             cleanup_buffer(device_b);
+            if (timestamp_query_pool != VK_NULL_HANDLE) {
+                vkDestroyQueryPool(device, timestamp_query_pool, nullptr);
+            }
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (pipeline_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
             if (descriptor_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
@@ -135,6 +141,9 @@ struct VulkanMatmulExecutor::Impl {
         command_pool = VK_NULL_HANDLE;
         command_buffer = VK_NULL_HANDLE;
         fence = VK_NULL_HANDLE;
+        timestamp_query_pool = VK_NULL_HANDLE;
+        timestamp_valid_bits = 0;
+        timestamp_period_ns = 0.0;
         descriptor_set_layout = VK_NULL_HANDLE;
         descriptor_pool = VK_NULL_HANDLE;
         descriptor_set = VK_NULL_HANDLE;
@@ -479,6 +488,47 @@ struct VulkanMatmulExecutor::Impl {
               "vkWaitForFences");
     }
 
+    void record_timestamp_start(VkCommandBuffer command) const noexcept {
+        if (timestamp_query_pool == VK_NULL_HANDLE) return;
+        vkCmdResetQueryPool(command, timestamp_query_pool, 0, 2);
+        vkCmdWriteTimestamp(
+            command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamp_query_pool, 0);
+    }
+
+    void record_timestamp_end(VkCommandBuffer command) const noexcept {
+        if (timestamp_query_pool == VK_NULL_HANDLE) return;
+        vkCmdWriteTimestamp(
+            command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamp_query_pool, 1);
+    }
+
+    [[nodiscard]] bool read_device_execution_time(double& output_us) const noexcept {
+        output_us = 0.0;
+        if (timestamp_query_pool == VK_NULL_HANDLE || timestamp_valid_bits == 0
+            || timestamp_period_ns <= 0.0) {
+            return false;
+        }
+
+        std::array<std::uint64_t, 2> timestamps{};
+        const auto result = vkGetQueryPoolResults(
+            device,
+            timestamp_query_pool,
+            0,
+            2,
+            sizeof(timestamps),
+            timestamps.data(),
+            sizeof(std::uint64_t),
+            VK_QUERY_RESULT_64_BIT);
+        if (result != VK_SUCCESS) return false;
+
+        std::uint64_t elapsed_ticks = timestamps[1] - timestamps[0];
+        if (timestamp_valid_bits < 64) {
+            const auto mask = (std::uint64_t{1} << timestamp_valid_bits) - 1U;
+            elapsed_ticks &= mask;
+        }
+        output_us = static_cast<double>(elapsed_ticks) * timestamp_period_ns / 1000.0;
+        return true;
+    }
+
     bool initialize(const std::string& device_id, std::string& diagnostic) {
         if (initialized) {
             diagnostic = "Vulkan matmul executor is already initialized.";
@@ -573,6 +623,8 @@ struct VulkanMatmulExecutor::Impl {
                 throw std::runtime_error("Selected Vulkan device has no compute-capable queue.");
             }
             queue_family_index = chosen_family;
+            timestamp_valid_bits = queue_families[queue_family_index].timestampValidBits;
+            timestamp_period_ns = static_cast<double>(properties.limits.timestampPeriod);
 
             const float queue_priority = 1.0F;
             VkDeviceQueueCreateInfo queue_info{};
@@ -624,6 +676,22 @@ struct VulkanMatmulExecutor::Impl {
             VkFenceCreateInfo fence_info{};
             fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             check(vkCreateFence(device, &fence_info, nullptr, &fence), "vkCreateFence");
+
+            if (timestamp_valid_bits > 0 && timestamp_period_ns > 0.0) {
+                VkQueryPoolCreateInfo timestamp_info{};
+                timestamp_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                timestamp_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                timestamp_info.queryCount = 2;
+                // Profiling is optional: a query-pool allocation failure must not
+                // prevent the correctness-first Vulkan executor from initializing.
+                if (vkCreateQueryPool(
+                        device, &timestamp_info, nullptr, &timestamp_query_pool) != VK_SUCCESS) {
+                    timestamp_query_pool = VK_NULL_HANDLE;
+                }
+            } else {
+                timestamp_valid_bits = 0;
+                timestamp_period_ns = 0.0;
+            }
 
             VkDescriptorSetLayoutBinding bindings[3]{};
             for (std::uint32_t i = 0; i < 3; ++i) {
@@ -1275,12 +1343,18 @@ struct VulkanMatmulExecutor::Impl {
                 const std::uint32_t shape[3] = {rows, reduction, columns};
                 vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                     0, sizeof(shape), shape);
+                record_timestamp_start(command);
                 vkCmdDispatch(command,
                     static_cast<std::uint32_t>(dispatch_x),
                     static_cast<std::uint32_t>(dispatch_y), 1);
+                record_timestamp_end(command);
             });
             result.timings.dispatch_wait_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_compute).count();
+            result.timings.gpu_timestamps_available =
+                timestamp_query_pool != VK_NULL_HANDLE;
+            result.timings.gpu_timing_valid =
+                read_device_execution_time(result.timings.device_execution_us);
 
             if (previous_activation_handle != weight_tensor_handle) {
                 const auto previous = resident_tensors.find(previous_activation_handle);

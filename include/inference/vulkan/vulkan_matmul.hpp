@@ -12,7 +12,10 @@ struct VulkanMatmulTimings {
     bool buffers_reallocated{false};
     double allocation_us{0.0};
     double upload_us{0.0};
-    double dispatch_wait_us{0.0};
+    double dispatch_wait_us{0.0}; // Host submit-to-fence wall-clock time.
+    bool gpu_timestamps_available{false};
+    bool gpu_timing_valid{false};
+    double device_execution_us{0.0};
     double readback_us{0.0};
     double total_us{0.0};
 };
