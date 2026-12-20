@@ -1,306 +1,78 @@
-cmake_minimum_required(VERSION 3.24)
+# First usable release: completion gates
 
-project(CustomInferenceEngine VERSION 0.1.0
-    DESCRIPTION "Native heterogeneous CPU/GPU inference engine"
-    LANGUAGES CXX
-)
+This document is the authoritative checklist for the first usable engine release. Work is complete only when every required gate below is verified. Implementing code or adding a test does not count as passing that test.
 
-option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
-option(INFERENCE_BUILD_BENCHMARKS "Build benchmark and diagnostic tools" ON)
-option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
-option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
+## Fixed first-release scope
 
-set(Vulkan_FOUND FALSE)
-if(INFERENCE_ENABLE_VULKAN)
-    find_package(Vulkan QUIET)
-endif()
+- One supported model family and size: Qwen3.5 0.8B text generation.
+- Model format: GGUF, with the quantization types actually supported by the current decoder.
+- Execution: CPU only for model inference. The Vulkan F32 backend remains diagnostic and is not connected to the Qwen graph.
+- Context ceiling: 4096 tokens.
+- Interface: local loopback OpenAI-compatible `/v1/chat/completions`, with streaming.
+- Target package: Windows x64 first; Linux CPU build remains a CI target.
+- Integration target: AI Workspace Settings → Runtime → Manage Inference.
 
-set(INFERENCE_HAS_VULKAN_MATMUL 0)
-if(Vulkan_FOUND)
-    find_program(INFERENCE_GLSLC NAMES glslc
-        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32")
-    find_program(INFERENCE_GLSLANG_VALIDATOR NAMES glslangValidator
-        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32")
+No CUDA, Metal, multi-GPU, heterogeneous scheduling, 4B support, embeddings, vision, or speculative kernel tuning is required to meet this first-release scope.
 
-    if(INFERENCE_GLSLC OR INFERENCE_GLSLANG_VALIDATOR)
-        set(INFERENCE_SHADER_SOURCE "${PROJECT_SOURCE_DIR}/shaders/matmul_f32.comp")
-        set(INFERENCE_SHADER_BINARY "${CMAKE_CURRENT_BINARY_DIR}/shaders/matmul_f32.comp.spv")
-        set(INFERENCE_SHADER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/matmul_f32_shader.hpp")
+## Implemented in source (not equivalent to validated)
 
-        if(INFERENCE_GLSLC)
-            add_custom_command(
-                OUTPUT "${INFERENCE_SHADER_BINARY}"
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-                COMMAND "${INFERENCE_GLSLC}" --target-env=vulkan1.1 -O
-                        -o "${INFERENCE_SHADER_BINARY}" "${INFERENCE_SHADER_SOURCE}"
-                DEPENDS "${INFERENCE_SHADER_SOURCE}"
-                VERBATIM
-            )
-        else()
-            add_custom_command(
-                OUTPUT "${INFERENCE_SHADER_BINARY}"
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-                COMMAND "${INFERENCE_GLSLANG_VALIDATOR}" -V --target-env vulkan1.1
-                        -S comp -o "${INFERENCE_SHADER_BINARY}" "${INFERENCE_SHADER_SOURCE}"
-                DEPENDS "${INFERENCE_SHADER_SOURCE}"
-                VERBATIM
-            )
-        endif()
+- GGUF metadata and tensor loading, tensor schema and Qwen3.5 configuration checks.
+- CPU block dequantization and Qwen3.5 weight access.
+- Byte-level tokenizer, stop-token handling, and multi-message chat formatting.
+- Qwen3.5 recurrent and full-attention layer steps with persistent per-request state.
+- CPU per-token model execution, sampling, command-line generation, and a persistent native daemon.
+- Loopback HTTP bridge with OpenAI-compatible model listing, non-streaming responses, SSE streaming, and usage reporting.
+- CPU F32 kernels and separate Vulkan F32 diagnostics, including resident weights, tensor pooling, and timestamps.
 
-        add_custom_command(
-            OUTPUT "${INFERENCE_SHADER_HEADER}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-            COMMAND ${CMAKE_COMMAND}
-                -DINPUT_FILE="${INFERENCE_SHADER_BINARY}"
-                -DOUTPUT_FILE="${INFERENCE_SHADER_HEADER}"
-                -P "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
-            DEPENDS "${INFERENCE_SHADER_BINARY}" "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
-            VERBATIM
-        )
-        add_custom_target(inference_shaders DEPENDS "${INFERENCE_SHADER_HEADER}")
-        set(INFERENCE_HAS_VULKAN_MATMUL 1)
-        message(STATUS "Vulkan F32 shader: will be compiled and embedded")
-    else()
-        message(STATUS "Vulkan F32 shader: disabled (glslc/glslangValidator not found)")
-    endif()
-endif()
+## Required release gates
 
-set(INFERENCE_HAS_AVX2_KERNEL 0)
-set(INFERENCE_CPU_SOURCES)
-if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86|X86")
-    if(MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        list(APPEND INFERENCE_CPU_SOURCES src/cpu/matmul_f32_avx2.cpp src/cpu/matmul_f32_avx2_fma.cpp)
-        set(INFERENCE_HAS_AVX2_KERNEL 1)
-        if(MSVC)
-            set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-        else()
-            set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
-            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-        endif()
-    endif()
-endif()
+### Gate 1 — Reproducible build and tests
+- [ ] CMake configure/build succeeds on Windows x64 in CPU-only mode.
+- [ ] CMake configure/build succeeds on Linux in CPU-only mode.
+- [ ] All CTest tests pass on both platforms.
+- [ ] A Vulkan-enabled build compiles the shader and passes its conditional correctness tests on a real Vulkan-capable runner. This is a separate backend gate, not a prerequisite for CPU model inference.
+- [ ] CI failures are actionable and include logs; a job that fails before running steps is not evidence of a source failure or a pass.
 
-add_library(inference_core
-    src/cpu/operators_f32.cpp
-    src/cpu/qwen35_recurrent.cpp
-    src/cpu/qwen35_layer.cpp
-    src/cpu/qwen35_attention.cpp
-    src/cpu/qwen35_executor.cpp
-    src/core/device.cpp
-    src/model/gguf_reader.cpp
-    src/model/dequantize.cpp
-    src/model/gguf_model.cpp
-    src/model/qwen35_config.cpp
-    src/model/qwen35_model.cpp
-    src/model/qwen35_tokenizer.cpp
-    src/model/qwen35_tensor_schema.cpp
-    src/model/qwen35_weights.cpp
-    src/cpu/cpu_features.cpp
-    src/cpu/cpu_backend.cpp
-    src/cpu/matmul_f32.cpp
-    src/cpu/matmul_f32_dispatch.cpp
-    src/planning/cost_model.cpp
-    src/vulkan/vulkan_backend.cpp
-    src/vulkan/vulkan_matmul.cpp
-    ${INFERENCE_CPU_SOURCES}
-)
-add_library(inference::core ALIAS inference_core)
+### Gate 2 — Real-model correctness
+- [ ] Load the exact Qwen3.5 0.8B GGUF target and record its metadata, tensor inventory, quantization types, and tokenizer metadata.
+- [ ] Compare decoded tensor blocks with an independent reference for every target quantization type.
+- [ ] Compare prompt token IDs and per-layer/intermediate values or final logits against a trusted reference runtime on fixed prompts.
+- [ ] Specifically validate Gated DeltaNet log-A decay, recurrent state updates, attention/RoPE, normalization, output projection, and stop-token behavior.
+- [ ] Compare deterministic greedy and seeded-sampling generations on fixed prompts. Record mismatches rather than treating plausible-looking text as proof.
 
-target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
-if(INFERENCE_HAS_VULKAN_MATMUL)
-    target_include_directories(inference_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    add_dependencies(inference_core inference_shaders)
-endif()
-target_compile_features(inference_core PUBLIC cxx_std_20)
-target_compile_definitions(inference_core PRIVATE
-    INFERENCE_HAS_VULKAN=$<BOOL:${Vulkan_FOUND}>
-    INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
-    INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
-    INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
-)
+### Gate 3 — Daemon and HTTP contract
+- [ ] Verify one model load, multiple sequential requests, stream and non-stream responses, cancellation/connection loss behavior, and graceful shutdown.
+- [ ] Verify Workspace request fields and generation options are either honored or explicitly reported unsupported.
+- [ ] Verify prompt/completion token counts and measured first-token/decode timings are correct.
+- [ ] Test invalid input, oversized bodies, malformed protocol frames, daemon crash/restart, and port conflicts.
 
-if(Vulkan_FOUND)
-    target_link_libraries(inference_core PRIVATE Vulkan::Vulkan)
-    message(STATUS "Vulkan backend: enabled")
-else()
-    message(STATUS "Vulkan backend: disabled (Vulkan SDK/loader development files not found)")
-endif()
+### Gate 4 — Portable Windows package
+- [ ] Produce a reproducible Windows x64 CPU package containing `inference_daemon.exe`, `inference_generate.exe`, `inference_server.py`, required runtime dependencies, version metadata, and SHA-256 manifest.
+- [ ] Verify the package on a clean Windows environment without relying on a developer build tree.
+- [ ] Add an installable artifact/release with a documented upgrade and rollback path.
 
-if(INFERENCE_HAS_AVX2_KERNEL)
-    message(STATUS "AVX2 CPU kernel: compiled (runtime capability check remains enabled)")
-else()
-    message(STATUS "AVX2 CPU kernel: not compiled; portable blocked kernel will be used")
-endif()
+### Gate 5 — Workspace integration
+- [ ] Add Settings → Runtime → Manage Inference.
+- [ ] Allow installing/selecting the packaged native engine without removing or altering the existing llama.cpp runtime.
+- [ ] Keep the existing llama.cpp path as the default until the native engine is explicitly selected.
+- [ ] Route model inventory, load/unload, chat streaming, metrics, and shutdown through the selected runtime.
+- [ ] Preserve existing model storage where supported and prevent stopping processes not owned by Workspace.
+- [ ] Pass the existing Workspace chat, cancellation, and basic settings tests with each runtime.
 
-if(MSVC)
-    target_compile_options(inference_core PRIVATE /W4 /permissive- /EHsc)
-else()
-    target_compile_options(inference_core PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+### Gate 6 — Matched performance evaluation
+- [ ] Benchmark the same GGUF, prompt, context, output limit, quantization, and hardware against llama.cpp CPU.
+- [ ] Record model load time, prompt processing rate, time to first token, steady decode tokens/sec, end-to-end latency, memory use, and variance.
+- [ ] Keep the native engine selectable as experimental until correctness is established; performance improvements are not assumed.
+- [ ] Only implement optimizations that address a measured bottleneck and preserve correctness.
 
-if(INFERENCE_BUILD_TESTS)
-    include(CTest)
-    enable_testing()
-    add_executable(inference_core_tests tests/test_core.cpp)
-    target_link_libraries(inference_core_tests PRIVATE inference::core)
-    target_compile_features(inference_core_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_core_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_core_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_core_tests COMMAND inference_core_tests)
+## Separate follow-on work (not first-release blockers)
 
-    add_executable(inference_gguf_tests tests/test_gguf_reader.cpp)
-    target_link_libraries(inference_gguf_tests PRIVATE inference::core)
-    target_compile_features(inference_gguf_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_gguf_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_gguf_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_gguf_tests COMMAND inference_gguf_tests)
+- Connect Vulkan operations to the actual Qwen model graph and validate on physical hardware.
+- Build a measured CPU/GPU operation planner and cooperative partitioning.
+- Add quantized GPU kernels, SIMD variants, and kernel fusion.
+- Add larger Qwen sizes, CUDA, Metal, and broader model families.
+- Optimize prefill and decode after the matched baseline is available.
 
-    add_executable(inference_dequantize_tests tests/test_dequantize.cpp)
-    target_link_libraries(inference_dequantize_tests PRIVATE inference::core)
-    target_compile_features(inference_dequantize_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_dequantize_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_dequantize_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_dequantize_tests COMMAND inference_dequantize_tests)
+## Release definition of done
 
-    add_executable(inference_model_loader_tests tests/test_gguf_model.cpp)
-    target_link_libraries(inference_model_loader_tests PRIVATE inference::core)
-    target_compile_features(inference_model_loader_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_model_loader_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_model_loader_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_model_loader_tests COMMAND inference_model_loader_tests)
-
-    add_executable(inference_qwen35_config_tests tests/test_qwen35_config.cpp)
-    target_link_libraries(inference_qwen35_config_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_config_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_config_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_config_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_config_tests COMMAND inference_qwen35_config_tests)
-
-    add_executable(inference_qwen35_tokenizer_tests tests/test_qwen35_tokenizer.cpp)
-    target_link_libraries(inference_qwen35_tokenizer_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_tokenizer_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_tokenizer_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_tokenizer_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_tokenizer_tests COMMAND inference_qwen35_tokenizer_tests)
-
-    add_executable(inference_qwen35_schema_tests tests/test_qwen35_tensor_schema.cpp)
-    target_link_libraries(inference_qwen35_schema_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_schema_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_schema_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_schema_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_schema_tests COMMAND inference_qwen35_schema_tests)
-
-    add_executable(inference_qwen35_weights_tests tests/test_qwen35_weights.cpp)
-    target_link_libraries(inference_qwen35_weights_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_weights_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_weights_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_weights_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_weights_tests COMMAND inference_qwen35_weights_tests)
-
-    add_executable(inference_cpu_operator_tests tests/test_operators_f32.cpp)
-    target_link_libraries(inference_cpu_operator_tests PRIVATE inference::core)
-    target_compile_features(inference_cpu_operator_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_cpu_operator_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_cpu_operator_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_cpu_operator_tests COMMAND inference_cpu_operator_tests)
-
-    add_executable(inference_qwen35_recurrent_tests tests/test_qwen35_recurrent.cpp)
-    target_link_libraries(inference_qwen35_recurrent_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_recurrent_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_recurrent_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_recurrent_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_recurrent_tests COMMAND inference_qwen35_recurrent_tests)
-
-    add_executable(inference_qwen35_model_tests tests/test_qwen35_model.cpp)
-    target_link_libraries(inference_qwen35_model_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_model_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_model_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_model_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_model_tests COMMAND inference_qwen35_model_tests)
-
-    add_executable(inference_qwen35_layer_tests tests/test_qwen35_layer.cpp)
-    target_link_libraries(inference_qwen35_layer_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_layer_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_layer_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_layer_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_layer_tests COMMAND inference_qwen35_layer_tests)
-
-    add_executable(inference_qwen35_attention_tests tests/test_qwen35_attention.cpp)
-    target_link_libraries(inference_qwen35_attention_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_attention_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_attention_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_attention_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_attention_tests COMMAND inference_qwen35_attention_tests)
-
-    add_executable(inference_qwen35_executor_tests tests/test_qwen35_executor.cpp)
-    target_link_libraries(inference_qwen35_executor_tests PRIVATE inference::core)
-    target_compile_features(inference_qwen35_executor_tests PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_qwen35_executor_tests PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_qwen35_executor_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME inference_qwen35_executor_tests COMMAND inference_qwen35_executor_tests)
-endif()
-
-if(INFERENCE_BUILD_BENCHMARKS)
-    add_executable(inference_model_inspect tools/model_inspect.cpp)
-    target_link_libraries(inference_model_inspect PRIVATE inference::core)
-    target_compile_features(inference_model_inspect PRIVATE cxx_std_20)
-
-    add_executable(inference_cpu_microbench tools/cpu_microbench.cpp)
-    target_link_libraries(inference_cpu_microbench PRIVATE inference::core)
-    target_compile_features(inference_cpu_microbench PRIVATE cxx_std_20)
-
-    add_executable(inference_device_probe tools/device_probe.cpp)
-    target_link_libraries(inference_device_probe PRIVATE inference::core)
-    target_compile_features(inference_device_probe PRIVATE cxx_std_20)
-
-    add_executable(inference_gpu_microbench tools/gpu_microbench.cpp)
-    target_link_libraries(inference_gpu_microbench PRIVATE inference::core)
-    target_compile_features(inference_gpu_microbench PRIVATE cxx_std_20)
-endif()
-
-## Correctness note
-
-The recurrent decay path treats GGUF `ssm_a` as the stored log-A parameter and transforms it as `-exp(ssm_a) * softplus(alpha + dt_bias)`. This must still be validated against real-model reference logits.
+A clean Windows installation can install or select the native runtime in Workspace, load a supported Qwen3.5 0.8B GGUF, and generate correct streamed responses. The same model path passes fixed reference-correctness checks, all required tests pass, failures are diagnosable, and matched benchmark data is published. No claim that it beats llama.cpp is made unless the measured results support it.

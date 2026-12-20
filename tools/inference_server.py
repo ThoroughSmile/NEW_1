@@ -163,7 +163,10 @@ class Handler(BaseHTTPRequestHandler):
             if requested_model not in (MODEL_ID, "default"):
                 raise ValueError(f"Unknown model: {requested_model}")
 
-            max_tokens = body.get("max_tokens", body.get("max_completion_tokens", 128))
+            max_tokens = body.get(
+                "max_tokens",
+                body.get("max_completion_tokens", body.get("max_output_tokens", 128)),
+            )
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not (1 <= max_tokens <= 4096):
                 raise ValueError("max_tokens must be an integer between 1 and 4096.")
             temperature = body.get("temperature", 0.7)
@@ -248,6 +251,11 @@ class Handler(BaseHTTPRequestHandler):
                 "created": created,
                 "model": MODEL_ID,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": result["finish_reason"]}],
+                "usage": {
+                    "prompt_tokens": result["prompt_tokens"],
+                    "completion_tokens": result["completion_tokens"],
+                    "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+                },
             })
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()

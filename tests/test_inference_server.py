@@ -100,6 +100,15 @@ class InferenceServerTests(unittest.TestCase):
         self.assertEqual(self.bridge.calls[-1]["messages"][1]["content"], "Say hello.")
         self.assertEqual(self.bridge.calls[-1]["seed"], 123)
 
+    def test_workspace_max_output_tokens_alias(self) -> None:
+        payload = {
+            "messages": [{"role": "user", "content": "Respect the output limit."}],
+            "max_output_tokens": 73,
+        }
+        status, _, body = self.request("POST", "/v1/chat/completions", payload)
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        self.assertEqual(self.bridge.calls[-1]["max_tokens"], 73)
+
     def test_sse_streaming(self) -> None:
         payload = {
             "messages": [{"role": "user", "content": "Stream please."}],
@@ -113,6 +122,7 @@ class InferenceServerTests(unittest.TestCase):
         self.assertIn('"content":"Hello"', text)
         self.assertIn('"content":" world"', text)
         self.assertIn('"finish_reason":"stop"', text)
+        self.assertIn('"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}', text)
         self.assertIn("data: [DONE]", text)
 
     def test_rejects_invalid_json_shapes_and_parameters(self) -> None:

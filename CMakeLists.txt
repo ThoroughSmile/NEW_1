@@ -7,6 +7,7 @@ project(CustomInferenceEngine VERSION 0.1.0
 
 option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
 option(INFERENCE_BUILD_BENCHMARKS "Build benchmark and diagnostic tools" ON)
+option(INFERENCE_BUILD_RUNTIME "Build the native model-inference runtime and CLI" ON)
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 
@@ -141,17 +142,16 @@ else()
 endif()
 
 if(INFERENCE_BUILD_TESTS)
-    
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(
-        NAME inference_http_server_tests
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_inference_server.py
-    )
-endif()
-
-include(CTest)
+    include(CTest)
     enable_testing()
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME inference_http_server_tests
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_inference_server.py
+        )
+    endif()
     add_executable(inference_core_tests tests/test_core.cpp)
     target_link_libraries(inference_core_tests PRIVATE inference::core)
     target_compile_features(inference_core_tests PRIVATE cxx_std_20)
@@ -303,28 +303,35 @@ include(CTest)
     add_test(NAME inference_qwen35_executor_tests COMMAND inference_qwen35_executor_tests)
 endif()
 
+if(INFERENCE_BUILD_RUNTIME)
+    add_executable(inference_daemon tools/inference_daemon.cpp)
+    target_link_libraries(inference_daemon PRIVATE inference::core)
+    target_compile_features(inference_daemon PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_daemon PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_daemon PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_executable(inference_generate tools/inference_generate.cpp)
+    target_link_libraries(inference_generate PRIVATE inference::core)
+    target_compile_features(inference_generate PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_generate PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_generate PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    install(TARGETS inference_daemon inference_generate
+        RUNTIME DESTINATION bin
+    )
+    install(FILES tools/inference_server.py
+        DESTINATION share/inference
+    )
+endif()
+
 if(INFERENCE_BUILD_BENCHMARKS)
-    
-
-add_executable(inference_daemon tools/inference_daemon.cpp)
-target_link_libraries(inference_daemon PRIVATE inference::core)
-target_compile_features(inference_daemon PRIVATE cxx_std_20)
-if(MSVC)
-    target_compile_options(inference_daemon PRIVATE /W4 /permissive- /EHsc)
-else()
-    target_compile_options(inference_daemon PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-add_executable(inference_generate tools/inference_generate.cpp)
-target_link_libraries(inference_generate PRIVATE inference::core)
-target_compile_features(inference_generate PRIVATE cxx_std_20)
-if(MSVC)
-    target_compile_options(inference_generate PRIVATE /W4 /permissive- /EHsc)
-else()
-    target_compile_options(inference_generate PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-add_executable(inference_model_inspect tools/model_inspect.cpp)
+    add_executable(inference_model_inspect tools/model_inspect.cpp)
     target_link_libraries(inference_model_inspect PRIVATE inference::core)
     target_compile_features(inference_model_inspect PRIVATE cxx_std_20)
 

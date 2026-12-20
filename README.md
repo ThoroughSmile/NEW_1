@@ -17,7 +17,7 @@ This project is developed independently from the AI Workspace application and MC
 
 ## Status
 
-**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. A GGUF metadata/tensor manifest reader, bounded in-memory tensor loader, CPU block dequantizers, Qwen3.5 configuration validator and byte-level BPE tokenizer are implemented as the first model-ingestion components. The tokenizer, configuration profile, and tensor schema are checked by the inspector; they still need validation against the actual target GGUF. Full-model inference is not implemented yet.
+**First CPU inference path implemented; release validation remains open.** The repository now contains a Qwen3.5 0.8B text-generation path for GGUF models: metadata/tensor loading, block dequantization, tokenizer and chat formatting, recurrent and full-attention layer execution, sampling, a persistent native daemon, and a loopback OpenAI-compatible HTTP server. The first release is deliberately limited to CPU model execution and a 4096-token context. The Vulkan backend is currently a separate F32 matrix diagnostic path; it is not yet connected to Qwen model execution. The end-to-end path still requires validation against a real reference model/logits, Windows packaging, and app integration. No performance claim against llama.cpp is established.
 
 ## Build
 
@@ -29,6 +29,8 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ./build/inference_device_probe
 ./build/inference_model_inspect path/to/model.gguf --tensors
+./build/inference_generate path/to/qwen3.5-0.8b.gguf "Hello" 64
+python tools/inference_server.py --daemon build/inference_daemon --model path/to/qwen3.5-0.8b.gguf --port 8000
 ./build/inference_gpu_microbench
 ```
 
@@ -39,5 +41,7 @@ The device probe reports Vulkan devices and capabilities when the Vulkan SDK is 
 - [Architecture and heterogeneous execution](docs/ARCHITECTURE.md)
 - [First-model completion plan and acceptance gates](docs/COMPLETION_PLAN.md)
 - [Development roadmap](docs/ROADMAP.md)
+
+The native daemon and generator are built when `INFERENCE_BUILD_RUNTIME=ON` (the default), independently of the optional microbenchmarks. `cmake --install build --prefix <install-dir>` places the executables in `bin` and the HTTP bridge script in `share/inference`.
 
 The project is not a wrapper or fork of llama.cpp, LM Studio, Ollama, or another inference runtime. The AI Workspace and MCP repositories are not development dependencies and will not be modified during standalone engine development.
