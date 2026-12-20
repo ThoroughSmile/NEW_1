@@ -48,14 +48,15 @@ void apply_text_rope(
         || !(frequency_base > 0.0) || !std::isfinite(frequency_base)) {
         throw std::invalid_argument("RoPE dimensions or frequency base are invalid.");
     }
-    const double inverse_dimensions = 2.0 / static_cast<double>(rotary_dimensions);
+    if (rotary_dimensions == 0) {
+        throw std::invalid_argument("RoPE requires at least one rotary dimension.");
+    }
     for (std::size_t pair = 0; pair < rotary_dimensions / 2U; ++pair) {
         const double frequency = std::pow(
             frequency_base, -static_cast<double>(2U * pair) / static_cast<double>(rotary_dimensions));
         const double angle = static_cast<double>(position) * frequency;
         const float cosine = static_cast<float>(std::cos(angle));
         const float sine = static_cast<float>(std::sin(angle));
-        (void)inverse_dimensions;
         const float even = vector[pair * 2U];
         const float odd = vector[pair * 2U + 1U];
         vector[pair * 2U] = even * cosine - odd * sine;
@@ -238,8 +239,8 @@ void qwen35_full_attention_block_step_f32(
     weights.linear(name("attn_output", "weight"), gated, 1, projected);
     std::vector<float> after_attention(embedding);
     add_residual(hidden, projected, after_attention);
-    state.position += 1U;
     run_feed_forward(weights, layer_index, config, after_attention, output);
+    state.position += 1U;
 }
 
 } // namespace inference

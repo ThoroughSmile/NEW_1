@@ -86,6 +86,7 @@ add_library(inference_core
     src/cpu/qwen35_recurrent.cpp
     src/cpu/qwen35_layer.cpp
     src/cpu/qwen35_attention.cpp
+    src/cpu/qwen35_executor.cpp
     src/core/device.cpp
     src/model/gguf_reader.cpp
     src/model/dequantize.cpp
@@ -270,6 +271,16 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_qwen35_attention_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_qwen35_attention_tests COMMAND inference_qwen35_attention_tests)
+
+    add_executable(inference_qwen35_executor_tests tests/test_qwen35_executor.cpp)
+    target_link_libraries(inference_qwen35_executor_tests PRIVATE inference::core)
+    target_compile_features(inference_qwen35_executor_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_qwen35_executor_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_qwen35_executor_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_qwen35_executor_tests COMMAND inference_qwen35_executor_tests)
 endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)
