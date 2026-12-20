@@ -272,6 +272,11 @@ void test_vulkan_matmul_when_available() {
         lhs, actual, rows, reduction, columns);
     require(resident_first.success,
             "first resident-RHS multiply: " + resident_first.diagnostic);
+    require(resident_first.timings.gpu_timestamps_available
+                == resident_first.timings.gpu_timing_valid
+                && std::isfinite(resident_first.timings.device_execution_us)
+                && resident_first.timings.device_execution_us >= 0.0,
+            "one-shot resident-RHS API propagates device execution timing");
     for (std::size_t i = 0; i < actual.size(); ++i) {
         require(std::fabs(actual[i] - expected[i]) < 1e-4F,
                 "resident-RHS first output matches CPU reference");

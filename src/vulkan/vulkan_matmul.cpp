@@ -1616,6 +1616,10 @@ struct VulkanMatmulExecutor::Impl {
         }
 
         const auto compute = multiply_resident(columns);
+        result.timings.gpu_timestamps_available =
+            compute.timings.gpu_timestamps_available;
+        result.timings.gpu_timing_valid = compute.timings.gpu_timing_valid;
+        result.timings.device_execution_us = compute.timings.device_execution_us;
         if (!compute.success) {
             result.diagnostic = compute.diagnostic;
             result.timings.buffers_reallocated =
