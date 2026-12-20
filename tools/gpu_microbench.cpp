@@ -158,7 +158,7 @@ int main() {
 
     inference::VulkanMatmulExecutor gpu;
     std::string diagnostic;
-    if (!gpu.initialize(selected->id, diagnostic)) {
+    if (!gpu.initialize(selected_integrated->id, diagnostic)) {
         std::cerr << "Could not initialize Vulkan executor: " << diagnostic << '\n';
         return 1;
     }
@@ -168,8 +168,8 @@ int main() {
     std::cout << "# cpu=" << cpu_devices.front().vendor << ' '
               << cpu_devices.front().architecture
               << ", logical_processors=" << cpu_devices.front().logical_processors
-              << ", gpu=" << selected->name
-              << ", gpu_type=" << selected->physical_device_type << '\n';
+              << ", gpu=" << selected_integrated->name
+              << ", gpu_type=" << selected_integrated->physical_device_type << '\n';
     std::cout << "# median of 5 steady-state runs; GPU buffers are retained between runs\n";
     std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_total_median_us,"
                  "gpu_upload_median_us,gpu_dispatch_wait_median_us,"
