@@ -30,12 +30,12 @@ jobs:
         shell: powershell
         run: |
           choco install vulkan-sdk --version=1.4.370 --yes --no-progress
-          $env:VULKAN_SDK = "C:\\VulkanSDK\\1.4.370.0"
-          if (-not (Test-Path "$env:VULKAN_SDK\\Include\\vulkan\\vulkan.h")) {
+          $env:VULKAN_SDK = "C:\VulkanSDK\1.4.370.0"
+          if (-not (Test-Path "$env:VULKAN_SDK\Include\vulkan\vulkan.h")) {
             throw "Vulkan SDK headers were not found at $env:VULKAN_SDK"
           }
           Add-Content -Path $env:GITHUB_ENV -Value "VULKAN_SDK=$env:VULKAN_SDK"
-          Add-Content -Path $env:GITHUB_PATH -Value "$env:VULKAN_SDK\\Bin"
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:VULKAN_SDK\Bin"
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
