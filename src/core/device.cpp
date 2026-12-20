@@ -13,3 +13,12 @@ const char* to_string(DeviceKind kind) noexcept {
 }
 
 } // namespace inference
+
+const char* inference::to_string(inference::FeatureSupport support) noexcept {
+    switch (support) {
+    case inference::FeatureSupport::Unknown: return "unknown";
+    case inference::FeatureSupport::Unsupported: return "unsupported";
+    case inference::FeatureSupport::Supported: return "supported";
+    }
+    return "unknown";
+}

@@ -1,22 +1,27 @@
 #include "inference/cpu/cpu_backend.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
 
-#include <iomanip>
+#include <cstdint>
 #include <iostream>
 #include <string>
 
 namespace {
 
 std::string format_bytes(std::uint64_t bytes) {
-    if (bytes == 0) {
-        return "unknown";
-    }
+    if (bytes == 0) return "unknown";
     constexpr double mib = 1024.0 * 1024.0;
     constexpr double gib = 1024.0 * 1024.0 * 1024.0;
     if (bytes >= static_cast<std::uint64_t>(gib)) {
         return std::to_string(static_cast<double>(bytes) / gib) + " GiB";
     }
     return std::to_string(static_cast<double>(bytes) / mib) + " MiB";
+}
+
+std::string format_api_version(std::uint32_t version) {
+    const auto major = (version >> 22U) & 0x7FU;
+    const auto minor = (version >> 12U) & 0x3FFU;
+    const auto patch = version & 0xFFFU;
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
 }
 
 } // namespace
@@ -35,10 +40,7 @@ int main() {
     std::cout << "\nVulkan backend: "
               << (report.compiled_with_vulkan ? "compiled in" : "not compiled in") << '\n';
     if (report.loader_api_version != 0) {
-        std::cout << "  loader API: "
-                  << VK_VERSION_MAJOR(report.loader_api_version) << '.'
-                  << VK_VERSION_MINOR(report.loader_api_version) << '.'
-                  << VK_VERSION_PATCH(report.loader_api_version) << '\n';
+        std::cout << "  loader API: " << format_api_version(report.loader_api_version) << '\n';
     }
     std::cout << "  " << report.diagnostic << '\n';
 
@@ -46,7 +48,8 @@ int main() {
         std::cout << "\n  Device: " << device.name << '\n'
                   << "    vendor: " << device.vendor << '\n'
                   << "    type: " << device.physical_device_type << '\n'
-                  << "    API version: " << device.api_version << '\n'
+                  << "    API version: " << format_api_version(device.api_version) << '\n'
+                  << "    driver version: " << device.driver_version << '\n'
                   << "    compute queue: " << (device.has_compute_queue ? "yes" : "no");
         if (device.has_compute_queue) {
             std::cout << " (family " << device.compute_queue_family_index
@@ -57,19 +60,23 @@ int main() {
                   << format_bytes(device.memory.capacity_bytes) << '\n'
                   << "    estimated available budget: "
                   << format_bytes(device.memory.available_bytes);
-        if (device.memory.available_is_budget_estimate) {
-            std::cout << " (estimate)";
-        }
+        if (device.memory.available_is_budget_estimate) std::cout << " (estimate)";
         std::cout << '\n'
                   << "    unified with system memory: "
                   << (device.memory.unified_with_system_memory ? "yes" : "no/unknown") << '\n'
                   << "    subgroup operations: "
-                  << (device.features.subgroup_operations ? "yes" : "not reported")
-                  << " (size " << device.features.subgroup_size << ")\n";
+                  << inference::to_string(device.features.subgroup_operations)
+                  << " (subgroup size " << device.features.subgroup_size << ")\n"
+                  << "    FP16 arithmetic: "
+                  << inference::to_string(device.features.fp16_arithmetic) << '\n'
+                  << "    BF16 arithmetic: "
+                  << inference::to_string(device.features.bf16_arithmetic) << '\n'
+                  << "    INT8 dot product: "
+                  << inference::to_string(device.features.int8_dot_product) << '\n'
+                  << "    cooperative matrix: "
+                  << inference::to_string(device.features.cooperative_matrix) << '\n';
     }
 
-    // A compute queue alone is not enough: the backend advertises no GPU
-    // inference operations until a corresponding kernel is implemented.
     std::cout << "\nGPU inference kernels: not implemented yet.\n";
     return 0;
 }

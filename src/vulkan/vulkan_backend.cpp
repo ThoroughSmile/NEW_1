@@ -206,7 +206,9 @@ void fill_subgroup_properties(VkPhysicalDevice physical_device, VkInstance insta
     properties2.pNext = &subgroup;
     get_properties2(physical_device, &properties2);
 
-    output.subgroup_operations = subgroup.supportedOperations != 0;
+    output.subgroup_operations = subgroup.supportedOperations != 0
+        ? FeatureSupport::Supported
+        : FeatureSupport::Unsupported;
     output.subgroup_size = subgroup.subgroupSize;
 }
 
@@ -326,7 +328,6 @@ VulkanDiscoveryResult VulkanBackend::discover_devices() const {
             properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         device.discrete_device =
             properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        device.architecture = device.physical_device_type;
 
         fill_compute_queue_info(physical_device, device);
         fill_memory_info(physical_device, properties.deviceType, instance, device.memory);

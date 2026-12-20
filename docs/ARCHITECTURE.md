@@ -51,6 +51,12 @@ Each backend advertises the operations, shapes, data types, and features it actu
 
 The native CPU backend is mandatory. Vulkan is the first portable GPU backend. CUDA and Metal are separate backend implementations. Optional features such as subgroup operations, reduced precision, integer dot products, and cooperative matrices are queried per device, never assumed.
 
+Capability reporting uses three states: supported, unsupported, and unknown. An unqueried feature is not treated as unsupported or safe to use. The discovery utility reports physical device type, vendor, API and driver versions, compute queue family, device-local memory heaps, integrated/discrete classification, and subgroup capabilities where queryable.
+
+The VK_EXT_memory_budget extension can provide a changing memory budget and usage estimate. When it is absent, available GPU memory remains unknown; the engine does not infer free memory from total heap capacity. See the Vulkan memory budget specification: https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_memory_budget.html.
+
+Device discovery is not GPU execution. The Vulkan backend does not advertise an inference kernel until an actual implementation is registered and tested.
+
 Correctness-first reference kernels establish expected behavior. Optimized kernels must pass differential tests against them.
 
 ### Memory manager

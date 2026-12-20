@@ -17,12 +17,22 @@ struct DeviceMemoryInfo {
     bool available_is_budget_estimate{false};
 };
 
+enum class FeatureSupport : std::uint8_t {
+    Unknown,
+    Unsupported,
+    Supported
+};
+
+[[nodiscard]] const char* to_string(DeviceKind kind) noexcept;
+[[nodiscard]] const char* to_string(FeatureSupport support) noexcept;
+
 struct DeviceFeatures {
-    bool fp16_arithmetic{false};
-    bool bf16_arithmetic{false};
-    bool int8_dot_product{false};
-    bool subgroup_operations{false};
-    bool cooperative_matrix{false};
+    // Unknown means this backend has not queried the feature.
+    FeatureSupport fp16_arithmetic{FeatureSupport::Unknown};
+    FeatureSupport bf16_arithmetic{FeatureSupport::Unknown};
+    FeatureSupport int8_dot_product{FeatureSupport::Unknown};
+    FeatureSupport subgroup_operations{FeatureSupport::Unknown};
+    FeatureSupport cooperative_matrix{FeatureSupport::Unknown};
     std::uint32_t subgroup_size{0};
 };
 
@@ -49,7 +59,5 @@ struct DeviceInfo {
     bool integrated_device{false};
     bool discrete_device{false};
 };
-
-[[nodiscard]] const char* to_string(DeviceKind kind) noexcept;
 
 } // namespace inference

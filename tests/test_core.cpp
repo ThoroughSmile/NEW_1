@@ -80,6 +80,16 @@ void test_vulkan_discovery_contract() {
             "device discovery must not advertise unimplemented Vulkan kernels");
 }
 
+void test_feature_unknown_is_not_reported_as_unsupported() {
+    inference::DeviceFeatures features;
+    require(features.fp16_arithmetic == inference::FeatureSupport::Unknown,
+            "unqueried FP16 support remains unknown");
+    require(features.cooperative_matrix == inference::FeatureSupport::Unknown,
+            "unqueried cooperative-matrix support remains unknown");
+    require(std::string(inference::to_string(features.bf16_arithmetic)) == "unknown",
+            "unknown capability has an explicit display value");
+}
+
 void test_cost_model_residency_and_exact_matching() {
     inference::CostModel model;
     inference::KernelRequest request;
@@ -128,6 +138,7 @@ int main() {
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
         test_vulkan_discovery_contract();
+        test_feature_unknown_is_not_reported_as_unsupported();
         test_cost_model_residency_and_exact_matching();
         test_cost_model_rejects_invalid_measurements();
         require(std::string(inference::to_string(inference::DeviceKind::Vulkan)) == "Vulkan",
