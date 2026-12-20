@@ -1,0 +1,58 @@
+#include "inference/cpu/qwen35_attention.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+void require(bool condition,const std::string& message){if(!condition)throw std::runtime_error(message);}
+void put_f16(std::vector<std::byte>& storage,std::size_t offset,std::uint16_t bits){
+ storage[offset]=static_cast<std::byte>(bits&0xffU);storage[offset+1]=static_cast<std::byte>((bits>>8U)&0xffU);
+}
+void add_f16(inference::GGUFLoadedModel&m,const std::string&name,std::vector<std::uint64_t>dims,bool ones=false){
+ std::uint64_t count=1;for(auto d:dims)count*=d;const auto offset=m.tensor_storage.size();m.tensor_storage.resize(offset+static_cast<std::size_t>(count*2U),std::byte{0});
+ if(ones)for(std::size_t i=0;i<count;++i)put_f16(m.tensor_storage,offset+i*2U,0x3c00U);
+ inference::GGUFTensorInfo t;t.name=name;t.dimensions=std::move(dims);t.ggml_type=1;t.element_count=count;t.offset=offset;t.absolute_file_offset=offset;t.byte_size=count*2U;m.file.tensors.push_back(std::move(t));
+}
+inference::GGUFLoadedModel make_weights(){
+ inference::GGUFLoadedModel m;m.file.tensor_ranges_validated=true;
+ add_f16(m,"blk.3.attn_norm.weight",{1024},true);
+ add_f16(m,"blk.3.attn_qkv.weight",{1024,5120});
+ add_f16(m,"blk.3.attn_q_norm.weight",{256},true);
+ add_f16(m,"blk.3.attn_k_norm.weight",{256},true);
+ add_f16(m,"blk.3.attn_output.weight",{2048,1024});
+ add_f16(m,"blk.3.post_attention_norm.weight",{1024},true);
+ add_f16(m,"blk.3.ffn_gate.weight",{1024,3584});
+ add_f16(m,"blk.3.ffn_up.weight",{1024,3584});
+ add_f16(m,"blk.3.ffn_down.weight",{3584,1024});
+ return m;
+}
+inference::Qwen35Config config(){inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;c.attention_head_count=8;c.attention_head_count_kv=2;c.attention_key_length=256;c.attention_value_length=256;c.rope_dimension_count=64;c.rope_frequency_base=1.0e7;c.recurrent_layers.assign(24,true);c.recurrent_layers[3]=false;return c;}
+void test_zero_weights_preserve_residual_and_cache_position(){
+ auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(4);
+ std::vector<float>x(1024),y(1024);for(std::size_t i=0;i<x.size();++i)x[i]=static_cast<float>(i%13)*.05F-.2F;
+ inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
+ for(std::size_t i=0;i<x.size();++i)require(std::abs(x[i]-y[i])<1e-5F,"zero attention/FFN weights preserve residual");
+ require(state.position==1,"full-attention cache advances by one token");
+ require(weights.cached_tensor_count()==9,"only the current attention block tensors are materialized");
+ inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
+ require(state.position==2,"second token extends the same sequence cache");
+}
+void test_cache_limit_and_layer_validation(){
+ auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(1);
+ std::vector<float>x(1024),y(1024);
+ inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
+ bool rejected=false;try{inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);}catch(const std::length_error&){rejected=true;}
+ require(rejected&&state.position==1,"cache limit rejects extra token without advancing position");
+ auto c=config();c.recurrent_layers[3]=true;rejected=false;
+ try{inference::qwen35_full_attention_block_step_f32(weights,c,3,x,state,y);}catch(const std::invalid_argument&){rejected=true;}
+ require(rejected,"recurrent layer cannot enter full attention");
+}
+}
+int main(){try{test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

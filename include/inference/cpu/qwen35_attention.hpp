@@ -1,0 +1,41 @@
+#pragma once
+
+#include "inference/model/qwen35_config.hpp"
+#include "inference/model/qwen35_weights.hpp"
+
+#include <cstddef>
+#include <span>
+#include <vector>
+
+namespace inference {
+
+// Per-sequence cache for one Qwen3.5 full-attention layer.
+// Cache layout is [position, KV head, head dimension].
+struct Qwen35FullAttentionLayerState {
+    std::size_t max_context{0};
+    std::size_t position{0};
+    std::size_t kv_heads{0};
+    std::size_t head_dimension{0};
+    std::vector<float> keys;
+    std::vector<float> values;
+
+    Qwen35FullAttentionLayerState(
+        std::size_t context_limit = 4096,
+        std::size_t key_value_heads = 2,
+        std::size_t dimension = 256);
+    void reset() noexcept;
+};
+
+// Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
+// The text-only MRoPE position coordinates are equal, so its configured
+// sectioned rotary dimensions reduce to standard 1-D RoPE on the first
+// rope_dimension_count dimensions.
+void qwen35_full_attention_block_step_f32(
+    Qwen35WeightStore& weights,
+    const Qwen35Config& config,
+    std::size_t layer_index,
+    std::span<const float> hidden,
+    Qwen35FullAttentionLayerState& state,
+    std::span<float> output);
+
+} // namespace inference
