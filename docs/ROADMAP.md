@@ -24,7 +24,7 @@
 - [x] Upload, compute dispatch, readback and explicit synchronization implementation.
 - [x] Conditional CPU-reference comparison test added.
 - [ ] Verify shader compilation and the end-to-end test on a real Vulkan device.
-- [ ] Reuse device buffers and staging allocations across calls.
+- [x] Reuse device buffers and staging allocations across repeated calls.
 - [ ] Add GPU timestamp queries to isolate device execution.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 
