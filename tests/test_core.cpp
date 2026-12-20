@@ -59,7 +59,8 @@ void test_optimized_matmul_matches_reference_with_tails() {
 }
 
 void test_optimized_matmul_parallel_shape() {
-    constexpr std::size_t rows = 32, reduction = 128, columns = 96;
+    // This workload crosses the dispatcher threshold and exercises row-parallel execution.
+    constexpr std::size_t rows = 64, reduction = 512, columns = 128;
     std::vector<float> lhs(rows * reduction, 0.25F);
     std::vector<float> rhs(reduction * columns, 0.5F);
     std::vector<float> output(rows * columns);
