@@ -1,0 +1,189 @@
+#include "inference/cpu/cpu_backend.hpp"
+#include "inference/cpu/matmul_f32.hpp"
+#include "inference/vulkan/vulkan_backend.hpp"
+#include "inference/vulkan/vulkan_matmul.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct Workload {
+    std::string_view name;
+    std::uint32_t rows;
+    std::uint32_t reduction;
+    std::uint32_t columns;
+};
+
+double median(std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    return values[values.size() / 2];
+}
+
+bool benchmark_workload(
+    inference::VulkanMatmulExecutor& gpu,
+    const Workload& workload
+) {
+    const std::size_t lhs_count =
+        static_cast<std::size_t>(workload.rows) * workload.reduction;
+    const std::size_t rhs_count =
+        static_cast<std::size_t>(workload.reduction) * workload.columns;
+    const std::size_t output_count =
+        static_cast<std::size_t>(workload.rows) * workload.columns;
+
+    std::vector<float> lhs(lhs_count);
+    std::vector<float> rhs(rhs_count);
+    std::vector<float> cpu_output(output_count);
+    std::vector<float> gpu_output(output_count);
+
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        lhs[i] = static_cast<float>((i * 13U) % 101U) / 101.0F - 0.5F;
+    }
+    for (std::size_t i = 0; i < rhs.size(); ++i) {
+        rhs[i] = static_cast<float>((i * 29U) % 97U) / 97.0F - 0.5F;
+    }
+
+    const inference::ConstMatrixViewF32 a{
+        lhs.data(), workload.rows, workload.reduction, workload.reduction};
+    const inference::ConstMatrixViewF32 b{
+        rhs.data(), workload.reduction, workload.columns, workload.columns};
+    const inference::MatrixViewF32 cpu_result{
+        cpu_output.data(), workload.rows, workload.columns, workload.columns};
+
+    // Warm both implementations. The GPU warm-up also allocates its persistent buffers.
+    inference::matmul_f32_optimized(a, b, cpu_result);
+    auto gpu_warmup = gpu.multiply(
+        lhs, rhs, gpu_output,
+        workload.rows, workload.reduction, workload.columns);
+    if (!gpu_warmup.success) {
+        std::cerr << "GPU warm-up failed for " << workload.name
+                  << ": " << gpu_warmup.diagnostic << '\n';
+        return false;
+    }
+
+    constexpr std::size_t repetitions = 5;
+    std::vector<double> cpu_times;
+    std::vector<double> gpu_total_times;
+    std::vector<double> gpu_dispatch_times;
+    std::vector<double> gpu_upload_times;
+    std::vector<double> gpu_readback_times;
+    cpu_times.reserve(repetitions);
+    gpu_total_times.reserve(repetitions);
+    gpu_dispatch_times.reserve(repetitions);
+    gpu_upload_times.reserve(repetitions);
+    gpu_readback_times.reserve(repetitions);
+
+    for (std::size_t repeat = 0; repeat < repetitions; ++repeat) {
+        const auto cpu_start = Clock::now();
+        inference::matmul_f32_optimized(a, b, cpu_result);
+        const auto cpu_stop = Clock::now();
+        cpu_times.push_back(
+            std::chrono::duration<double, std::micro>(cpu_stop - cpu_start).count());
+
+        const auto gpu_result = gpu.multiply(
+            lhs, rhs, gpu_output,
+            workload.rows, workload.reduction, workload.columns);
+        if (!gpu_result.success) {
+            std::cerr << "GPU execution failed for " << workload.name
+                      << ": " << gpu_result.diagnostic << '\n';
+            return false;
+        }
+        gpu_total_times.push_back(gpu_result.timings.total_us);
+        gpu_dispatch_times.push_back(gpu_result.timings.dispatch_wait_us);
+        gpu_upload_times.push_back(gpu_result.timings.upload_us);
+        gpu_readback_times.push_back(gpu_result.timings.readback_us);
+        if (gpu_result.timings.buffers_reallocated) {
+            std::cerr << "Unexpected GPU buffer reallocation during steady-state benchmark.\n";
+            return false;
+        }
+    }
+
+    float max_absolute_error = 0.0F;
+    for (std::size_t i = 0; i < output_count; ++i) {
+        max_absolute_error = std::max(max_absolute_error,
+            std::fabs(cpu_output[i] - gpu_output[i]));
+    }
+    if (max_absolute_error > 1e-3F) {
+        std::cerr << "CPU/GPU result mismatch for " << workload.name
+                  << "; max absolute error = " << max_absolute_error << '\n';
+        return false;
+    }
+
+    const double cpu_median = median(cpu_times);
+    const double gpu_median = median(gpu_total_times);
+    const double speedup = gpu_median > 0.0 ? cpu_median / gpu_median : 0.0;
+
+    std::cout << workload.name << ','
+              << workload.rows << ','
+              << workload.reduction << ','
+              << workload.columns << ','
+              << std::fixed << std::setprecision(2)
+              << cpu_median << ','
+              << gpu_median << ','
+              << median(gpu_upload_times) << ','
+              << median(gpu_dispatch_times) << ','
+              << median(gpu_readback_times) << ','
+              << speedup << ','
+              << max_absolute_error << '\n';
+    return true;
+}
+
+} // namespace
+
+int main() {
+    inference::VulkanBackend backend;
+    const auto discovery = backend.discover_devices();
+
+    if (!inference::VulkanBackend::matmul_shader_available()) {
+        std::cerr << "Vulkan shader is not available in this build.\n";
+        return 2;
+    }
+
+    const auto selected = std::find_if(discovery.devices.begin(), discovery.devices.end(),
+        [](const inference::DeviceInfo& device) {
+            return device.has_compute_queue;
+        });
+    if (selected == discovery.devices.end()) {
+        std::cerr << "No Vulkan compute-capable device was discovered.\n";
+        return 2;
+    }
+
+    inference::VulkanMatmulExecutor gpu;
+    std::string diagnostic;
+    if (!gpu.initialize(selected->id, diagnostic)) {
+        std::cerr << "Could not initialize Vulkan executor: " << diagnostic << '\n';
+        return 1;
+    }
+
+    inference::CpuBackend cpu;
+    const auto cpu_devices = cpu.enumerate_devices();
+    std::cout << "# cpu=" << cpu_devices.front().vendor << ' '
+              << cpu_devices.front().architecture
+              << ", logical_processors=" << cpu_devices.front().logical_processors
+              << ", gpu=" << selected->name
+              << ", gpu_type=" << selected->physical_device_type << '\n';
+    std::cout << "# median of 5 steady-state runs; GPU buffers are retained between runs\n";
+    std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_total_median_us,"
+                 "gpu_upload_median_us,gpu_dispatch_wait_median_us,"
+                 "gpu_readback_median_us,cpu_over_gpu_speedup,max_abs_error\n";
+
+    const Workload workloads[] = {
+        {"decode_projection", 1, 1024, 3584},
+        {"prefill_projection", 16, 1024, 3584}
+    };
+
+    for (const auto& workload : workloads) {
+        if (!benchmark_workload(gpu, workload)) {
+            return 1;
+        }
+    }
+    return 0;
+}

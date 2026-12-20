@@ -25,6 +25,7 @@
 - [x] Conditional CPU-reference comparison test added.
 - [ ] Verify shader compilation and the end-to-end test on a real Vulkan device.
 - [x] Reuse device buffers and staging allocations across repeated calls.
+- [x] CPU-versus-GPU diagnostic benchmark for Qwen-sized projection shapes.
 - [ ] Add GPU timestamp queries to isolate device execution.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 

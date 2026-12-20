@@ -148,4 +148,8 @@ if(INFERENCE_BUILD_BENCHMARKS)
     add_executable(inference_device_probe tools/device_probe.cpp)
     target_link_libraries(inference_device_probe PRIVATE inference::core)
     target_compile_features(inference_device_probe PRIVATE cxx_std_20)
+
+    add_executable(inference_gpu_microbench tools/gpu_microbench.cpp)
+    target_link_libraries(inference_gpu_microbench PRIVATE inference::core)
+    target_compile_features(inference_gpu_microbench PRIVATE cxx_std_20)
 endif()
