@@ -296,6 +296,16 @@ endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)
     
+
+add_executable(inference_daemon tools/inference_daemon.cpp)
+target_link_libraries(inference_daemon PRIVATE inference::core)
+target_compile_features(inference_daemon PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(inference_daemon PRIVATE /W4 /permissive- /EHsc)
+else()
+    target_compile_options(inference_daemon PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(inference_generate tools/inference_generate.cpp)
 target_link_libraries(inference_generate PRIVATE inference::core)
 target_compile_features(inference_generate PRIVATE cxx_std_20)
