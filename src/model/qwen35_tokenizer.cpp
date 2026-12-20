@@ -492,15 +492,15 @@ std::string Qwen35Tokenizer::format_messages(
     for (const auto& message : messages) {
         formatted += "<|im_start|>";
         formatted += message.role;
-        formatted += "\\n";
+        formatted += "\n";
         formatted += message.content;
-        formatted += "<|im_end|>\\n";
+        formatted += "<|im_end|>\n";
         has_user = has_user || message.role == "user";
     }
     if (!has_user) {
         throw std::invalid_argument("Chat prompt must contain at least one user message.");
     }
-    formatted += "<|im_start|>assistant\\n";
+    formatted += "<|im_start|>assistant\n";
     return formatted;
 }
 
