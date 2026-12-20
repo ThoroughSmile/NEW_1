@@ -6,7 +6,6 @@
 #include <fstream>
 #include <limits>
 #include <set>
-#include <utility>
 #include <type_traits>
 #include <utility>
 
@@ -44,7 +43,9 @@ T read_little_endian(std::istream& input) {
     read_exact(input, reinterpret_cast<char*>(bytes.data()), bytes.size());
     Bits bits = 0;
     for (std::size_t index = 0; index < bytes.size(); ++index) {
-        bits |= static_cast<Bits>(bytes[index]) << (index * 8U);
+        const auto shifted = static_cast<Bits>(
+            static_cast<std::uint64_t>(bytes[index]) << (index * 8U));
+        bits = static_cast<Bits>(bits | shifted);
     }
     if constexpr (std::is_floating_point_v<T> || std::is_signed_v<T>) {
         return std::bit_cast<T>(bits);
