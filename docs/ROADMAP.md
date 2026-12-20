@@ -33,7 +33,8 @@
 - [x] Add independently addressable resident F32 weight slots with handle-based selection and explicit release.
 - [x] Suballocate persistent F32 tensors from a shared aligned Vulkan buffer; retain shape metadata, coalesce released ranges, and grow with optional memory-budget headroom checks.
 - [x] Add optional Vulkan timestamp queries to isolate device execution from host submit-to-fence time.
-- [ ] Add tiled/shared-memory and vectorized matrix kernels.
+- [x] Add an 8×8 shared-memory-tiled F32 matrix kernel with reduction-tail handling.
+- [ ] Add vectorized matrix kernels and compare kernel variants on physical GPUs.
 
 Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload (including host staging), device execution where timestamps are supported, host dispatch/fence completion, and readback.
 

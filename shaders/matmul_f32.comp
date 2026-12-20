@@ -1,7 +1,7 @@
 #version 450
 
-// Correctness-first baseline: one invocation computes one output element.
-// The X dimension walks contiguous output columns for coalesced writes.
+// Shared-memory tiled F32 matrix multiplication.
+// Each 8x8 workgroup reuses its activation and weight tiles across 64 outputs.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer MatrixA {
@@ -22,20 +22,42 @@ layout(push_constant) uniform MatrixShape {
     uint columns;
 } shape;
 
-void main() {
-    const uint column = gl_GlobalInvocationID.x;
-    const uint row = gl_GlobalInvocationID.y;
+shared float tile_a[8][8];
+shared float tile_b[8][8];
 
-    if (row >= shape.rows || column >= shape.columns) {
-        return;
-    }
+void main() {
+    const uint local_column = gl_LocalInvocationID.x;
+    const uint local_row = gl_LocalInvocationID.y;
+    const uint row = gl_WorkGroupID.y * 8u + local_row;
+    const uint column = gl_WorkGroupID.x * 8u + local_column;
+    const uint tile_count = (shape.reduction + 7u) / 8u;
 
     float accumulator = 0.0;
-    const uint a_base = row * shape.reduction;
-    for (uint inner = 0; inner < shape.reduction; ++inner) {
-        accumulator += matrix_a.values[a_base + inner]
-            * matrix_b.values[inner * shape.columns + column];
+    for (uint tile = 0u; tile < tile_count; ++tile) {
+        const uint inner_a = tile * 8u + local_column;
+        const uint inner_b = tile * 8u + local_row;
+
+        tile_a[local_row][local_column] =
+            (row < shape.rows && inner_a < shape.reduction)
+                ? matrix_a.values[row * shape.reduction + inner_a]
+                : 0.0;
+        tile_b[local_row][local_column] =
+            (inner_b < shape.reduction && column < shape.columns)
+                ? matrix_b.values[inner_b * shape.columns + column]
+                : 0.0;
+
+        barrier();
+
+        // Process each tile in increasing reduction order to retain the
+        // reference kernel's accumulation order, including the tail tile.
+        for (uint inner = 0u; inner < 8u; ++inner) {
+            accumulator += tile_a[local_row][inner] * tile_b[inner][local_column];
+        }
+
+        barrier();
     }
 
-    matrix_c.values[row * shape.columns + column] = accumulator;
+    if (row < shape.rows && column < shape.columns) {
+        matrix_c.values[row * shape.columns + column] = accumulator;
+    }
 }
