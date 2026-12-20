@@ -6,6 +6,7 @@
 #include "inference/planning/cost_model.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
 #include "inference/vulkan/vulkan_matmul.hpp"
+#include "inference/vulkan/weight_pool_allocator.hpp"
 
 #include <algorithm>
 
@@ -132,6 +133,56 @@ void test_cpu_backend() {
 
     request.operation = inference::OperationKind::QuantizedMatrixMultiply;
     require(!backend.supports(request), "unimplemented quantized matmul is not advertised");
+}
+
+void test_buffer_pool_allocator_alignment_release_and_growth() {
+    inference::BufferPoolAllocator allocator;
+    allocator.reset(256);
+    inference::BufferPoolAllocation first{}, second{}, third{};
+    require(allocator.allocate(32, 64, first), "first pool allocation succeeds");
+    require(allocator.allocate(48, 64, second), "second pool allocation succeeds");
+    require(allocator.allocate(80, 128, third), "third pool allocation succeeds");
+    require(first.offset % 64 == 0 && second.offset % 64 == 0
+                && third.offset % 128 == 0,
+            "pool offsets satisfy requested alignments");
+    require(first.offset == 0 && second.offset == 64 && third.offset == 128,
+            "aligned allocations do not overlap");
+
+    auto stats = allocator.stats();
+    require(stats.capacity_bytes == 256 && stats.live_bytes == 160
+                && stats.free_bytes == 96 && stats.allocation_count == 3,
+            "pool reports capacity, live bytes, free bytes, and allocation count");
+    require(!allocator.release({second.offset, second.size + 1}),
+            "pool rejects a release with the wrong allocation size");
+    require(allocator.release(second), "pool releases a known allocation");
+    require(allocator.release(first), "pool releases another known allocation");
+    require(!allocator.release(first), "pool rejects a double release");
+    require(allocator.release(third), "pool releases its final allocation");
+    stats = allocator.stats();
+    require(stats.live_bytes == 0 && stats.free_bytes == 256
+                && stats.largest_free_block_bytes == 256
+                && stats.allocation_count == 0,
+            "adjacent released ranges coalesce into one free block");
+
+    inference::BufferPoolAllocation retained{};
+    require(allocator.allocate(32, 64, retained),
+            "allocate a live slot before pool growth");
+    const auto retained_offset = retained.offset;
+    require(allocator.grow(512), "pool grows its capacity");
+    require(!allocator.grow(512), "pool rejects no-op growth");
+    inference::BufferPoolAllocation large{};
+    require(allocator.allocate(200, 256, large), "grown pool satisfies larger allocation");
+    require(large.offset % 256 == 0, "grown pool preserves large alignment");
+    require(retained.offset == retained_offset
+                && allocator.stats().allocation_count == 2,
+            "growing the pool preserves existing live allocation offsets");
+    require(allocator.release(large), "grown allocation can be released");
+    require(allocator.release(retained), "pre-growth allocation can be released");
+    stats = allocator.stats();
+    require(stats.free_bytes == 512 && stats.largest_free_block_bytes == 512,
+            "free ranges also coalesce across the original pool boundary");
+    require(!allocator.allocate(1, 0, large), "pool rejects zero alignment");
+    require(!allocator.allocate(0, 1, large), "pool rejects zero-sized allocation");
 }
 
 void test_vulkan_discovery_contract() {
@@ -308,6 +359,29 @@ void test_vulkan_matmul_when_available() {
                 && first_weight.handle != incompatible_weight.handle
                 && second_weight.handle != incompatible_weight.handle,
             "each resident weight receives a unique handle");
+    const auto pool_stats = executor.weight_pool_stats();
+    require(pool_stats.resident_weight_count == 3
+                && pool_stats.live_bytes >= rhs.size() * sizeof(float)
+                && pool_stats.capacity_bytes >= pool_stats.live_bytes
+                && pool_stats.largest_free_block_bytes <= pool_stats.free_bytes,
+            "shared weight pool reports consistent live and free storage");
+
+    // Force the backing VkBuffer to grow while the first three handles remain live.
+    const auto original_pool_capacity = pool_stats.capacity_bytes;
+    std::vector<float> growth_weights(1024U * 1025U, 0.125F);
+    const auto growth_weight = executor.upload_weight(growth_weights, 1024, 1025);
+    require(growth_weight.success,
+            "shared weight pool grows while existing weights remain resident: "
+                + growth_weight.diagnostic);
+    const auto grown_pool_stats = executor.weight_pool_stats();
+    require(grown_pool_stats.capacity_bytes > original_pool_capacity
+                && grown_pool_stats.resident_weight_count == 4,
+            "pool growth preserves live handles and accounts for the new weight");
+    std::string growth_release_diagnostic;
+    require(executor.release_weight(growth_weight.handle, growth_release_diagnostic),
+            "large growth-test weight can be released: " + growth_release_diagnostic);
+    require(executor.weight_pool_stats().resident_weight_count == 3,
+            "releasing the growth-test weight returns its range to the shared pool");
 
     const auto first_chain_step = executor.multiply_resident(
         first_weight.handle, columns);
@@ -441,6 +515,7 @@ int main() {
         test_empty_matmul_shapes_are_safe();
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
+        test_buffer_pool_allocator_alignment_release_and_growth();
         test_vulkan_discovery_contract();
         test_vulkan_matmul_when_available();
         test_feature_unknown_is_not_reported_as_unsupported();

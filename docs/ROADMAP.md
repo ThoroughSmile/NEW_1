@@ -30,6 +30,7 @@
 - [x] Steady-state benchmark separates one-time weight upload from per-operation activation upload.
 - [x] Add device-resident activation ping-pong buffers and sequential F32 Vulkan matrix-operation chaining; keep intermediate outputs on-device and download only the final activation.
 - [x] Add independently addressable resident F32 weight slots with handle-based selection and explicit release.
+- [x] Suballocate resident weights from a shared aligned Vulkan buffer; coalesce released ranges and grow with optional memory-budget headroom checks.
 - [ ] Add GPU timestamp queries to isolate device execution.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 

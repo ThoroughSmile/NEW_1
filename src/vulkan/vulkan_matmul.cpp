@@ -1,11 +1,13 @@
 #include "inference/vulkan/vulkan_matmul.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
+#include "inference/vulkan/weight_pool_allocator.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -37,6 +39,9 @@ struct VulkanMatmulExecutor::Impl {
     std::uint32_t queue_family_index{0};
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory_properties{};
+    PFN_vkGetPhysicalDeviceMemoryProperties2 get_memory_properties2{nullptr};
+    bool memory_budget_enabled{false};
+    VkDeviceSize storage_buffer_offset_alignment{1};
     VkCommandPool command_pool{VK_NULL_HANDLE};
     VkCommandBuffer command_buffer{VK_NULL_HANDLE};
     VkFence fence{VK_NULL_HANDLE};
@@ -59,10 +64,11 @@ struct VulkanMatmulExecutor::Impl {
         VkDeviceMemory memory{VK_NULL_HANDLE};
         VkDeviceSize capacity_bytes{0};
         bool host_coherent{false};
+        std::uint32_t memory_type_index{0xFFFFFFFFU};
     };
 
     struct ResidentWeight {
-        Buffer buffer;
+        BufferPoolAllocation allocation;
         std::uint32_t reduction{0};
         std::uint32_t columns{0};
     };
@@ -71,6 +77,8 @@ struct VulkanMatmulExecutor::Impl {
     // independently when a larger workload arrives.
     Buffer device_a, device_b, device_c;
     Buffer staging_a, staging_b, staging_c;
+    Buffer weight_pool;
+    BufferPoolAllocator weight_allocator;
     std::unordered_map<VulkanWeightHandle, ResidentWeight> resident_weights;
     VulkanWeightHandle next_weight_handle{1};
 
@@ -103,10 +111,9 @@ struct VulkanMatmulExecutor::Impl {
             cleanup_buffer(staging_c);
             cleanup_buffer(staging_b);
             cleanup_buffer(staging_a);
-            for (auto& entry : resident_weights) {
-                cleanup_buffer(entry.second.buffer);
-            }
             resident_weights.clear();
+            weight_allocator.reset();
+            cleanup_buffer(weight_pool);
             cleanup_buffer(device_c);
             cleanup_buffer(device_b);
             cleanup_buffer(device_a);
@@ -140,6 +147,9 @@ struct VulkanMatmulExecutor::Impl {
         resident_lhs_shader_written = false;
         resident_lhs_rows = 0;
         resident_lhs_columns = 0;
+        memory_budget_enabled = false;
+        get_memory_properties2 = nullptr;
+        storage_buffer_offset_alignment = 1;
         next_weight_handle = 1;
         initialized = false;
     }
@@ -188,6 +198,7 @@ struct VulkanMatmulExecutor::Impl {
             allocate_info.memoryTypeIndex = memory_type;
             check(vkAllocateMemory(device, &allocate_info, nullptr, &output.memory), "vkAllocateMemory");
             output.capacity_bytes = size;
+            output.memory_type_index = memory_type;
             output.host_coherent =
                 (memory_properties.memoryTypes[memory_type].propertyFlags
                     & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
@@ -211,6 +222,198 @@ struct VulkanMatmulExecutor::Impl {
         cleanup_buffer(buffer);
         create_buffer(buffer, required_size, usage, required, preferred);
         return true;
+    }
+
+    bool supports_device_extension(const char* requested_name) const {
+        std::uint32_t count = 0;
+        if (vkEnumerateDeviceExtensionProperties(
+                physical_device, nullptr, &count, nullptr) != VK_SUCCESS || count == 0) {
+            return false;
+        }
+        std::vector<VkExtensionProperties> extensions(count);
+        if (vkEnumerateDeviceExtensionProperties(
+                physical_device, nullptr, &count, extensions.data()) != VK_SUCCESS) {
+            return false;
+        }
+        return std::any_of(extensions.begin(), extensions.end(),
+            [requested_name](const VkExtensionProperties& extension) {
+                return std::strcmp(extension.extensionName, requested_name) == 0;
+            });
+    }
+
+    [[nodiscard]] bool query_heap_budget(
+        std::uint32_t heap_index,
+        std::uint64_t& budget_bytes,
+        std::uint64_t& usage_bytes
+    ) const noexcept {
+        if (!memory_budget_enabled || get_memory_properties2 == nullptr
+            || heap_index >= memory_properties.memoryHeapCount) {
+            return false;
+        }
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 properties2{};
+        properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        properties2.pNext = &budget;
+        get_memory_properties2(physical_device, &properties2);
+        budget_bytes = static_cast<std::uint64_t>(budget.heapBudget[heap_index]);
+        usage_bytes = static_cast<std::uint64_t>(budget.heapUsage[heap_index]);
+        return true;
+    }
+
+    VulkanWeightPoolStats weight_pool_stats() const noexcept {
+        const auto allocator_stats = weight_allocator.stats();
+        VulkanWeightPoolStats output;
+        output.capacity_bytes = allocator_stats.capacity_bytes;
+        output.live_bytes = allocator_stats.live_bytes;
+        output.free_bytes = allocator_stats.free_bytes;
+        output.largest_free_block_bytes = allocator_stats.largest_free_block_bytes;
+        output.resident_weight_count = allocator_stats.allocation_count;
+
+        std::uint32_t heap_index = 0xFFFFFFFFU;
+        if (weight_pool.memory_type_index != 0xFFFFFFFFU
+            && weight_pool.memory_type_index < memory_properties.memoryTypeCount) {
+            heap_index = memory_properties.memoryTypes[weight_pool.memory_type_index].heapIndex;
+        }
+
+        std::uint64_t budget_bytes = 0;
+        std::uint64_t usage_bytes = 0;
+        if (heap_index != 0xFFFFFFFFU
+            && query_heap_budget(heap_index, budget_bytes, usage_bytes)) {
+            output.estimated_budget_available_bytes =
+                budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
+            output.has_memory_budget_estimate = true;
+        }
+        return output;
+    }
+
+    void create_weight_pool_buffer(Buffer& output, VkDeviceSize size) {
+        VkBufferCreateInfo buffer_info{};
+        buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buffer_info.size = size;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(device, &buffer_info, nullptr, &output.handle),
+              "vkCreateBuffer(weight pool)");
+
+        try {
+            VkMemoryRequirements requirements{};
+            vkGetBufferMemoryRequirements(device, output.handle, &requirements);
+            const auto memory_type = choose_memory_type(
+                requirements.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            const auto heap_index = memory_properties.memoryTypes[memory_type].heapIndex;
+
+            std::uint64_t budget_bytes = 0;
+            std::uint64_t usage_bytes = 0;
+            if (query_heap_budget(heap_index, budget_bytes, usage_bytes)) {
+                const auto available = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
+                const auto reserve = available / 10U;
+                if (requirements.size > available - reserve) {
+                    throw std::runtime_error(
+                        "Shared Vulkan weight pool growth exceeds current memory-budget headroom.");
+                }
+            }
+
+            VkMemoryAllocateInfo allocate_info{};
+            allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocate_info.allocationSize = requirements.size;
+            allocate_info.memoryTypeIndex = memory_type;
+            check(vkAllocateMemory(device, &allocate_info, nullptr, &output.memory),
+                  "vkAllocateMemory(weight pool)");
+            output.capacity_bytes = size;
+            output.memory_type_index = memory_type;
+            output.host_coherent = false;
+            check(vkBindBufferMemory(device, output.handle, output.memory, 0),
+                  "vkBindBufferMemory(weight pool)");
+        } catch (...) {
+            cleanup_buffer(output);
+            throw;
+        }
+    }
+
+    bool ensure_weight_pool(VkDeviceSize minimum_capacity) {
+        if (weight_pool.handle != VK_NULL_HANDLE
+            && weight_pool.capacity_bytes >= minimum_capacity) {
+            return false;
+        }
+
+        const auto old_capacity = weight_pool.capacity_bytes;
+        VkDeviceSize target_capacity = minimum_capacity;
+        if (old_capacity == 0) {
+            constexpr VkDeviceSize initial_pool_bytes = 4U * 1024U * 1024U;
+            target_capacity = std::max(target_capacity, initial_pool_bytes);
+        } else if (old_capacity <= std::numeric_limits<VkDeviceSize>::max() / 2U) {
+            target_capacity = std::max(target_capacity, old_capacity * 2U);
+        }
+        const auto copy_alignment = static_cast<VkDeviceSize>(4);
+        const auto remainder = target_capacity % copy_alignment;
+        if (remainder != 0) {
+            const auto padding = copy_alignment - remainder;
+            if (padding > std::numeric_limits<VkDeviceSize>::max() - target_capacity) {
+                throw std::runtime_error("Shared Vulkan weight-pool alignment overflows VkDeviceSize.");
+            }
+            target_capacity += padding;
+        }
+
+        Buffer replacement;
+        try {
+            try {
+                create_weight_pool_buffer(replacement, target_capacity);
+            } catch (const std::exception&) {
+                if (target_capacity == minimum_capacity) throw;
+                cleanup_buffer(replacement);
+                target_capacity = minimum_capacity;
+                const auto fallback_remainder = target_capacity % copy_alignment;
+                if (fallback_remainder != 0) target_capacity += copy_alignment - fallback_remainder;
+                create_weight_pool_buffer(replacement, target_capacity);
+            }
+
+            auto updated_allocator = weight_allocator;
+            if (!updated_allocator.grow(static_cast<std::uint64_t>(target_capacity))) {
+                throw std::runtime_error("Shared Vulkan weight-pool allocator could not grow.");
+            }
+
+            if (weight_pool.handle != VK_NULL_HANDLE && old_capacity != 0) {
+                try {
+                    submit([&](VkCommandBuffer command) {
+                        VkBufferMemoryBarrier source_barrier{};
+                        source_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                        source_barrier.srcAccessMask =
+                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                        source_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                        source_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        source_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        source_barrier.buffer = weight_pool.handle;
+                        source_barrier.offset = 0;
+                        source_barrier.size = VK_WHOLE_SIZE;
+                        vkCmdPipelineBarrier(command,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 0, nullptr, 1, &source_barrier, 0, nullptr);
+                        VkBufferCopy copy{0, 0, old_capacity};
+                        vkCmdCopyBuffer(command, weight_pool.handle, replacement.handle, 1, &copy);
+                    });
+                } catch (...) {
+                    cleanup_buffer(replacement);
+                    cleanup();
+                    throw;
+                }
+            }
+
+            Buffer previous = weight_pool;
+            weight_pool = replacement;
+            replacement = {};
+            cleanup_buffer(previous);
+            weight_allocator = std::move(updated_allocator);
+            return true;
+        } catch (...) {
+            cleanup_buffer(replacement);
+            throw;
+        }
     }
 
     void map_and_write(Buffer& buffer, const float* source, VkDeviceSize byte_count) {
@@ -335,6 +538,10 @@ struct VulkanMatmulExecutor::Impl {
                 throw std::runtime_error("Vulkan device does not support the shader workgroup size.");
             }
             max_storage_buffer_range = properties.limits.maxStorageBufferRange;
+            const auto storage_alignment = std::max<VkDeviceSize>(
+                1, properties.limits.minStorageBufferOffsetAlignment);
+            storage_buffer_offset_alignment =
+                (storage_alignment / std::gcd(storage_alignment, VkDeviceSize{4})) * 4;
             vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
 
             std::uint32_t family_count = 0;
@@ -378,7 +585,23 @@ struct VulkanMatmulExecutor::Impl {
             device_info.queueCreateInfoCount = 1;
             device_info.pQueueCreateInfos = &queue_info;
             device_info.pEnabledFeatures = &enabled_features;
+            std::vector<const char*> enabled_device_extensions;
+            if (app_info.apiVersion >= VK_API_VERSION_1_1
+                && properties.apiVersion >= VK_API_VERSION_1_1
+                && supports_device_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+                enabled_device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                device_info.enabledExtensionCount =
+                    static_cast<std::uint32_t>(enabled_device_extensions.size());
+                device_info.ppEnabledExtensionNames = enabled_device_extensions.data();
+                memory_budget_enabled = true;
+            }
             check(vkCreateDevice(physical_device, &device_info, nullptr, &device), "vkCreateDevice");
+            if (memory_budget_enabled) {
+                get_memory_properties2 =
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+                        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties2"));
+                if (get_memory_properties2 == nullptr) memory_budget_enabled = false;
+            }
             vkGetDeviceQueue(device, queue_family_index, 0, &queue);
 
             VkCommandPoolCreateInfo command_pool_info{};
@@ -633,36 +856,56 @@ struct VulkanMatmulExecutor::Impl {
         }
 
         const auto start_total = std::chrono::steady_clock::now();
-        VulkanWeightHandle pending_handle = 0;
-        bool pending_weight_inserted = false;
+        const VulkanWeightHandle handle = next_weight_handle;
+        BufferPoolAllocation allocation{};
+        bool allocation_reserved = false;
+        bool weight_inserted = false;
         bool submission_started = false;
         try {
             const auto start_allocation = std::chrono::steady_clock::now();
             const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
             const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-            const VulkanWeightHandle handle = next_weight_handle;
-            pending_handle = handle;
-            auto [entry, inserted] = resident_weights.try_emplace(handle);
-            if (!inserted) {
-                result.diagnostic = "Resident weight handle collision.";
-                return result;
-            }
-            pending_weight_inserted = true;
-            entry->second.reduction = reduction;
-            entry->second.columns = columns;
-
-            const bool weight_reallocated = ensure_buffer(
-                entry->second.buffer, byte_count,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             const bool staging_reallocated = ensure_buffer(
                 staging_b, byte_count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 host_visible, host_preferred);
-            result.buffers_reallocated = weight_reallocated || staging_reallocated;
+
+            allocation_reserved = weight_allocator.allocate(
+                static_cast<std::uint64_t>(byte_count),
+                static_cast<std::uint64_t>(storage_buffer_offset_alignment),
+                allocation);
+            bool pool_reallocated = false;
+            if (!allocation_reserved) {
+                const auto current_capacity =
+                    static_cast<VkDeviceSize>(weight_allocator.capacity_bytes());
+                const auto alignment_padding = storage_buffer_offset_alignment - 1U;
+                if (byte_count > std::numeric_limits<VkDeviceSize>::max() - current_capacity
+                    || alignment_padding > std::numeric_limits<VkDeviceSize>::max()
+                        - current_capacity - byte_count) {
+                    throw std::runtime_error("Shared Vulkan weight-pool capacity overflows VkDeviceSize.");
+                }
+                const auto minimum_capacity =
+                    current_capacity + byte_count + alignment_padding;
+                pool_reallocated = ensure_weight_pool(minimum_capacity);
+                allocation_reserved = weight_allocator.allocate(
+                    static_cast<std::uint64_t>(byte_count),
+                    static_cast<std::uint64_t>(storage_buffer_offset_alignment),
+                    allocation);
+                if (!allocation_reserved) {
+                    throw std::runtime_error(
+                        "Shared Vulkan weight pool could not fit a new aligned weight slot.");
+                }
+            }
+
+            result.buffers_reallocated = staging_reallocated || pool_reallocated;
             result.allocation_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_allocation).count();
+
+            const auto [entry, inserted] = resident_weights.emplace(
+                handle, ResidentWeight{allocation, reduction, columns});
+            (void)entry;
+            if (!inserted) throw std::runtime_error("Resident weight handle collision.");
+            weight_inserted = true;
 
             const auto start_upload = std::chrono::steady_clock::now();
             map_and_write(staging_b, weights.data(), byte_count);
@@ -689,16 +932,16 @@ struct VulkanMatmulExecutor::Impl {
                 destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.buffer = entry->second.buffer.handle;
-                destination_barrier.offset = 0;
-                destination_barrier.size = VK_WHOLE_SIZE;
+                destination_barrier.buffer = weight_pool.handle;
+                destination_barrier.offset = static_cast<VkDeviceSize>(allocation.offset);
+                destination_barrier.size = static_cast<VkDeviceSize>(allocation.size);
                 vkCmdPipelineBarrier(command,
                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
 
-                VkBufferCopy copy{0, 0, byte_count};
-                vkCmdCopyBuffer(command, staging_b.handle, entry->second.buffer.handle, 1, &copy);
+                VkBufferCopy copy{0, static_cast<VkDeviceSize>(allocation.offset), byte_count};
+                vkCmdCopyBuffer(command, staging_b.handle, weight_pool.handle, 1, &copy);
             });
             result.upload_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_upload).count();
@@ -708,7 +951,7 @@ struct VulkanMatmulExecutor::Impl {
             result.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.success = true;
-            result.diagnostic = "Weight uploaded and retained in its own Vulkan device-memory slot.";
+            result.diagnostic = "Weight uploaded into the shared Vulkan device-memory pool.";
             return result;
         } catch (const std::exception& error) {
             result.total_us = std::chrono::duration<double, std::micro>(
@@ -716,12 +959,9 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = error.what();
             if (submission_started) {
                 cleanup();
-            } else if (pending_weight_inserted) {
-                const auto pending = resident_weights.find(pending_handle);
-                if (pending != resident_weights.end()) {
-                    cleanup_buffer(pending->second.buffer);
-                    resident_weights.erase(pending);
-                }
+            } else {
+                if (weight_inserted) resident_weights.erase(handle);
+                if (allocation_reserved) (void)weight_allocator.release(allocation);
             }
             return result;
         }
@@ -840,7 +1080,8 @@ struct VulkanMatmulExecutor::Impl {
     }
 
     VulkanMatmulResult multiply_resident_with_weight(
-        Buffer& weight_buffer,
+        VkBuffer weight_buffer,
+        VkDeviceSize weight_offset,
         std::uint32_t weight_reduction,
         std::uint32_t weight_columns,
         std::uint32_t columns
@@ -854,7 +1095,7 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "No device-resident activation is available.";
             return result;
         }
-        if (weight_buffer.handle == VK_NULL_HANDLE) {
+        if (weight_buffer == VK_NULL_HANDLE) {
             result.diagnostic = "Selected resident weight handle is no longer valid.";
             return result;
         }
@@ -917,7 +1158,7 @@ struct VulkanMatmulExecutor::Impl {
 
             VkDescriptorBufferInfo buffer_infos[3]{};
             buffer_infos[0] = {device_a.handle, 0, lhs_bytes};
-            buffer_infos[1] = {weight_buffer.handle, 0, rhs_bytes};
+            buffer_infos[1] = {weight_buffer, weight_offset, rhs_bytes};
             buffer_infos[2] = {device_c.handle, 0, output_bytes};
 
             VkWriteDescriptorSet writes[3]{};
@@ -956,9 +1197,9 @@ struct VulkanMatmulExecutor::Impl {
                 rhs_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
                 rhs_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 rhs_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                rhs_barrier.buffer = weight_buffer.handle;
-                rhs_barrier.offset = 0;
-                rhs_barrier.size = VK_WHOLE_SIZE;
+                rhs_barrier.buffer = weight_buffer;
+                rhs_barrier.offset = weight_offset;
+                rhs_barrier.size = rhs_bytes;
                 vkCmdPipelineBarrier(command,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1018,7 +1259,7 @@ struct VulkanMatmulExecutor::Impl {
             return result;
         }
         return multiply_resident_with_weight(
-            device_b, resident_rhs_reduction, resident_rhs_columns, columns);
+            device_b.handle, 0, resident_rhs_reduction, resident_rhs_columns, columns);
     }
 
     VulkanMatmulResult multiply_resident(
@@ -1032,7 +1273,11 @@ struct VulkanMatmulExecutor::Impl {
             return result;
         }
         return multiply_resident_with_weight(
-            found->second.buffer, found->second.reduction, found->second.columns, columns);
+            weight_pool.handle,
+            static_cast<VkDeviceSize>(found->second.allocation.offset),
+            found->second.reduction,
+            found->second.columns,
+            columns);
     }
 
     bool release_weight(VulkanWeightHandle weight, std::string& diagnostic) {
@@ -1051,7 +1296,11 @@ struct VulkanMatmulExecutor::Impl {
                 + std::to_string(wait_result) + ").";
             return false;
         }
-        cleanup_buffer(found->second.buffer);
+        const auto allocation = found->second.allocation;
+        if (!weight_allocator.release(allocation)) {
+            diagnostic = "Resident weight allocator rejected the selected handle's allocation.";
+            return false;
+        }
         resident_weights.erase(found);
         diagnostic = "Resident weight released.";
         return true;
@@ -1468,6 +1717,10 @@ struct VulkanMatmulExecutor::Impl {
         return false;
     }
 
+    VulkanWeightPoolStats weight_pool_stats() const noexcept {
+        return {};
+    }
+
     VulkanBufferUploadResult upload_lhs(
         std::span<const float>, std::uint32_t, std::uint32_t
     ) {
@@ -1554,6 +1807,10 @@ bool VulkanMatmulExecutor::release_weight(
     std::string& diagnostic
 ) {
     return impl_->release_weight(weight, diagnostic);
+}
+
+VulkanWeightPoolStats VulkanMatmulExecutor::weight_pool_stats() const noexcept {
+    return impl_ ? impl_->weight_pool_stats() : VulkanWeightPoolStats{};
 }
 
 VulkanBufferUploadResult VulkanMatmulExecutor::upload_lhs(

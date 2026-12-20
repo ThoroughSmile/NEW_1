@@ -28,6 +28,16 @@ struct VulkanBufferUploadResult {
 // Opaque executor-local identifier. Zero is reserved as invalid.
 using VulkanWeightHandle = std::uint64_t;
 
+struct VulkanWeightPoolStats {
+    std::uint64_t capacity_bytes{0};
+    std::uint64_t live_bytes{0};
+    std::uint64_t free_bytes{0};
+    std::uint64_t largest_free_block_bytes{0};
+    std::uint64_t estimated_budget_available_bytes{0};
+    std::uint64_t resident_weight_count{0};
+    bool has_memory_budget_estimate{false};
+};
+
 struct VulkanWeightUploadResult {
     bool success{false};
     VulkanWeightHandle handle{0};
@@ -83,6 +93,9 @@ public:
 
     // Release a previously uploaded weight slot. Unknown or already released handles fail.
     [[nodiscard]] bool release_weight(VulkanWeightHandle weight, std::string& diagnostic);
+
+    // Shared weight-pool usage and optional estimated GPU budget headroom.
+    [[nodiscard]] VulkanWeightPoolStats weight_pool_stats() const noexcept;
 
     // Multiply the current activation by the legacy single resident RHS slot.
     // The result stays on the GPU and becomes the activation for the next operation.
