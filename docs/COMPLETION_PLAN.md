@@ -38,7 +38,7 @@ Exit: load the target GGUF and validate every required tensor range and metadata
 
 An in-memory GGUF tensor loader is implemented. It retains the parsed descriptors, loads only the tensor-data section under a configurable memory ceiling, exposes named tensor byte spans, and rejects unknown or unvalidated payload ranges. A focused loader test fixture covers offsets, limits and invalid descriptors.
 
-Initial CPU storage-decoder work is implemented for F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K. Focused deterministic block-layout tests cover the current decoder implementation.
+Initial CPU storage-decoder work is implemented for F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K. A bounded lazy F32 weight store now decodes/cache-loads named tensors on demand, supports embedding row lookup and batched linear projections using GGUF weight layout, and rejects unsupported types or memory-limit overruns. Focused deterministic block-layout and weight-layout fixtures are included.
 
 - [ ] Compile and run the dequantization tests in the full project CI.
 - [ ] Verify the exact storage types present in the selected Qwen3.5-0.8B Q4_K_M file and add decoders for any remaining required types.

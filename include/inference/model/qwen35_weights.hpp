@@ -1,0 +1,50 @@
+#pragma once
+
+#include "inference/model/gguf_model.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace inference {
+
+struct DecodedF32Tensor {
+    std::vector<std::uint64_t> dimensions;
+    std::vector<float> values;
+};
+
+// Lazy, bounded F32 materialization for the reference CPU graph. Encoded GGUF
+// tensors remain resident in the source model; only tensors requested by the
+// graph are expanded and cached.
+class Qwen35WeightStore {
+public:
+    explicit Qwen35WeightStore(
+        const GGUFLoadedModel& model,
+        std::uint64_t max_decoded_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    [[nodiscard]] const DecodedF32Tensor& tensor(std::string_view name);
+    [[nodiscard]] std::span<const float> embedding_row(std::uint32_t token_id);
+
+    // Weight layout follows GGUF/ggml: dimensions [input, output], with input
+    // contiguous for each output row. Activations are [input_features, batch].
+    void linear(
+        std::string_view weight_name,
+        std::span<const float> input,
+        std::size_t batch_size,
+        std::span<float> output);
+
+    [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
+    [[nodiscard]] std::size_t cached_tensor_count() const noexcept { return tensors_.size(); }
+
+private:
+    const GGUFLoadedModel& model_;
+    std::uint64_t max_decoded_bytes_{0};
+    std::uint64_t decoded_bytes_{0};
+    std::map<std::string, DecodedF32Tensor, std::less<>> tensors_;
+};
+
+} // namespace inference
