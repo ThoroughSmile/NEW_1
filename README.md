@@ -17,7 +17,7 @@ This project is developed independently from the AI Workspace application and MC
 
 ## Status
 
-**Foundation stage.** Initial architecture, portable CPU reference matrix multiplication, exact-match measured cost profiles, tests, and CI are being established. This is not yet a model-running inference engine.
+**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. Model loading and full-model inference are not implemented yet.
 
 ## Build
 
