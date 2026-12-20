@@ -53,7 +53,7 @@ The integration code has passed the Workspace backend suite and frontend build o
 
 ### Gate 4 — Portable Windows package
 - [x] Add a reproducible package assembler and Windows/Linux package workflow.
-- [ ] Run the workflow successfully and publish a tested Windows x64 CPU package containing `inference_daemon.exe`, `inference_generate.exe`, `inference_server.py`, required runtime dependencies, version metadata, and SHA-256 manifest.
+- [ ] Run the workflow successfully and publish a tested Windows x64 CPU package containing `inference_daemon.exe`, the self-contained `inference_server.exe`, package instructions, version metadata, and a SHA-256 manifest. The generator CLI is built separately and is not required by the Workspace-managed server.
 - [ ] Verify the package on a clean Windows environment without relying on a developer build tree.
 - [ ] Add an installable artifact/release with a documented upgrade and rollback path.
 
