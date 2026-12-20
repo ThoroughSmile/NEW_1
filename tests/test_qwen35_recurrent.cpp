@@ -44,7 +44,7 @@ void test_gdn_head_independence_and_reset() {
 }
 void test_causal_depthwise_convolution_state() {
     inference::Qwen35ConvState state(2,3);
-    const std::array<float,6> weights{1,2, 10,20, 100,200}; // channel-major taps
+    const std::array<float,6> weights{1,10,100, 2,20,200}; // channel-major taps
     std::array<float,2> output{};
     const std::array<float,2> x0{1,2};
     inference::qwen35_ssm_conv_step_f32(x0,weights,state,output);
