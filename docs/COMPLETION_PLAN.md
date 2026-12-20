@@ -30,7 +30,11 @@ Exit: load the target GGUF and validate every required tensor range and metadata
 
 ## Gate 2 — deterministic CPU model execution
 
-- [ ] Implement the required F32/F16/BF16 and quantized CPU primitives.
+Initial CPU storage-decoder work is implemented for F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K. Focused deterministic block-layout tests cover the current decoder implementation.
+
+- [ ] Compile and run the dequantization tests in the full project CI.
+- [ ] Verify the exact storage types present in the selected Qwen3.5-0.8B Q4_K_M file and add decoders for any remaining required types.
+- [ ] Implement the remaining required F32/F16/BF16 and quantized CPU primitives.
 - [ ] Implement the Qwen3.5 text graph: embeddings, normalization, Gated DeltaNet, gated attention/RoPE, FFN, residuals and tied output projection.
 - [ ] Implement prefill and single-token decode, including recurrent convolution and DeltaNet state.
 - [ ] Implement tokenizer encode/decode and the model chat template.
