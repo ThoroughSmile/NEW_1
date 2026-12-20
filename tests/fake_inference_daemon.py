@@ -2,7 +2,8 @@
 import base64
 import sys
 
-print("READY", flush=True)
+sys.stdout.buffer.write(b"READY\r\n")
+sys.stdout.buffer.flush()
 for line in sys.stdin:
     if not line.startswith("BEGIN\t"):
         print("ERROR\t" + base64.b64encode(b"expected BEGIN").decode("ascii"), flush=True)
