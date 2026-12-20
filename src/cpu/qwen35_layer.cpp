@@ -183,11 +183,18 @@ void qwen35_recurrent_block_step_f32(
     for (std::size_t head = 0; head < heads; ++head) {
         beta[head] = 1.0F / (1.0F + std::exp(-beta_alpha[head]));
         shifted_alpha[head] = beta_alpha[heads + head] + dt_bias[head];
-        gate[head] = a[head] * (shifted_alpha[head] > 20.0F
+        const float a_log = a[head];
+        const float decay_rate = std::exp(a_log);
+        if (!std::isfinite(decay_rate)) {
+            throw GGUFError("Qwen3.5 ssm_a log parameter produces a non-finite decay rate.");
+        }
+        const float softplus_alpha = shifted_alpha[head] > 20.0F
             ? shifted_alpha[head]
             : shifted_alpha[head] < -20.0F
                 ? std::exp(shifted_alpha[head])
-                : std::log1p(std::exp(shifted_alpha[head])));
+                : std::log1p(std::exp(shifted_alpha[head]));
+        // GGUF ssm_a stores A_log. Gated DeltaNet uses -exp(A_log) * softplus(dt).
+        gate[head] = -decay_rate * softplus_alpha;
     }
 
     std::vector<float> recurrent_output(q.size());

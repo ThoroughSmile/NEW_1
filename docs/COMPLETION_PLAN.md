@@ -300,3 +300,7 @@ if(INFERENCE_BUILD_BENCHMARKS)
     target_link_libraries(inference_gpu_microbench PRIVATE inference::core)
     target_compile_features(inference_gpu_microbench PRIVATE cxx_std_20)
 endif()
+
+## Correctness note
+
+The recurrent decay path treats GGUF `ssm_a` as the stored log-A parameter and transforms it as `-exp(ssm_a) * softplus(alpha + dt_bias)`. This must still be validated against real-model reference logits.

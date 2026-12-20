@@ -268,8 +268,8 @@ def main() -> int:
         parser.error("The first-release server is restricted to loopback addresses.")
     if not (1 <= args.port <= 65535):
         parser.error("Port must be between 1 and 65535.")
-    if not (1 <= args.max_context <= 262144):
-        parser.error("max-context must be between 1 and 262144.")
+    if not (1 <= args.max_context <= 4096):
+        parser.error("max-context must be between 1 and 4096 in the first release.")
 
     bridge = DaemonBridge([os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)])
     server = ThreadingHTTPServer((args.host, args.port), Handler)
