@@ -284,7 +284,17 @@ if(INFERENCE_BUILD_TESTS)
 endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)
-    add_executable(inference_model_inspect tools/model_inspect.cpp)
+    
+add_executable(inference_generate tools/inference_generate.cpp)
+target_link_libraries(inference_generate PRIVATE inference::core)
+target_compile_features(inference_generate PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(inference_generate PRIVATE /W4 /permissive- /EHsc)
+else()
+    target_compile_options(inference_generate PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(inference_model_inspect tools/model_inspect.cpp)
     target_link_libraries(inference_model_inspect PRIVATE inference::core)
     target_compile_features(inference_model_inspect PRIVATE cxx_std_20)
 

@@ -446,6 +446,34 @@ Qwen35Tokenizer Qwen35Tokenizer::from_gguf(const GGUFFile& file) {
     return tokenizer;
 }
 
+
+std::optional<std::uint32_t> Qwen35Tokenizer::token_id(std::string_view token) const {
+    const auto found = token_to_id_.find(std::string(token));
+    if (found == token_to_id_.end()) return std::nullopt;
+    return found->second;
+}
+
+bool Qwen35Tokenizer::is_end_of_turn(std::uint32_t token) const noexcept {
+    if (eos_token_id_ && token == *eos_token_id_) return true;
+    const auto is_id = [&](std::string_view spelling) {
+        const auto found = token_to_id_.find(std::string(spelling));
+        return found != token_to_id_.end() && found->second == token;
+    };
+    return is_id("<|im_end|>") || is_id("<|fim_suffix|>") || is_id("<|endoftext|>");
+}
+
+std::string Qwen35Tokenizer::format_user_prompt(std::string_view prompt) const {
+    if (!token_id("<|im_start|>") || !token_id("<|im_end|>")) {
+        throw GGUFError("Qwen3.5 chat tokenizer is missing its im_start/im_end control tokens.");
+    }
+    std::string formatted;
+    formatted.reserve(prompt.size() + 64U);
+    formatted += "<|im_start|>user\\n";
+    formatted.append(prompt);
+    formatted += "<|im_end|>\\n<|im_start|>assistant\\n";
+    return formatted;
+}
+
 std::vector<std::uint32_t> Qwen35Tokenizer::encode_normal(std::string_view text) const {
     std::vector<std::uint32_t> result;
     for (const auto& [byte_start, byte_end] : qwen35_pretokenize(text)) {
