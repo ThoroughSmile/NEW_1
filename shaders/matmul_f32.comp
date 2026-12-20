@@ -1,7 +1,7 @@
 #version 450
 
 // Correctness-first baseline: one invocation computes one output element.
-// Later tiled kernels will reuse A/B data through workgroup shared memory.
+// The X dimension walks contiguous output columns for coalesced writes.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer MatrixA {

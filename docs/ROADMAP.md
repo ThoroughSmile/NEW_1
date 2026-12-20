@@ -5,32 +5,29 @@
 - [x] CPU/GPU-first architecture and backend contracts.
 - [x] Portable CPU reference matrix multiplication.
 - [x] Exact-match measured cost profiles.
-- [x] Windows/Linux build-and-test workflow.
 
 ## Stage 1 — CPU and device baseline
 - [x] CPU backend discovery and vendor/architecture reporting.
 - [x] Runtime CPU feature detection.
 - [x] Portable cache-blocked CPU F32 kernel.
-- [x] Runtime-dispatched AVX2 CPU F32 kernel where supported.
-- [x] Runtime-dispatched AVX2+FMA kernel where supported.
+- [x] Runtime-dispatched AVX2 and AVX2+FMA CPU F32 kernels.
 - [x] Parallel row execution for sufficiently large F32 workloads.
-- [x] Reference-vs-optimized matrix correctness tests, including tail shapes and empty dimensions.
 - [x] CPU microbenchmark for prefill-like and decode-like shapes.
-- [x] Optional Vulkan SDK detection.
 - [x] Vulkan loader/device/compute-queue/memory-budget discovery.
 - [x] Device capability probe.
-- [x] Initial F32 matrix compute shader and optional SPIR-V embedding build step.
 - [ ] Benchmark persistence with hardware/build metadata.
 
-Exit condition: reproducible CPU reference and optimized baselines, plus GPU capability report from actual hardware.
-
 ## Stage 2 — Vulkan compute backend
-- [ ] Device buffer allocator and tensor-residency tracking.
-- [ ] Upload/download/synchronization tests.
-- [ ] Vulkan F32 matrix multiplication runtime, buffer upload/readback, and correctness comparison.
-- [ ] Differential correctness and dispatch/transfer microbenchmarks.
+- [x] Baseline F32 matrix shader and optional SPIR-V build.
+- [x] Persistent Vulkan context, pipeline and compute queue.
+- [x] Device/staging buffer allocation and host cache maintenance.
+- [x] Upload, compute dispatch, readback and explicit synchronization.
+- [x] CPU-reference comparison test (runs when a Vulkan compute device and shader are available).
+- [ ] Reuse device buffers and staging allocations across calls.
+- [ ] Add GPU timestamp queries to isolate device execution.
+- [ ] Add tiled/shared-memory and vectorized matrix kernels.
 
-Exit condition: a real Vulkan compute kernel runs and passes correctness tests. Device detection alone does not count.
+Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload, dispatch/wait, and readback.
 
 ## Stage 3 — graph and model ingestion
 - [ ] Tensor metadata and storage abstractions.
@@ -40,17 +37,13 @@ Exit condition: a real Vulkan compute kernel runs and passes correctness tests. 
 - [ ] Tokenizer and chat-template support.
 - [ ] Elementary graph operations.
 
-Exit condition: model tensors load and graph operations match reference calculations.
-
 ## Stage 4 — Qwen3.5 0.8B text inference
-- [ ] Implement the hybrid architecture operations.
+- [ ] Implement hybrid architecture operations.
 - [ ] Implement Gated DeltaNet recurrent state and execution.
 - [ ] Implement gated attention and RoPE.
 - [ ] Implement FFN, embeddings, and output projection.
 - [ ] Validate logits and deterministic generation.
 - [ ] Support the existing Q4_K_M benchmark quantization.
-
-Exit condition: correct, repeatable text generation without an external inference runtime.
 
 ## Stage 5 — measured heterogeneous planner
 - [ ] Benchmark exact operation shapes per device.
@@ -60,18 +53,13 @@ Exit condition: correct, repeatable text generation without an external inferenc
 - [ ] Include partition merge costs.
 - [ ] Replan separately for prefill and decode.
 
-Exit condition: a heterogeneous plan beats the best single-device plan end-to-end and passes correctness tests.
-
 ## Stage 6 — optimization and expansion
-- [ ] Additional x86 SIMD variants.
-- [ ] ARM NEON and later SVE kernels.
+- [ ] Additional x86 SIMD and ARM NEON/SVE kernels.
 - [ ] Quantized CPU matrix kernels.
-- [ ] Specialized Vulkan kernels and fusion.
+- [ ] Optimized Vulkan kernels and fusion.
 - [ ] CUDA backend.
 - [ ] Metal backend.
 - [ ] Qwen3.5 4B validation and benchmarking.
-
-Exit condition: repeatable head-to-head improvement against llama.cpp on declared configurations.
 
 ## Stage 7 — product integration
 - [ ] Define a versioned local engine protocol.

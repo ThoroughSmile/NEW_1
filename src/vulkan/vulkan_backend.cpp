@@ -11,6 +11,9 @@
 #ifndef INFERENCE_HAS_VULKAN
 #define INFERENCE_HAS_VULKAN 0
 #endif
+#ifndef INFERENCE_HAS_VULKAN_MATMUL
+#define INFERENCE_HAS_VULKAN_MATMUL 0
+#endif
 
 #if INFERENCE_HAS_VULKAN
 #include <vulkan/vulkan.h>
@@ -220,6 +223,14 @@ bool VulkanBackend::compiled_with_vulkan() noexcept {
 #endif
 }
 
+bool VulkanBackend::matmul_shader_available() noexcept {
+#if INFERENCE_HAS_VULKAN && INFERENCE_HAS_VULKAN_MATMUL
+    return true;
+#else
+    return false;
+#endif
+}
+
 VulkanDiscoveryResult VulkanBackend::discover_devices() const {
     VulkanDiscoveryResult result;
 #if !INFERENCE_HAS_VULKAN
@@ -269,10 +280,7 @@ VulkanDiscoveryResult VulkanBackend::discover_devices() const {
     const VkResult count_result =
         vkEnumeratePhysicalDevices(instance, &physical_device_count, nullptr);
     if (count_result != VK_SUCCESS) {
-        std::ostringstream diagnostic;
-        diagnostic << "Vulkan instance created, but physical-device enumeration failed (VkResult "
-                   << static_cast<int>(count_result) << ").";
-        result.diagnostic = diagnostic.str();
+        result.diagnostic = "Vulkan instance created, but physical-device enumeration failed.";
         vkDestroyInstance(instance, nullptr);
         return result;
     }
@@ -287,10 +295,7 @@ VulkanDiscoveryResult VulkanBackend::discover_devices() const {
     const VkResult enumerate_result =
         vkEnumeratePhysicalDevices(instance, &physical_device_count, physical_devices.data());
     if (enumerate_result != VK_SUCCESS) {
-        std::ostringstream diagnostic;
-        diagnostic << "Vulkan physical-device enumeration failed (VkResult "
-                   << static_cast<int>(enumerate_result) << ").";
-        result.diagnostic = diagnostic.str();
+        result.diagnostic = "Vulkan physical-device enumeration failed.";
         vkDestroyInstance(instance, nullptr);
         return result;
     }
@@ -339,9 +344,14 @@ std::vector<DeviceInfo> VulkanBackend::enumerate_devices() const {
 }
 
 bool VulkanBackend::supports(const KernelRequest& request) const noexcept {
+#if INFERENCE_HAS_VULKAN && INFERENCE_HAS_VULKAN_MATMUL
+    return request.operation == OperationKind::MatrixMultiply
+        && request.activation_type == ScalarType::F32
+        && request.weight_type == ScalarType::F32;
+#else
     (void)request;
-    // Discovery is implemented, but no Vulkan inference kernel is registered yet.
     return false;
+#endif
 }
 
 } // namespace inference

@@ -5,6 +5,9 @@
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/planning/cost_model.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
+#include "inference/vulkan/vulkan_matmul.hpp"
+
+#include <algorithm>
 
 #include <cmath>
 #include <exception>
@@ -144,8 +147,57 @@ void test_vulkan_discovery_contract() {
 
     inference::KernelRequest request;
     request.operation = inference::OperationKind::MatrixMultiply;
-    require(!backend.supports(request),
-            "device discovery must not advertise unimplemented Vulkan kernels");
+    require(backend.supports(request) == inference::VulkanBackend::matmul_shader_available(),
+            "Vulkan backend advertises F32 matmul only when its shader is built");
+}
+
+void test_vulkan_matmul_when_available() {
+    if (!inference::VulkanBackend::matmul_shader_available()) {
+        std::cout << "Vulkan matmul integration skipped: Vulkan shader is not built.\\n";
+        return;
+    }
+
+    inference::VulkanBackend backend;
+    const auto discovery = backend.discover_devices();
+    const auto selected = std::find_if(discovery.devices.begin(), discovery.devices.end(),
+        [](const inference::DeviceInfo& device) {
+            return device.has_compute_queue;
+        });
+    if (selected == discovery.devices.end()) {
+        std::cout << "Vulkan matmul integration skipped: no compute-capable device.\\n";
+        return;
+    }
+
+    inference::VulkanMatmulExecutor executor;
+    std::string diagnostic;
+    require(executor.initialize(selected->id, diagnostic),
+            "Vulkan executor initialization: " + diagnostic);
+
+    constexpr std::uint32_t rows = 5, reduction = 7, columns = 3;
+    std::vector<float> lhs(rows * reduction);
+    std::vector<float> rhs(reduction * columns);
+    std::vector<float> expected(rows * columns);
+    std::vector<float> actual(rows * columns);
+
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        lhs[i] = static_cast<float>((i * 3U) % 13U) / 7.0F - 0.5F;
+    }
+    for (std::size_t i = 0; i < rhs.size(); ++i) {
+        rhs[i] = static_cast<float>((i * 5U) % 17U) / 9.0F - 0.5F;
+    }
+
+    inference::matmul_f32_reference(
+        {lhs.data(), rows, reduction, reduction},
+        {rhs.data(), reduction, columns, columns},
+        {expected.data(), rows, columns, columns});
+
+    const auto result = executor.multiply(lhs, rhs, actual, rows, reduction, columns);
+    require(result.success, "Vulkan matmul execution: " + result.diagnostic);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::fabs(actual[i] - expected[i]) < 1e-4F,
+                "Vulkan matmul must match CPU reference");
+    }
+    require(result.timings.total_us > 0.0, "Vulkan operation reports non-zero total time");
 }
 
 void test_feature_unknown_is_not_reported_as_unsupported() {
@@ -223,6 +275,7 @@ int main() {
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
         test_vulkan_discovery_contract();
+        test_vulkan_matmul_when_available();
         test_feature_unknown_is_not_reported_as_unsupported();
         test_cost_model_residency_and_exact_matching();
         test_cost_model_rejects_invalid_measurements();

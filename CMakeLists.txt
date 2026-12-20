@@ -15,18 +15,12 @@ if(INFERENCE_ENABLE_VULKAN)
     find_package(Vulkan QUIET)
 endif()
 
-# Shader compilation is optional. Without a compiler, Vulkan device discovery
-# still builds but no compute shader is generated.
 set(INFERENCE_HAS_VULKAN_MATMUL 0)
 if(Vulkan_FOUND)
-    find_program(INFERENCE_GLSLC
-        NAMES glslc
-        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32"
-    )
-    find_program(INFERENCE_GLSLANG_VALIDATOR
-        NAMES glslangValidator
-        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32"
-    )
+    find_program(INFERENCE_GLSLC NAMES glslc
+        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32")
+    find_program(INFERENCE_GLSLANG_VALIDATOR NAMES glslangValidator
+        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/Bin32")
 
     if(INFERENCE_GLSLC OR INFERENCE_GLSLANG_VALIDATOR)
         set(INFERENCE_SHADER_SOURCE "${PROJECT_SOURCE_DIR}/shaders/matmul_f32.comp")
@@ -95,6 +89,7 @@ add_library(inference_core
     src/cpu/matmul_f32_dispatch.cpp
     src/planning/cost_model.cpp
     src/vulkan/vulkan_backend.cpp
+    src/vulkan/vulkan_matmul.cpp
     ${INFERENCE_CPU_SOURCES}
 )
 add_library(inference::core ALIAS inference_core)
