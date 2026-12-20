@@ -50,7 +50,7 @@ The package builder creates an extracted runtime folder and a ZIP archive. It ve
 For a repeatable Windows x64 Release build, test and package in one step, run:
 
 ```powershell
-.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.2
+.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.3
 ```
 
 The script creates an isolated `.package-venv`, installs PyInstaller if needed, configures the Visual Studio x64 generator with Vulkan disabled, runs the full CTest suite, then verifies the extracted package and ZIP. It requires Windows x64, Visual Studio C++ x64 build tools, CMake 3.24+, and Python 3.10+. The output is written to `dist-windows\` by default.
