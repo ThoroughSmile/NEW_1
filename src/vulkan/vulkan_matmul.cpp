@@ -478,6 +478,14 @@ struct VulkanMatmulExecutor::Impl {
             return result;
         }
 
+        const auto dispatch_x = (static_cast<std::uint64_t>(columns) + 7ULL) / 8ULL;
+        const auto dispatch_y = (static_cast<std::uint64_t>(rows) + 7ULL) / 8ULL;
+        if (dispatch_x > properties.limits.maxComputeWorkGroupCount[0]
+            || dispatch_y > properties.limits.maxComputeWorkGroupCount[1]) {
+            result.diagnostic = "Matrix exceeds this Vulkan device's compute dispatch limits.";
+            return result;
+        }
+
         const auto start_total = std::chrono::steady_clock::now();
         Buffer device_a, device_b, device_c, staging_a, staging_b, staging_c;
 
@@ -505,6 +513,7 @@ struct VulkanMatmulExecutor::Impl {
             result.timings.allocation_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_allocation).count();
 
+            const auto start_upload = std::chrono::steady_clock::now();
             map_and_write(staging_a, lhs.data(), lhs_bytes);
             map_and_write(staging_b, rhs.data(), rhs_bytes);
 
@@ -524,7 +533,6 @@ struct VulkanMatmulExecutor::Impl {
             }
             vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
 
-            const auto start_upload = std::chrono::steady_clock::now();
             submit([&](VkCommandBuffer command) {
                 VkBufferMemoryBarrier host_barriers[2]{};
                 const VkBuffer staging_handles[2] = {staging_a.handle, staging_b.handle};
@@ -593,7 +601,7 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &output_barrier, 0, nullptr);
             });
-            result.timings.compute_us = std::chrono::duration<double, std::micro>(
+            result.timings.dispatch_wait_us= std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_compute).count();
 
             const auto start_readback = std::chrono::steady_clock::now();

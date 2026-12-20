@@ -153,7 +153,7 @@ void test_vulkan_discovery_contract() {
 
 void test_vulkan_matmul_when_available() {
     if (!inference::VulkanBackend::matmul_shader_available()) {
-        std::cout << "Vulkan matmul integration skipped: Vulkan shader is not built.\\n";
+        std::cout << "Vulkan matmul integration skipped: Vulkan shader is not built.\n";
         return;
     }
 
@@ -164,7 +164,7 @@ void test_vulkan_matmul_when_available() {
             return device.has_compute_queue;
         });
     if (selected == discovery.devices.end()) {
-        std::cout << "Vulkan matmul integration skipped: no compute-capable device.\\n";
+        std::cout << "Vulkan matmul integration skipped: no compute-capable device.\n";
         return;
     }
 

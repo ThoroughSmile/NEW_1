@@ -10,7 +10,7 @@ namespace inference {
 struct VulkanMatmulTimings {
     double allocation_us{0.0};
     double upload_us{0.0};
-    double compute_us{0.0};
+    double dispatch_wait_us{0.0};
     double readback_us{0.0};
     double total_us{0.0};
 };
@@ -23,6 +23,7 @@ struct VulkanMatmulResult {
 
 // Persistent Vulkan device/pipeline session. The first implementation is a
 // contiguous row-major F32 correctness path; optimized tiled kernels follow.
+// dispatch_wait_us measures host submit-to-fence completion, not a GPU timestamp.
 class VulkanMatmulExecutor {
 public:
     VulkanMatmulExecutor();

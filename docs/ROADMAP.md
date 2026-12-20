@@ -19,15 +19,16 @@
 
 ## Stage 2 — Vulkan compute backend
 - [x] Baseline F32 matrix shader and optional SPIR-V build.
-- [x] Persistent Vulkan context, pipeline and compute queue.
-- [x] Device/staging buffer allocation and host cache maintenance.
-- [x] Upload, compute dispatch, readback and explicit synchronization.
-- [x] CPU-reference comparison test (runs when a Vulkan compute device and shader are available).
+- [x] Persistent Vulkan context, pipeline and compute queue implementation.
+- [x] Device/staging buffer allocation and host cache maintenance implementation.
+- [x] Upload, compute dispatch, readback and explicit synchronization implementation.
+- [x] Conditional CPU-reference comparison test added.
+- [ ] Verify shader compilation and the end-to-end test on a real Vulkan device.
 - [ ] Reuse device buffers and staging allocations across calls.
 - [ ] Add GPU timestamp queries to isolate device execution.
 - [ ] Add tiled/shared-memory and vectorized matrix kernels.
 
-Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload, dispatch/wait, and readback.
+Exit condition: real Vulkan compute passes correctness tests on physical hardware and timings are captured separately for allocation, upload (including host staging), dispatch/fence completion, and readback. The current dispatch timing is a host wall-clock measurement, not a GPU timestamp.
 
 ## Stage 3 — graph and model ingestion
 - [ ] Tensor metadata and storage abstractions.
