@@ -175,6 +175,33 @@ std::optional<GGMLTypeInfo> get_ggml_type_info(std::uint32_t type) noexcept {
     }
 }
 
+
+std::string_view get_ggml_type_name(std::uint32_t type) noexcept {
+    switch (type) {
+    case 0: return "F32";
+    case 1: return "F16";
+    case 2: return "Q4_0";
+    case 3: return "Q4_1";
+    case 6: return "Q5_0";
+    case 7: return "Q5_1";
+    case 8: return "Q8_0";
+    case 9: return "Q8_1";
+    case 10: return "Q2_K";
+    case 11: return "Q3_K";
+    case 12: return "Q4_K";
+    case 13: return "Q5_K";
+    case 14: return "Q6_K";
+    case 15: return "Q8_K";
+    case 24: return "I8";
+    case 25: return "I16";
+    case 26: return "I32";
+    case 27: return "I64";
+    case 28: return "F64";
+    case 30: return "BF16";
+    default: return "UNKNOWN";
+    }
+}
+
 const GGUFMetadataValue* GGUFFile::find_metadata(std::string_view key) const noexcept {
     const auto found = metadata.find(key);
     return found == metadata.end() ? nullptr : &found->second;

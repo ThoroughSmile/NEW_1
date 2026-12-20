@@ -209,6 +209,9 @@ void test_reports_target_quantization_layouts() {
     require(q8_0 && q8_0->block_elements == 32 && q8_0->bytes_per_block == 34,
             "Q8_0 block layout");
     require(!inference::get_ggml_type_info(999), "unknown GGML type is not guessed");
+    require(inference::get_ggml_type_name(12) == "Q4_K"
+                && inference::get_ggml_type_name(999) == "UNKNOWN",
+            "GGML type names are stable and unknown types are explicit");
 }
 
 void test_rejects_quantized_first_dimension_misalignment() {

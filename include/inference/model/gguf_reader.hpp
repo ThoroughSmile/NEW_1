@@ -37,6 +37,7 @@ struct GGMLTypeInfo {
 };
 
 [[nodiscard]] std::optional<GGMLTypeInfo> get_ggml_type_info(std::uint32_t type) noexcept;
+[[nodiscard]] std::string_view get_ggml_type_name(std::uint32_t type) noexcept;
 
 struct GGUFTensorInfo {
     std::string name;

@@ -152,6 +152,10 @@ if(INFERENCE_BUILD_TESTS)
 endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)
+    add_executable(inference_model_inspect tools/model_inspect.cpp)
+    target_link_libraries(inference_model_inspect PRIVATE inference::core)
+    target_compile_features(inference_model_inspect PRIVATE cxx_std_20)
+
     add_executable(inference_cpu_microbench tools/cpu_microbench.cpp)
     target_link_libraries(inference_cpu_microbench PRIVATE inference::core)
     target_compile_features(inference_cpu_microbench PRIVATE cxx_std_20)

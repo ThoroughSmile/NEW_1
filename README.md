@@ -17,7 +17,7 @@ This project is developed independently from the AI Workspace application and MC
 
 ## Status
 
-**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. Model loading and full-model inference are not implemented yet.
+**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. A GGUF metadata/tensor manifest reader and inspection CLI are being built as the first model-ingestion gate. Tokenization and full-model inference are not implemented yet.
 
 ## Build
 
@@ -28,6 +28,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ./build/inference_device_probe
+./build/inference_model_inspect path/to/model.gguf --tensors
 ./build/inference_gpu_microbench
 ```
 
