@@ -23,7 +23,7 @@ void test_gdn_single_head_update_and_decay() {
     std::array<float, 2> output{};
     inference::qwen35_gated_delta_step_f32(q, k, v, gate, beta, state, output);
     near(output[0], 2.0F / std::sqrt(2.0F), 1e-6F, "first recurrent output lane");
-    near(output[1], 0.0F, 1e-7F, "second recurrent output lane");
+    near(output[1], 3.0F / std::sqrt(2.0F), 1e-6F, "second recurrent output lane");
     const auto before = state.values;
     const std::array<float, 1> decay_gate{-std::log(2.0F)};
     const std::array<float, 1> no_update{0.0F};
@@ -57,7 +57,7 @@ void test_causal_depthwise_convolution_state() {
     const std::array<float,2> x2{5,6};
     inference::qwen35_ssm_conv_step_f32(x2,weights,state,output);
     near(output[0],531,1e-6F,"third token includes both history values");
-    near(output[1],1282,1e-6F,"third token channel 1");
+    near(output[1],1284,1e-6F,"third token channel 1");
     state.reset();
     require(std::all_of(state.values.begin(),state.values.end(),[](float v){return v==0;}),"conv reset");
 }

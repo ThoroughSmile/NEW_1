@@ -69,6 +69,7 @@ void qwen35_gated_delta_step_f32(
     const float scale = 1.0F / std::sqrt(static_cast<float>(state.dimension));
     const std::size_t matrix_size = state.dimension * state.dimension;
 
+    std::vector<float> delta(state.dimension);
     for (std::size_t head = 0; head < state.heads; ++head) {
         const float decay = std::exp(gate[head]);
         if (!std::isfinite(decay)) {
@@ -84,7 +85,6 @@ void qwen35_gated_delta_step_f32(
         // matrix[column * D + row] == S[row][column].
         for (float& value : std::span<float>(matrix, matrix_size)) value *= decay;
 
-        std::vector<float> delta(state.dimension);
         for (std::size_t column = 0; column < state.dimension; ++column) {
             const float* state_column = matrix + column * state.dimension;
             float predicted = 0.0F;
@@ -157,10 +157,8 @@ void qwen35_ssm_conv_step_f32(
     }
 
     if (state.kernel_size > 2) {
-        const auto shift_count = (state.kernel_size - 2) * state.channels;
         std::move(state.values.begin() + static_cast<std::ptrdiff_t>(state.channels),
                   state.values.end(), state.values.begin());
-        (void)shift_count;
     }
     const auto last_offset = (state.kernel_size - 2) * state.channels;
     std::copy(input.begin(), input.end(), state.values.begin() + static_cast<std::ptrdiff_t>(last_offset));
