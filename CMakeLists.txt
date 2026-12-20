@@ -86,6 +86,7 @@ add_library(inference_core
     src/model/gguf_reader.cpp
     src/model/dequantize.cpp
     src/model/gguf_model.cpp
+    src/model/qwen35_config.cpp
     src/cpu/cpu_features.cpp
     src/cpu/cpu_backend.cpp
     src/cpu/matmul_f32.cpp
@@ -171,6 +172,16 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_model_loader_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_model_loader_tests COMMAND inference_model_loader_tests)
+
+    add_executable(inference_qwen35_config_tests tests/test_qwen35_config.cpp)
+    target_link_libraries(inference_qwen35_config_tests PRIVATE inference::core)
+    target_compile_features(inference_qwen35_config_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_qwen35_config_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_qwen35_config_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_qwen35_config_tests COMMAND inference_qwen35_config_tests)
 endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)

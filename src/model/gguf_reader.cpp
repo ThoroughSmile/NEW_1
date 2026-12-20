@@ -223,6 +223,60 @@ std::optional<std::uint64_t> GGUFFile::get_unsigned(std::string_view key) const 
     return *number;
 }
 
+
+std::optional<double> GGUFFile::get_number(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* value = item ? item->scalar() : nullptr;
+    if (!value) return std::nullopt;
+    if (const auto* number = std::get_if<double>(value)) return *number;
+    if (const auto* number = std::get_if<std::uint64_t>(value)) return static_cast<double>(*number);
+    if (const auto* number = std::get_if<std::int64_t>(value)) return static_cast<double>(*number);
+    return std::nullopt;
+}
+
+std::optional<bool> GGUFFile::get_boolean(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* value = item ? item->scalar() : nullptr;
+    const auto* boolean = value ? std::get_if<bool>(value) : nullptr;
+    if (!boolean) return std::nullopt;
+    return *boolean;
+}
+
+std::optional<std::vector<std::uint64_t>> GGUFFile::get_unsigned_array(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* values = item ? item->array() : nullptr;
+    if (!values) return std::nullopt;
+
+    std::vector<std::uint64_t> result;
+    result.reserve(values->size());
+    for (const auto& value : *values) {
+        if (const auto* number = std::get_if<std::uint64_t>(&value)) {
+            result.push_back(*number);
+        } else if (const auto* signed_number = std::get_if<std::int64_t>(&value);
+                   signed_number && *signed_number >= 0) {
+            result.push_back(static_cast<std::uint64_t>(*signed_number));
+        } else {
+            return std::nullopt;
+        }
+    }
+    return result;
+}
+
+std::optional<std::vector<bool>> GGUFFile::get_boolean_array(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* values = item ? item->array() : nullptr;
+    if (!values) return std::nullopt;
+
+    std::vector<bool> result;
+    result.reserve(values->size());
+    for (const auto& value : *values) {
+        const auto* boolean = std::get_if<bool>(&value);
+        if (!boolean) return std::nullopt;
+        result.push_back(*boolean);
+    }
+    return result;
+}
+
 GGUFReader::GGUFReader(GGUFReadLimits limits) : limits_(limits) {
     if (limits_.max_metadata_entries == 0 || limits_.max_tensors == 0
         || limits_.max_array_elements == 0 || limits_.max_string_bytes == 0

@@ -72,6 +72,10 @@ struct GGUFFile {
     [[nodiscard]] const GGUFMetadataValue* find_metadata(std::string_view key) const noexcept;
     [[nodiscard]] std::optional<std::string> get_string(std::string_view key) const;
     [[nodiscard]] std::optional<std::uint64_t> get_unsigned(std::string_view key) const;
+    [[nodiscard]] std::optional<double> get_number(std::string_view key) const;
+    [[nodiscard]] std::optional<bool> get_boolean(std::string_view key) const;
+    [[nodiscard]] std::optional<std::vector<std::uint64_t>> get_unsigned_array(std::string_view key) const;
+    [[nodiscard]] std::optional<std::vector<bool>> get_boolean_array(std::string_view key) const;
 };
 
 class GGUFError : public std::runtime_error {
