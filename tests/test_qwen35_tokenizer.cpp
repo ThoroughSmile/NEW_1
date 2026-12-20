@@ -131,6 +131,14 @@ void test_special_tokens_and_bos_metadata() {
     require(with_bos.front() == 257, "explicit BOS insertion uses the GGUF token ID");
 }
 
+void test_chat_template_uses_real_newline_separators() {
+    const auto tokenizer = inference::Qwen35Tokenizer::from_gguf(make_tokenizer_fixture());
+    const std::string expected =
+        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n";
+    require(tokenizer.format_user_prompt("hello") == expected,
+            "Qwen chat template uses newline characters, not literal backslash-n text");
+}
+
 void test_unicode_and_qwen35_pretokenization() {
     const auto tokenizer = inference::Qwen35Tokenizer::from_gguf(make_tokenizer_fixture());
     for (const std::string input : {
@@ -172,6 +180,7 @@ int main() {
     try {
         test_bpe_encode_decode_and_merge_priority();
         test_special_tokens_and_bos_metadata();
+        test_chat_template_uses_real_newline_separators();
         test_unicode_and_qwen35_pretokenization();
         test_invalid_utf8_and_invalid_metadata_are_rejected();
         std::cout << "All Qwen3.5 tokenizer tests passed.\n";
