@@ -4,6 +4,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace inference {
 
@@ -26,16 +27,41 @@ struct VulkanBufferUploadResult {
 };
 
 // Opaque executor-local identifier. Zero is reserved as invalid.
-using VulkanWeightHandle = std::uint64_t;
+using VulkanTensorHandle = std::uint64_t;
+using VulkanWeightHandle = VulkanTensorHandle;
 
-struct VulkanWeightPoolStats {
+enum class VulkanTensorElementType : std::uint8_t {
+    Float32
+};
+
+struct VulkanTensorInfo {
+    VulkanTensorElementType element_type{VulkanTensorElementType::Float32};
+    std::vector<std::uint32_t> shape;
+    std::uint64_t element_count{0};
+    std::uint64_t byte_size{0};
+};
+
+struct VulkanTensorPoolStats {
     std::uint64_t capacity_bytes{0};
     std::uint64_t live_bytes{0};
     std::uint64_t free_bytes{0};
     std::uint64_t largest_free_block_bytes{0};
     std::uint64_t estimated_budget_available_bytes{0};
-    std::uint64_t resident_weight_count{0};
+    std::uint64_t resident_tensor_count{0};
+    std::uint64_t resident_weight_count{0}; // compatibility mirror
     bool has_memory_budget_estimate{false};
+};
+
+using VulkanWeightPoolStats = VulkanTensorPoolStats;
+
+struct VulkanTensorUploadResult {
+    bool success{false};
+    VulkanTensorHandle handle{0};
+    bool buffers_reallocated{false};
+    std::string diagnostic;
+    double allocation_us{0.0};
+    double upload_us{0.0};
+    double total_us{0.0};
 };
 
 struct VulkanWeightUploadResult {
@@ -77,8 +103,15 @@ public:
         std::uint32_t columns
     );
 
-    // Upload a weight matrix into a persistent, independently addressable device slot.
-    // The returned handle remains valid until release_weight() or executor destruction.
+    // Upload a persistent F32 tensor of any non-zero rank (up to eight dimensions).
+    [[nodiscard]] VulkanTensorUploadResult upload_tensor_f32(
+        std::span<const float> values,
+        std::span<const std::uint32_t> shape
+    );
+    [[nodiscard]] bool tensor_info(VulkanTensorHandle tensor, VulkanTensorInfo& output) const;
+    [[nodiscard]] bool release_tensor(VulkanTensorHandle tensor, std::string& diagnostic);
+
+    // Backward-compatible rank-two weight-matrix API; weight handles alias tensor handles.
     [[nodiscard]] VulkanWeightUploadResult upload_weight(
         std::span<const float> weights,
         std::uint32_t reduction,
@@ -94,7 +127,8 @@ public:
     // Release a previously uploaded weight slot. Unknown or already released handles fail.
     [[nodiscard]] bool release_weight(VulkanWeightHandle weight, std::string& diagnostic);
 
-    // Shared weight-pool usage and optional estimated GPU budget headroom.
+    // Shared tensor-pool usage and optional estimated GPU budget headroom.
+    [[nodiscard]] VulkanTensorPoolStats tensor_pool_stats() const noexcept;
     [[nodiscard]] VulkanWeightPoolStats weight_pool_stats() const noexcept;
 
     // Multiply the current activation by the legacy single resident RHS slot.

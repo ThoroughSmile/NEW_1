@@ -2,6 +2,8 @@
 #include "inference/vulkan/vulkan_backend.hpp"
 #include "inference/vulkan/weight_pool_allocator.hpp"
 
+#include <array>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -67,20 +69,20 @@ struct VulkanMatmulExecutor::Impl {
         std::uint32_t memory_type_index{0xFFFFFFFFU};
     };
 
-    struct ResidentWeight {
+    struct ResidentTensor {
         BufferPoolAllocation allocation;
-        std::uint32_t reduction{0};
-        std::uint32_t columns{0};
+        std::vector<std::uint32_t> shape;
+        std::uint64_t element_count{0};
     };
 
     // These buffers remain allocated for the lifetime of the executor and grow
     // independently when a larger workload arrives.
     Buffer device_a, device_b, device_c;
     Buffer staging_a, staging_b, staging_c;
-    Buffer weight_pool;
-    BufferPoolAllocator weight_allocator;
-    std::unordered_map<VulkanWeightHandle, ResidentWeight> resident_weights;
-    VulkanWeightHandle next_weight_handle{1};
+    Buffer tensor_pool;
+    BufferPoolAllocator tensor_allocator;
+    std::unordered_map<VulkanTensorHandle, ResidentTensor> resident_tensors;
+    VulkanTensorHandle next_tensor_handle{1};
 
     ~Impl() {
         cleanup();
@@ -111,9 +113,9 @@ struct VulkanMatmulExecutor::Impl {
             cleanup_buffer(staging_c);
             cleanup_buffer(staging_b);
             cleanup_buffer(staging_a);
-            resident_weights.clear();
-            weight_allocator.reset();
-            cleanup_buffer(weight_pool);
+            resident_tensors.clear();
+            tensor_allocator.reset();
+            cleanup_buffer(tensor_pool);
             cleanup_buffer(device_c);
             cleanup_buffer(device_b);
             cleanup_buffer(device_a);
@@ -150,7 +152,7 @@ struct VulkanMatmulExecutor::Impl {
         memory_budget_enabled = false;
         get_memory_properties2 = nullptr;
         storage_buffer_offset_alignment = 1;
-        next_weight_handle = 1;
+        next_tensor_handle = 1;
         initialized = false;
     }
 
@@ -261,19 +263,20 @@ struct VulkanMatmulExecutor::Impl {
         return true;
     }
 
-    VulkanWeightPoolStats weight_pool_stats() const noexcept {
-        const auto allocator_stats = weight_allocator.stats();
-        VulkanWeightPoolStats output;
+    VulkanTensorPoolStats tensor_pool_stats() const noexcept {
+        const auto allocator_stats = tensor_allocator.stats();
+        VulkanTensorPoolStats output;
         output.capacity_bytes = allocator_stats.capacity_bytes;
         output.live_bytes = allocator_stats.live_bytes;
         output.free_bytes = allocator_stats.free_bytes;
         output.largest_free_block_bytes = allocator_stats.largest_free_block_bytes;
-        output.resident_weight_count = allocator_stats.allocation_count;
+        output.resident_tensor_count = allocator_stats.allocation_count;
+        output.resident_weight_count = output.resident_tensor_count;
 
         std::uint32_t heap_index = 0xFFFFFFFFU;
-        if (weight_pool.memory_type_index != 0xFFFFFFFFU
-            && weight_pool.memory_type_index < memory_properties.memoryTypeCount) {
-            heap_index = memory_properties.memoryTypes[weight_pool.memory_type_index].heapIndex;
+        if (tensor_pool.memory_type_index != 0xFFFFFFFFU
+            && tensor_pool.memory_type_index < memory_properties.memoryTypeCount) {
+            heap_index = memory_properties.memoryTypes[tensor_pool.memory_type_index].heapIndex;
         }
 
         std::uint64_t budget_bytes = 0;
@@ -287,7 +290,7 @@ struct VulkanMatmulExecutor::Impl {
         return output;
     }
 
-    void create_weight_pool_buffer(Buffer& output, VkDeviceSize size) {
+    void create_tensor_pool_buffer(Buffer& output, VkDeviceSize size) {
         VkBufferCreateInfo buffer_info{};
         buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         buffer_info.size = size;
@@ -335,13 +338,13 @@ struct VulkanMatmulExecutor::Impl {
         }
     }
 
-    bool ensure_weight_pool(VkDeviceSize minimum_capacity) {
-        if (weight_pool.handle != VK_NULL_HANDLE
-            && weight_pool.capacity_bytes >= minimum_capacity) {
+    bool ensure_tensor_pool(VkDeviceSize minimum_capacity) {
+        if (tensor_pool.handle != VK_NULL_HANDLE
+            && tensor_pool.capacity_bytes >= minimum_capacity) {
             return false;
         }
 
-        const auto old_capacity = weight_pool.capacity_bytes;
+        const auto old_capacity = tensor_pool.capacity_bytes;
         VkDeviceSize target_capacity = minimum_capacity;
         if (old_capacity == 0) {
             constexpr VkDeviceSize initial_pool_bytes = 4U * 1024U * 1024U;
@@ -362,22 +365,22 @@ struct VulkanMatmulExecutor::Impl {
         Buffer replacement;
         try {
             try {
-                create_weight_pool_buffer(replacement, target_capacity);
+                create_tensor_pool_buffer(replacement, target_capacity);
             } catch (const std::exception&) {
                 if (target_capacity == minimum_capacity) throw;
                 cleanup_buffer(replacement);
                 target_capacity = minimum_capacity;
                 const auto fallback_remainder = target_capacity % copy_alignment;
                 if (fallback_remainder != 0) target_capacity += copy_alignment - fallback_remainder;
-                create_weight_pool_buffer(replacement, target_capacity);
+                create_tensor_pool_buffer(replacement, target_capacity);
             }
 
-            auto updated_allocator = weight_allocator;
+            auto updated_allocator = tensor_allocator;
             if (!updated_allocator.grow(static_cast<std::uint64_t>(target_capacity))) {
                 throw std::runtime_error("Shared Vulkan weight-pool allocator could not grow.");
             }
 
-            if (weight_pool.handle != VK_NULL_HANDLE && old_capacity != 0) {
+            if (tensor_pool.handle != VK_NULL_HANDLE && old_capacity != 0) {
                 try {
                     submit([&](VkCommandBuffer command) {
                         VkBufferMemoryBarrier source_barrier{};
@@ -387,7 +390,7 @@ struct VulkanMatmulExecutor::Impl {
                         source_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                         source_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                         source_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        source_barrier.buffer = weight_pool.handle;
+                        source_barrier.buffer = tensor_pool.handle;
                         source_barrier.offset = 0;
                         source_barrier.size = VK_WHOLE_SIZE;
                         vkCmdPipelineBarrier(command,
@@ -395,7 +398,7 @@ struct VulkanMatmulExecutor::Impl {
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, 0, nullptr, 1, &source_barrier, 0, nullptr);
                         VkBufferCopy copy{0, 0, old_capacity};
-                        vkCmdCopyBuffer(command, weight_pool.handle, replacement.handle, 1, &copy);
+                        vkCmdCopyBuffer(command, tensor_pool.handle, replacement.handle, 1, &copy);
                     });
                 } catch (...) {
                     cleanup_buffer(replacement);
@@ -404,11 +407,11 @@ struct VulkanMatmulExecutor::Impl {
                 }
             }
 
-            Buffer previous = weight_pool;
-            weight_pool = replacement;
+            Buffer previous = tensor_pool;
+            tensor_pool = replacement;
             replacement = {};
             cleanup_buffer(previous);
-            weight_allocator = std::move(updated_allocator);
+            tensor_allocator = std::move(updated_allocator);
             return true;
         } catch (...) {
             cleanup_buffer(replacement);
@@ -815,51 +818,55 @@ struct VulkanMatmulExecutor::Impl {
 
 
 
-    VulkanWeightUploadResult upload_weight(
-        std::span<const float> weights,
-        std::uint32_t reduction,
-        std::uint32_t columns
+    VulkanTensorUploadResult upload_tensor_f32(
+        std::span<const float> values,
+        std::span<const std::uint32_t> shape
     ) {
-        VulkanWeightUploadResult result;
+        VulkanTensorUploadResult result;
         if (!initialized) {
             result.diagnostic = "Vulkan executor is not initialized.";
             return result;
         }
-        if (reduction == 0 || columns == 0) {
-            result.diagnostic = "Resident weight dimensions must be non-zero.";
+        if (shape.empty() || shape.size() > 8) {
+            result.diagnostic = "Tensor rank must be between one and eight.";
             return result;
         }
-        if (static_cast<std::size_t>(reduction)
-            > std::numeric_limits<std::size_t>::max() / columns) {
-            result.diagnostic = "Resident weight element count overflows size_t.";
-            return result;
+        std::size_t count = 1;
+        for (const auto dimension : shape) {
+            if (dimension == 0) {
+                result.diagnostic = "Tensor dimensions must be non-zero.";
+                return result;
+            }
+            if (count > std::numeric_limits<std::size_t>::max() / dimension) {
+                result.diagnostic = "Tensor element count overflows size_t.";
+                return result;
+            }
+            count *= dimension;
         }
-
-        const std::size_t count = static_cast<std::size_t>(reduction) * columns;
-        if (weights.size() < count) {
-            result.diagnostic = "Weight span is smaller than the requested matrix shape.";
+        if (values.size() < count) {
+            result.diagnostic = "Tensor data span is smaller than its requested shape.";
             return result;
         }
         if (count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
-            result.diagnostic = "Resident weight byte size overflows VkDeviceSize.";
+            result.diagnostic = "Tensor byte size overflows VkDeviceSize.";
             return result;
         }
 
         const VkDeviceSize byte_count = static_cast<VkDeviceSize>(count * sizeof(float));
         if (byte_count > max_storage_buffer_range) {
-            result.diagnostic = "Resident weight exceeds this Vulkan device's maxStorageBufferRange.";
+            result.diagnostic = "Tensor exceeds this Vulkan device's maxStorageBufferRange.";
             return result;
         }
-        if (next_weight_handle == 0) {
-            result.diagnostic = "Resident weight handle space is exhausted.";
+        if (next_tensor_handle == 0) {
+            result.diagnostic = "Resident tensor handle space is exhausted.";
             return result;
         }
 
         const auto start_total = std::chrono::steady_clock::now();
-        const VulkanWeightHandle handle = next_weight_handle;
+        const VulkanTensorHandle handle = next_tensor_handle;
         BufferPoolAllocation allocation{};
         bool allocation_reserved = false;
-        bool weight_inserted = false;
+        bool tensor_inserted = false;
         bool submission_started = false;
         try {
             const auto start_allocation = std::chrono::steady_clock::now();
@@ -870,30 +877,30 @@ struct VulkanMatmulExecutor::Impl {
                 staging_b, byte_count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 host_visible, host_preferred);
 
-            allocation_reserved = weight_allocator.allocate(
+            allocation_reserved = tensor_allocator.allocate(
                 static_cast<std::uint64_t>(byte_count),
                 static_cast<std::uint64_t>(storage_buffer_offset_alignment),
                 allocation);
             bool pool_reallocated = false;
             if (!allocation_reserved) {
                 const auto current_capacity =
-                    static_cast<VkDeviceSize>(weight_allocator.capacity_bytes());
+                    static_cast<VkDeviceSize>(tensor_allocator.capacity_bytes());
                 const auto alignment_padding = storage_buffer_offset_alignment - 1U;
                 if (byte_count > std::numeric_limits<VkDeviceSize>::max() - current_capacity
                     || alignment_padding > std::numeric_limits<VkDeviceSize>::max()
                         - current_capacity - byte_count) {
-                    throw std::runtime_error("Shared Vulkan weight-pool capacity overflows VkDeviceSize.");
+                    throw std::runtime_error("Shared Vulkan tensor-pool capacity overflows VkDeviceSize.");
                 }
                 const auto minimum_capacity =
                     current_capacity + byte_count + alignment_padding;
-                pool_reallocated = ensure_weight_pool(minimum_capacity);
-                allocation_reserved = weight_allocator.allocate(
+                pool_reallocated = ensure_tensor_pool(minimum_capacity);
+                allocation_reserved = tensor_allocator.allocate(
                     static_cast<std::uint64_t>(byte_count),
                     static_cast<std::uint64_t>(storage_buffer_offset_alignment),
                     allocation);
                 if (!allocation_reserved) {
                     throw std::runtime_error(
-                        "Shared Vulkan weight pool could not fit a new aligned weight slot.");
+                        "Shared Vulkan tensor pool could not fit a new aligned tensor slot.");
                 }
             }
 
@@ -901,14 +908,19 @@ struct VulkanMatmulExecutor::Impl {
             result.allocation_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_allocation).count();
 
-            const auto [entry, inserted] = resident_weights.emplace(
-                handle, ResidentWeight{allocation, reduction, columns});
+            const auto [entry, inserted] = resident_tensors.emplace(
+                handle,
+                ResidentTensor{
+                    allocation,
+                    std::vector<std::uint32_t>(shape.begin(), shape.end()),
+                    static_cast<std::uint64_t>(count)
+                });
             (void)entry;
-            if (!inserted) throw std::runtime_error("Resident weight handle collision.");
-            weight_inserted = true;
+            if (!inserted) throw std::runtime_error("Resident tensor handle collision.");
+            tensor_inserted = true;
 
             const auto start_upload = std::chrono::steady_clock::now();
-            map_and_write(staging_b, weights.data(), byte_count);
+            map_and_write(staging_b, values.data(), byte_count);
             submission_started = true;
             submit([&](VkCommandBuffer command) {
                 VkBufferMemoryBarrier host_barrier{};
@@ -932,7 +944,7 @@ struct VulkanMatmulExecutor::Impl {
                 destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.buffer = weight_pool.handle;
+                destination_barrier.buffer = tensor_pool.handle;
                 destination_barrier.offset = static_cast<VkDeviceSize>(allocation.offset);
                 destination_barrier.size = static_cast<VkDeviceSize>(allocation.size);
                 vkCmdPipelineBarrier(command,
@@ -941,17 +953,17 @@ struct VulkanMatmulExecutor::Impl {
                     0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
 
                 VkBufferCopy copy{0, static_cast<VkDeviceSize>(allocation.offset), byte_count};
-                vkCmdCopyBuffer(command, staging_b.handle, weight_pool.handle, 1, &copy);
+                vkCmdCopyBuffer(command, staging_b.handle, tensor_pool.handle, 1, &copy);
             });
             result.upload_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_upload).count();
 
             result.handle = handle;
-            ++next_weight_handle;
+            ++next_tensor_handle;
             result.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.success = true;
-            result.diagnostic = "Weight uploaded into the shared Vulkan device-memory pool.";
+            result.diagnostic = "F32 tensor uploaded into the shared Vulkan device-memory pool.";
             return result;
         } catch (const std::exception& error) {
             result.total_us = std::chrono::duration<double, std::micro>(
@@ -960,11 +972,40 @@ struct VulkanMatmulExecutor::Impl {
             if (submission_started) {
                 cleanup();
             } else {
-                if (weight_inserted) resident_weights.erase(handle);
-                if (allocation_reserved) (void)weight_allocator.release(allocation);
+                if (tensor_inserted) resident_tensors.erase(handle);
+                if (allocation_reserved) (void)tensor_allocator.release(allocation);
             }
             return result;
         }
+    }
+
+    VulkanWeightUploadResult upload_weight(
+        std::span<const float> weights,
+        std::uint32_t reduction,
+        std::uint32_t columns
+    ) {
+        const std::array<std::uint32_t, 2> shape{reduction, columns};
+        const auto tensor = upload_tensor_f32(weights, shape);
+        VulkanWeightUploadResult result;
+        result.success = tensor.success;
+        result.handle = tensor.handle;
+        result.buffers_reallocated = tensor.buffers_reallocated;
+        result.diagnostic = tensor.diagnostic;
+        result.allocation_us = tensor.allocation_us;
+        result.upload_us = tensor.upload_us;
+        result.total_us = tensor.total_us;
+        return result;
+    }
+
+    bool tensor_info(VulkanTensorHandle tensor, VulkanTensorInfo& output) const {
+        if (!initialized) return false;
+        const auto found = resident_tensors.find(tensor);
+        if (found == resident_tensors.end()) return false;
+        output.element_type = VulkanTensorElementType::Float32;
+        output.shape = found->second.shape;
+        output.element_count = found->second.element_count;
+        output.byte_size = found->second.allocation.size;
+        return true;
     }
 
     VulkanBufferUploadResult upload_lhs(
@@ -1266,44 +1307,53 @@ struct VulkanMatmulExecutor::Impl {
         VulkanWeightHandle weight,
         std::uint32_t columns
     ) {
-        const auto found = resident_weights.find(weight);
-        if (found == resident_weights.end()) {
+        const auto found = resident_tensors.find(weight);
+        if (found == resident_tensors.end()) {
             VulkanMatmulResult result;
             result.diagnostic = "Unknown or released resident weight handle.";
             return result;
         }
+        if (found->second.shape.size() != 2) {
+            VulkanMatmulResult result;
+            result.diagnostic = "Selected tensor is not a rank-two matrix.";
+            return result;
+        }
         return multiply_resident_with_weight(
-            weight_pool.handle,
+            tensor_pool.handle,
             static_cast<VkDeviceSize>(found->second.allocation.offset),
-            found->second.reduction,
-            found->second.columns,
+            found->second.shape[0],
+            found->second.shape[1],
             columns);
     }
 
-    bool release_weight(VulkanWeightHandle weight, std::string& diagnostic) {
+    bool release_tensor(VulkanTensorHandle tensor, std::string& diagnostic) {
         if (!initialized) {
             diagnostic = "Vulkan executor is not initialized.";
             return false;
         }
-        const auto found = resident_weights.find(weight);
-        if (found == resident_weights.end()) {
-            diagnostic = "Unknown or already released resident weight handle.";
+        const auto found = resident_tensors.find(tensor);
+        if (found == resident_tensors.end()) {
+            diagnostic = "Unknown or already released resident tensor handle.";
             return false;
         }
         const auto wait_result = vkDeviceWaitIdle(device);
         if (wait_result != VK_SUCCESS) {
-            diagnostic = "vkDeviceWaitIdle failed while releasing resident weight (VkResult "
+            diagnostic = "vkDeviceWaitIdle failed while releasing resident tensor (VkResult "
                 + std::to_string(wait_result) + ").";
             return false;
         }
         const auto allocation = found->second.allocation;
-        if (!weight_allocator.release(allocation)) {
-            diagnostic = "Resident weight allocator rejected the selected handle's allocation.";
+        if (!tensor_allocator.release(allocation)) {
+            diagnostic = "Resident tensor allocator rejected the selected handle's allocation.";
             return false;
         }
-        resident_weights.erase(found);
-        diagnostic = "Resident weight released.";
+        resident_tensors.erase(found);
+        diagnostic = "Resident tensor released.";
         return true;
+    }
+
+    bool release_weight(VulkanWeightHandle weight, std::string& diagnostic) {
+        return release_tensor(weight, diagnostic);
     }
 
     VulkanMatmulResult download_lhs(std::span<float> output) {
@@ -1698,6 +1748,23 @@ struct VulkanMatmulExecutor::Impl {
     }
 
 #else
+    VulkanTensorUploadResult upload_tensor_f32(
+        std::span<const float>, std::span<const std::uint32_t>
+    ) {
+        VulkanTensorUploadResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
+    bool tensor_info(VulkanTensorHandle, VulkanTensorInfo&) const {
+        return false;
+    }
+
+    bool release_tensor(VulkanTensorHandle, std::string& diagnostic) {
+        diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return false;
+    }
+
     VulkanWeightUploadResult upload_weight(
         std::span<const float>, std::uint32_t, std::uint32_t
     ) {
@@ -1717,7 +1784,7 @@ struct VulkanMatmulExecutor::Impl {
         return false;
     }
 
-    VulkanWeightPoolStats weight_pool_stats() const noexcept {
+    VulkanTensorPoolStats tensor_pool_stats() const noexcept {
         return {};
     }
 
@@ -1787,6 +1854,27 @@ bool VulkanMatmulExecutor::ready() const noexcept {
     return impl_ && impl_->initialized;
 }
 
+VulkanTensorUploadResult VulkanMatmulExecutor::upload_tensor_f32(
+    std::span<const float> values,
+    std::span<const std::uint32_t> shape
+) {
+    return impl_->upload_tensor_f32(values, shape);
+}
+
+bool VulkanMatmulExecutor::tensor_info(
+    VulkanTensorHandle tensor,
+    VulkanTensorInfo& output
+) const {
+    return impl_ && impl_->tensor_info(tensor, output);
+}
+
+bool VulkanMatmulExecutor::release_tensor(
+    VulkanTensorHandle tensor,
+    std::string& diagnostic
+) {
+    return impl_->release_tensor(tensor, diagnostic);
+}
+
 VulkanWeightUploadResult VulkanMatmulExecutor::upload_weight(
     std::span<const float> weights,
     std::uint32_t reduction,
@@ -1809,8 +1897,12 @@ bool VulkanMatmulExecutor::release_weight(
     return impl_->release_weight(weight, diagnostic);
 }
 
+VulkanTensorPoolStats VulkanMatmulExecutor::tensor_pool_stats() const noexcept {
+    return impl_ ? impl_->tensor_pool_stats() : VulkanTensorPoolStats{};
+}
+
 VulkanWeightPoolStats VulkanMatmulExecutor::weight_pool_stats() const noexcept {
-    return impl_ ? impl_->weight_pool_stats() : VulkanWeightPoolStats{};
+    return tensor_pool_stats();
 }
 
 VulkanBufferUploadResult VulkanMatmulExecutor::upload_lhs(

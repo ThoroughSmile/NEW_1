@@ -9,6 +9,7 @@
 #include "inference/vulkan/weight_pool_allocator.hpp"
 
 #include <algorithm>
+#include <array>
 
 #include <cmath>
 #include <exception>
@@ -365,6 +366,45 @@ void test_vulkan_matmul_when_available() {
                 && pool_stats.capacity_bytes >= pool_stats.live_bytes
                 && pool_stats.largest_free_block_bytes <= pool_stats.free_bytes,
             "shared weight pool reports consistent live and free storage");
+
+    const std::array<std::uint32_t, 3> generic_shape{2, 3, 4};
+    const std::vector<float> generic_values(24, 0.25F);
+    const auto generic_tensor = executor.upload_tensor_f32(generic_values, generic_shape);
+    require(generic_tensor.success && generic_tensor.handle != 0,
+            "generic rank-three F32 tensor uploads: " + generic_tensor.diagnostic);
+    inference::VulkanTensorInfo generic_info;
+    require(executor.tensor_info(generic_tensor.handle, generic_info),
+            "generic resident tensor metadata can be queried");
+    require(generic_info.element_type == inference::VulkanTensorElementType::Float32
+                && generic_info.shape == std::vector<std::uint32_t>({2, 3, 4})
+                && generic_info.element_count == 24
+                && generic_info.byte_size == 24 * sizeof(float),
+            "generic tensor metadata preserves shape, type, count, and byte size");
+    std::string tensor_release_diagnostic;
+    require(executor.release_tensor(generic_tensor.handle, tensor_release_diagnostic),
+            "generic tensor can be released: " + tensor_release_diagnostic);
+    require(!executor.tensor_info(generic_tensor.handle, generic_info),
+            "released tensor metadata is no longer available");
+    require(!executor.release_tensor(generic_tensor.handle, tensor_release_diagnostic),
+            "generic tensor cannot be released twice");
+    require(executor.tensor_pool_stats().resident_tensor_count == 3,
+            "releasing generic tensor returns its allocation to the common pool");
+
+    const std::array<std::uint32_t, 0> empty_shape{};
+    const std::array<std::uint32_t, 2> zero_shape{2, 0};
+    const std::array<std::uint32_t, 9> excessive_rank_shape{
+        1, 1, 1, 1, 1, 1, 1, 1, 1
+    };
+    const std::array<std::uint32_t, 2> too_large_shape{5, 5};
+    const auto invalid_rank = executor.upload_tensor_f32(generic_values, empty_shape);
+    const auto invalid_dimension = executor.upload_tensor_f32(generic_values, zero_shape);
+    const auto excessive_rank = executor.upload_tensor_f32(generic_values, excessive_rank_shape);
+    const auto insufficient_data = executor.upload_tensor_f32(generic_values, too_large_shape);
+    require(!invalid_rank.success && !invalid_dimension.success
+                && !excessive_rank.success && !insufficient_data.success,
+            "invalid tensor rank, dimensions, rank limit, and data size are rejected");
+    require(executor.tensor_pool_stats().resident_tensor_count == 3,
+            "invalid tensor uploads do not consume pool allocations");
 
     // Force the backing VkBuffer to grow while the first three handles remain live.
     const auto original_pool_capacity = pool_stats.capacity_bytes;
