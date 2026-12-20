@@ -35,7 +35,9 @@ class DaemonBridge:
         )
         assert self._process.stdout is not None
         ready = self._process.stdout.readline()
-        if ready != b"READY\n":
+        # Windows text-mode child processes emit CRLF; Linux commonly emits LF.
+        # Treat either line ending as the same protocol READY record.
+        if ready.rstrip(b"\r\n") != b"READY":
             detail = ready.decode("utf-8", errors="replace").strip()
             self.close()
             raise RuntimeError(
