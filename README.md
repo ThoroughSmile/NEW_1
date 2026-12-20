@@ -2,7 +2,7 @@
 
 A standalone native inference engine focused on high-performance CPU execution and intelligent heterogeneous CPU/GPU inference.
 
-This project is developed independently from the AI Workspace application and MCP projects. It will be integrated only after the standalone engine is stable and benchmarked.
+The inference core is developed and packaged independently from the AI Workspace and MCP projects. AI Workspace has an opt-in, experimental Manage Inference integration for importing and selecting the native runtime; llama.cpp remains the default until real-model correctness and benchmark gates are passed.
 
 ## Goals
 
@@ -17,7 +17,7 @@ This project is developed independently from the AI Workspace application and MC
 
 ## Status
 
-**First CPU inference path implemented; release validation remains open.** The repository now contains a Qwen3.5 0.8B text-generation path for GGUF models: metadata/tensor loading, block dequantization, tokenizer and chat formatting, recurrent and full-attention layer execution, sampling, a persistent native daemon, and a loopback OpenAI-compatible HTTP server. The first release is deliberately limited to CPU model execution and a 4096-token context. The Vulkan backend is currently a separate F32 matrix diagnostic path; it is not yet connected to Qwen model execution. The end-to-end path still requires validation against a real reference model/logits, Windows packaging, and app integration. No performance claim against llama.cpp is established.
+**First CPU inference path implemented; release validation remains open.** The repository now contains a Qwen3.5 0.8B text-generation path for GGUF models: metadata/tensor loading, block dequantization, tokenizer and chat formatting, recurrent and full-attention layer execution, sampling, a persistent native daemon, and a loopback OpenAI-compatible HTTP server. The first release is deliberately limited to CPU model execution and a 4096-token context. The Vulkan backend is currently a separate F32 matrix diagnostic path; it is not yet connected to Qwen model execution. The opt-in AI Workspace Settings → Manage Inference integration is implemented, including verified package import, provider selection, shared GGUF storage, load/unload routing, and streaming chat. The remaining first-release blockers are a successful native-engine build/package, real-model reference correctness, and a live package-to-Workspace smoke test. No performance claim against llama.cpp is established.
 
 ## Build
 
@@ -45,7 +45,7 @@ python -m pip install pyinstaller
 python tools/package_runtime.py --build-dir build --output-dir dist --version 0.1.0-preview.1
 ```
 
-The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. The package workflow publishes the extracted folder directly as an artifact, so Workspace only needs one extraction step.
+The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. The package workflow is configured to publish the extracted folder directly as an artifact, so Workspace needs only one extraction step. The workflow has not produced a verified artifact yet because NEW_1 Actions jobs are failing before runner allocation.
 
 ## Documentation
 

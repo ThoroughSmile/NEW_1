@@ -36,13 +36,14 @@ Exit condition: real Qwen3.5 0.8B GGUF loads and passes repeatable reference-cor
 
 ## Stage 3 — runtime packaging and Workspace integration
 
-- [ ] Build reproducible Windows x64 and Linux CPU runtime packages.
-- [ ] Include version metadata and package hashes; test on a clean machine.
-- [ ] Add Settings → Runtime → Manage Inference to install and select the native runtime.
-- [ ] Preserve llama.cpp as an independently selectable runtime.
-- [ ] Route model management, streaming chat, usage metrics, cancellation, and process shutdown through the selected runtime.
+- [x] Add reproducible Windows x64 and Linux CPU package assembly, manifest hashing, and artifact workflow.
+- [ ] Execute the package workflow, verify the produced artifacts, and test on a clean machine.
+- [x] Add Settings → Runtime → Manage Inference to import and select the native runtime (source + frontend/backend tests).
+- [x] Preserve llama.cpp as the default and independently selectable runtime.
+- [x] Route shared GGUF inventory, model load/unload, streaming chat, usage metrics, and process shutdown through the selected runtime.
+- [ ] Install a real package and complete a live Windows app-to-native-engine smoke test.
 
-Exit condition: a user can install/select the native inference runtime in Workspace, load the supported GGUF, and chat without manual server commands.
+Exit condition: a clean install can import a published package, select the native provider, load the supported GGUF, and chat without manual server commands. The source integration is implemented; package execution remains blocked until NEW_1 runner allocation works.
 
 ## Stage 4 — matched benchmark and optimization
 
