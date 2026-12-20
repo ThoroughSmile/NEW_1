@@ -28,12 +28,6 @@ std::vector<std::uint64_t> require_unsigned_array(
     return *values;
 }
 
-std::vector<bool> require_boolean_array(const GGUFFile& file, const std::string& key) {
-    auto values = file.get_boolean_array(key);
-    if (!values) throw GGUFError("Missing or invalid required boolean GGUF metadata array: " + key);
-    return *values;
-}
-
 } // namespace
 
 Qwen35Config Qwen35Config::from_gguf(const GGUFFile& file) {
@@ -56,7 +50,15 @@ Qwen35Config Qwen35Config::from_gguf(const GGUFFile& file) {
 
     config.context_length = require_unsigned(file, key("context_length"));
     config.embedding_length = require_unsigned(file, key("embedding_length"));
-    config.block_count = require_unsigned(file, key("block_count"));
+    config.total_block_count = require_unsigned(file, key("block_count"));
+    config.nextn_predict_layers = file.get_unsigned(key("nextn_predict_layers")).value_or(0);
+    if (config.total_block_count == 0
+        || config.nextn_predict_layers >= config.total_block_count) {
+        throw GGUFError("Qwen3.5 GGUF has an invalid NextN/MTP decoder-layer count.");
+    }
+    // GGUF block_count includes optional NextN/MTP blocks. This engine currently
+    // executes only the ordinary autoregressive trunk, not speculative MTP layers.
+    config.block_count = config.total_block_count - config.nextn_predict_layers;
     config.feed_forward_length = require_unsigned(file, key("feed_forward_length"));
 
     config.attention_head_count = require_unsigned(file, key("attention.head_count"));
@@ -73,7 +75,35 @@ Qwen35Config Qwen35Config::from_gguf(const GGUFFile& file) {
     config.ssm_state_size = require_unsigned(file, key("ssm.state_size"));
     config.ssm_time_step_rank = require_unsigned(file, key("ssm.time_step_rank"));
     config.ssm_group_count = require_unsigned(file, key("ssm.group_count"));
-    config.recurrent_layers = require_boolean_array(file, key("attention.recurrent_layers"));
+
+    // Recent Qwen3.5 GGUF conversions may omit the explicit boolean layer map.
+    // Match llama.cpp's compatibility rule: derive the hybrid layout from the
+    // optional full-attention interval (default 4), and mark MTP blocks dense.
+    const recurrent = file.get_boolean_array(key("attention.recurrent_layers"));
+    config.recurrent_layers.reserve(static_cast<std::size_t>(config.block_count));
+    if (recurrent) {
+        if (recurrent->size() != config.total_block_count
+            && recurrent->size() != config.block_count) {
+            throw GGUFError("Qwen3.5 recurrent-layer metadata array length does not match the decoder block count.");
+        }
+        for (std::size_t layer = 0; layer < static_cast<std::size_t>(config.block_count); ++layer) {
+            config.recurrent_layers.push_back((*recurrent)[layer]);
+        }
+        for (std::size_t layer = static_cast<std::size_t>(config.block_count);
+             layer < recurrent->size(); ++layer) {
+            if ((*recurrent)[layer]) {
+                throw GGUFError("Qwen3.5 NextN/MTP layers must use full attention, not recurrent attention.");
+            }
+        }
+    } else {
+        const auto interval = file.get_unsigned(key("full_attention_interval")).value_or(4);
+        if (interval == 0) {
+            throw GGUFError("Qwen3.5 full-attention interval must be greater than zero.");
+        }
+        for (std::uint64_t layer = 0; layer < config.block_count; ++layer) {
+            config.recurrent_layers.push_back(((layer + 1U) % interval) != 0U);
+        }
+    }
 
     config.validate_first_release_target();
     return config;
@@ -92,7 +122,10 @@ void Qwen35Config::validate_first_release_target() const {
     require_equal(vocabulary_size, 248320, "tokenizer vocabulary size");
     require_equal(context_length, 262144, "context length");
     require_equal(embedding_length, 1024, "embedding length");
-    require_equal(block_count, 24, "decoder block count");
+    require_equal(block_count, 24, "decoder trunk block count");
+    if (nextn_predict_layers > 1 || total_block_count != block_count + nextn_predict_layers) {
+        throw GGUFError("Qwen3.5-0.8B may contain at most one optional NextN/MTP layer.");
+    }
     require_equal(feed_forward_length, 3584, "feed-forward length");
     require_equal(attention_head_count, 8, "attention head count");
     require_equal(attention_head_count_kv, 2, "KV head count");
