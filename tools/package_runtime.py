@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Assemble a portable CPU inference runtime package from a completed CMake build."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run(command: list[str]) -> None:
+    subprocess.run(command, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--version", default="0.1.0-preview.1")
+    args = parser.parse_args()
+
+    repository = Path(__file__).resolve().parents[1]
+    build_dir = args.build_dir.resolve()
+    output_dir = args.output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    system = platform.system().casefold()
+    machine = platform.machine().casefold().replace("-", "_")
+    if machine in {"amd64", "x86_64", "x64"}:
+        architecture = "x64"
+    else:
+        raise SystemExit(f"Unsupported package architecture: {platform.machine()}")
+    if system not in {"windows", "linux"}:
+        raise SystemExit(f"Unsupported package operating system: {platform.system()}")
+
+    extension = ".exe" if system == "windows" else ""
+    daemon_name = "inference_daemon" + extension
+    candidates = [
+        build_dir / daemon_name,
+        build_dir / "Release" / daemon_name,
+    ]
+    daemon_source = next((path for path in candidates if path.is_file()), None)
+    if daemon_source is None:
+        raise SystemExit("inference_daemon was not found. Build with INFERENCE_BUILD_RUNTIME=ON first.")
+
+    with tempfile.TemporaryDirectory(prefix="inference-runtime-package-") as temporary:
+        root = Path(temporary)
+        binary_dir = root / "bin"
+        binary_dir.mkdir(parents=True)
+        daemon_target = binary_dir / daemon_name
+        shutil.copy2(daemon_source, daemon_target)
+        if system != "windows":
+            daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
+
+        pyinstaller_work = root / "pyinstaller-work"
+        pyinstaller_dist = root / "pyinstaller-dist"
+        pyinstaller_spec = root / "pyinstaller-spec"
+        run([
+            sys.executable, "-m", "PyInstaller",
+            "--onefile", "--clean", "--noconfirm", "--console",
+            "--name", "inference_server",
+            "--distpath", str(pyinstaller_dist),
+            "--workpath", str(pyinstaller_work),
+            "--specpath", str(pyinstaller_spec),
+            str(repository / "tools" / "inference_server.py"),
+        ])
+        server_name = "inference_server" + extension
+        server_source = pyinstaller_dist / server_name
+        if not server_source.is_file():
+            raise SystemExit(f"Packaged HTTP server was not produced: {server_source}")
+        server_target = binary_dir / server_name
+        shutil.copy2(server_source, server_target)
+        if system != "windows":
+            server_target.chmod(server_target.stat().st_mode | 0o111)
+
+        (root / "PACKAGE_README.txt").write_text(
+            "Custom Inference Engine runtime package\n"
+            f"Version: {args.version}\n"
+            "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
+            "Workspace imports this package through Settings > Manage Inference.\n",
+            encoding="utf-8",
+        )
+
+        files = {}
+        for path in sorted(binary_dir.iterdir()):
+            if not path.is_file():
+                raise SystemExit(f"Unexpected package entry: {path}")
+            files[path.name] = {
+                "size": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+        manifest = {
+            "format_version": 1,
+            "engine": "custom-inference-engine",
+            "version": args.version,
+            "platform": f"{system}-{architecture}",
+            "backend": "cpu",
+            "model": "qwen3.5-0.8b",
+            "max_context": 4096,
+            "files": files,
+        }
+        (root / "runtime-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        archive_name = f"inference-runtime-{system}-{architecture}-{args.version}.zip"
+        archive_path = output_dir / archive_name
+        temporary_archive = archive_path.with_suffix(".zip.pending")
+        with zipfile.ZipFile(temporary_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(root).as_posix())
+        os.replace(temporary_archive, archive_path)
+
+    print(f"Created runtime package: {archive_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -47,7 +47,7 @@ No CUDA, Metal, multi-GPU, heterogeneous scheduling, 4B support, embeddings, vis
 - [ ] Test invalid input, oversized bodies, malformed protocol frames, daemon crash/restart, and port conflicts.
 
 ### Gate 4 — Portable Windows package
-- [ ] Produce a reproducible Windows x64 CPU package containing `inference_daemon.exe`, `inference_generate.exe`, `inference_server.py`, required runtime dependencies, version metadata, and SHA-256 manifest.
+- [x] Add a reproducible package assembler and Windows/Linux package workflow.\n- [ ] Run the workflow successfully and publish a tested Windows x64 CPU package containing `inference_daemon.exe`, `inference_generate.exe`, `inference_server.py`, required runtime dependencies, version metadata, and SHA-256 manifest.
 - [ ] Verify the package on a clean Windows environment without relying on a developer build tree.
 - [ ] Add an installable artifact/release with a documented upgrade and rollback path.
 
