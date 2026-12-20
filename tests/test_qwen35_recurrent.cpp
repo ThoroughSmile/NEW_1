@@ -1,0 +1,74 @@
+#include "inference/cpu/qwen35_recurrent.hpp"
+
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+void near(float actual, float expected, float tolerance, const std::string& message) {
+    if (std::abs(actual - expected) > tolerance)
+        throw std::runtime_error(message + ": expected " + std::to_string(expected)
+                                 + ", got " + std::to_string(actual));
+}
+void test_gdn_single_head_update_and_decay() {
+    inference::Qwen35GatedDeltaState state(1, 2);
+    const std::array<float, 2> q{1.0F, 0.0F}, k{1.0F, 0.0F}, v{2.0F, 3.0F};
+    const std::array<float, 1> gate{0.0F}, beta{1.0F};
+    std::array<float, 2> output{};
+    inference::qwen35_gated_delta_step_f32(q, k, v, gate, beta, state, output);
+    near(output[0], 2.0F / std::sqrt(2.0F), 1e-6F, "first recurrent output lane");
+    near(output[1], 0.0F, 1e-7F, "second recurrent output lane");
+    const auto before = state.values;
+    const std::array<float, 1> decay_gate{-std::log(2.0F)};
+    const std::array<float, 1> no_update{0.0F};
+    inference::qwen35_gated_delta_step_f32(q, k, v, decay_gate, no_update, state, output);
+    for (std::size_t i = 0; i < state.values.size(); ++i)
+        near(state.values[i], before[i] * 0.5F, 1e-6F, "recurrent state decay");
+}
+void test_gdn_head_independence_and_reset() {
+    inference::Qwen35GatedDeltaState state(2, 2);
+    const std::array<float, 4> q{1,0,0,1}, k{1,0,0,1}, v{2,0,0,4};
+    const std::array<float, 2> gate{0,0}, beta{1,1};
+    std::array<float, 4> output{};
+    inference::qwen35_gated_delta_step_f32(q,k,v,gate,beta,state,output);
+    near(output[0],2/std::sqrt(2.F),1e-6F,"head zero");
+    near(output[3],4/std::sqrt(2.F),1e-6F,"head one");
+    state.reset();
+    require(std::all_of(state.values.begin(),state.values.end(),[](float v){return v==0;}),"state reset");
+}
+void test_causal_depthwise_convolution_state() {
+    inference::Qwen35ConvState state(2,3);
+    const std::array<float,6> weights{1,2, 10,20, 100,200}; // channel-major taps
+    std::array<float,2> output{};
+    const std::array<float,2> x0{1,2};
+    inference::qwen35_ssm_conv_step_f32(x0,weights,state,output);
+    near(output[0],100,1e-6F,"first token channel 0");
+    near(output[1],400,1e-6F,"first token channel 1");
+    const std::array<float,2> x1{3,4};
+    inference::qwen35_ssm_conv_step_f32(x1,weights,state,output);
+    near(output[0],310,1e-6F,"second token includes prior history");
+    near(output[1],840,1e-6F,"second token channel 1");
+    const std::array<float,2> x2{5,6};
+    inference::qwen35_ssm_conv_step_f32(x2,weights,state,output);
+    near(output[0],531,1e-6F,"third token includes both history values");
+    near(output[1],1282,1e-6F,"third token channel 1");
+    state.reset();
+    require(std::all_of(state.values.begin(),state.values.end(),[](float v){return v==0;}),"conv reset");
+}
+void test_invalid_shapes_are_rejected() {
+    inference::Qwen35GatedDeltaState state(1,2);
+    std::array<float,2> q{1,0},k{1,0},v{1,1},out{};
+    std::array<float,1> gate{0};
+    bool rejected=false;
+    try { inference::qwen35_gated_delta_step_f32(q,k,v,gate,gate,state,out); }
+    catch(const std::invalid_argument&) { rejected=true; }
+    require(rejected,"GDN beta/head count mismatch rejected");
+}
+}
+int main(){try{test_gdn_single_head_update_and_decay();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

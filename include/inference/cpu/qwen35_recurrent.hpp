@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstddef>
+#include <span>
+
+namespace inference {
+
+// State layout: [head][value_column][key_row]. Each row is contiguous in key.
+struct Qwen35GatedDeltaState {
+    std::size_t heads{0};
+    std::size_t dimension{0};
+    std::vector<float> values;
+
+    Qwen35GatedDeltaState(std::size_t head_count, std::size_t head_dimension);
+    void reset() noexcept;
+};
+
+// One token at a time. q/k/v are [heads, dimension], while gate and beta
+// contain one scalar per head. The recurrent state is updated in place.
+void qwen35_gated_delta_step_f32(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> gate,
+    std::span<const float> beta,
+    Qwen35GatedDeltaState& state,
+    std::span<float> output);
+
+struct Qwen35ConvState {
+    std::size_t channels{0};
+    std::size_t kernel_size{0};
+    // Chronological history: [kernel_size - 1, channels].
+    std::vector<float> values;
+
+    Qwen35ConvState(std::size_t channel_count, std::size_t kernel);
+    void reset() noexcept;
+};
+
+// kernel_weights are [channels, kernel_size], matching the contiguous GGUF
+// layout of a tensor with dimensions [kernel_size, channels].
+void qwen35_ssm_conv_step_f32(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    Qwen35ConvState& state,
+    std::span<float> output);
+
+} // namespace inference
