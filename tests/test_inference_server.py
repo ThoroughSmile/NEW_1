@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import pathlib
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from typing import Any
+
+MODULE_PATH = pathlib.Path(__file__).resolve().parents[1] / "tools" / "inference_server.py"
+SPEC = importlib.util.spec_from_file_location("inference_server_under_test", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+server_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(server_module)
+
+
+class FakeBridge:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def request(self, messages, max_tokens, temperature, top_p, top_k, seed, on_chunk=None):
+        self.calls.append({
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "seed": seed,
+            "stream": on_chunk is not None,
+        })
+        if on_chunk is not None:
+            on_chunk("Hello")
+            on_chunk(" world")
+        return {
+            "content": "Hello world",
+            "finish_reason": "stop",
+            "completion_tokens": 2,
+            "prompt_tokens": 7,
+        }
+
+
+class InferenceServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bridge = FakeBridge()
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server_module.Handler)
+        cls.httpd.bridge = cls.bridge
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+
+    def request(self, method: str, path: str, payload: Any = None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        result = response.read()
+        status = response.status
+        content_type = response.getheader("Content-Type", "")
+        connection.close()
+        return status, content_type, result
+
+    def test_health_and_models_endpoints(self) -> None:
+        status, _, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "ok")
+
+        status, _, body = self.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["data"][0]["id"], server_module.MODEL_ID)
+
+    def test_non_stream_chat_completion_and_usage(self) -> None:
+        payload = {
+            "model": server_module.MODEL_ID,
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Say hello."},
+            ],
+            "max_tokens": 12,
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "top_k": 10,
+            "seed": 123,
+        }
+        status, content_type, body = self.request("POST", "/v1/chat/completions", payload)
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", content_type)
+        result = json.loads(body)
+        self.assertEqual(result["choices"][0]["message"]["content"], "Hello world")
+        self.assertEqual(result["usage"]["total_tokens"], 9)
+        self.assertEqual(self.bridge.calls[-1]["messages"][1]["content"], "Say hello.")
+        self.assertEqual(self.bridge.calls[-1]["seed"], 123)
+
+    def test_sse_streaming(self) -> None:
+        payload = {
+            "messages": [{"role": "user", "content": "Stream please."}],
+            "stream": True,
+            "max_tokens": 8,
+        }
+        status, content_type, body = self.request("POST", "/v1/chat/completions", payload)
+        self.assertEqual(status, 200)
+        self.assertIn("text/event-stream", content_type)
+        text = body.decode("utf-8")
+        self.assertIn('"content":"Hello"', text)
+        self.assertIn('"content":" world"', text)
+        self.assertIn('"finish_reason":"stop"', text)
+        self.assertIn("data: [DONE]", text)
+
+    def test_rejects_invalid_json_shapes_and_parameters(self) -> None:
+        for payload in (
+            [],
+            {},
+            {"messages": []},
+            {"messages": [{"role": "tool", "content": "bad"}]},
+            {"messages": [{"role": "user", "content": 42}]},
+            {"messages": [{"role": "user", "content": "x"}], "temperature": -1},
+            {"messages": [{"role": "user", "content": "x"}], "top_p": 0},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 0},
+            {"messages": [{"role": "user", "content": "x"}], "model": "other"},
+        ):
+            status, _, body = self.request("POST", "/v1/chat/completions", payload)
+            self.assertEqual(status, 400, body.decode("utf-8"))
+
+    def test_unknown_paths(self) -> None:
+        status, _, _ = self.request("GET", "/missing")
+        self.assertEqual(status, 404)
+        status, _, _ = self.request("POST", "/v1/completions", {})
+        self.assertEqual(status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

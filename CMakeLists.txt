@@ -141,7 +141,16 @@ else()
 endif()
 
 if(INFERENCE_BUILD_TESTS)
-    include(CTest)
+    
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME inference_http_server_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_inference_server.py
+    )
+endif()
+
+include(CTest)
     enable_testing()
     add_executable(inference_core_tests tests/test_core.cpp)
     target_link_libraries(inference_core_tests PRIVATE inference::core)
