@@ -13,7 +13,10 @@ struct Qwen35Config {
     std::uint64_t vocabulary_size{0};
     std::uint64_t context_length{0};
     std::uint64_t embedding_length{0};
+    // block_count is the executable trunk, excluding optional NextN/MTP blocks.
     std::uint64_t block_count{0};
+    std::uint64_t total_block_count{0};
+    std::uint64_t nextn_predict_layers{0};
     std::uint64_t feed_forward_length{0};
 
     std::uint64_t attention_head_count{0};
