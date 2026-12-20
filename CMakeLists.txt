@@ -82,6 +82,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
 endif()
 
 add_library(inference_core
+    src/cpu/operators_f32.cpp
     src/core/device.cpp
     src/model/gguf_reader.cpp
     src/model/dequantize.cpp
@@ -215,6 +216,16 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_qwen35_weights_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_qwen35_weights_tests COMMAND inference_qwen35_weights_tests)
+
+    add_executable(inference_cpu_operator_tests tests/test_operators_f32.cpp)
+    target_link_libraries(inference_cpu_operator_tests PRIVATE inference::core)
+    target_compile_features(inference_cpu_operator_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_cpu_operator_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_cpu_operator_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_cpu_operator_tests COMMAND inference_cpu_operator_tests)
 endif()
 
 if(INFERENCE_BUILD_BENCHMARKS)

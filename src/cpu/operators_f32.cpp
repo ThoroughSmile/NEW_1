@@ -1,0 +1,98 @@
+#include "inference/cpu/operators_f32.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace inference {
+namespace {
+void require_equal_sizes(std::size_t expected, std::size_t actual, const char* name) {
+    if (expected != actual) throw std::invalid_argument(std::string(name) + " span has an invalid element count.");
+}
+void require_finite(std::span<const float> values, const char* name) {
+    for (float value : values) if (!std::isfinite(value))
+        throw std::invalid_argument(std::string(name) + " contains a non-finite value.");
+}
+float sigmoid_value(float value) noexcept {
+    if (value >= 0.0F) { const float e = std::exp(-value); return 1.0F / (1.0F + e); }
+    const float e = std::exp(value); return e / (1.0F + e);
+}
+float softplus_value(float value) noexcept {
+    if (value > 20.0F) return value;
+    if (value < -20.0F) return std::exp(value);
+    return std::log1p(std::exp(value));
+}
+}
+void rms_norm_f32(std::span<const float> input, std::span<const float> weight, float epsilon, std::span<float> output) {
+    require_equal_sizes(input.size(), weight.size(), "RMSNorm weight");
+    require_equal_sizes(input.size(), output.size(), "RMSNorm output");
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("RMSNorm epsilon must be a finite positive value.");
+    require_finite(input, "RMSNorm input"); require_finite(weight, "RMSNorm weight");
+    if (input.empty()) return;
+    double sum_squares = 0.0;
+    for (float value : input) sum_squares += static_cast<double>(value) * value;
+    const double mean_square = sum_squares / static_cast<double>(input.size());
+    const float scale = static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(epsilon)));
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * scale * weight[i];
+}
+void rms_norm_gated_f32(std::span<const float> input, std::span<const float> weight, std::span<const float> gate, float epsilon, std::span<float> output) {
+    require_equal_sizes(input.size(), gate.size(), "RMSNorm gate");
+    require_equal_sizes(input.size(), output.size(), "RMSNorm gated output");
+    require_finite(gate, "RMSNorm gate");
+    std::vector<float> normalized(input.size());
+    rms_norm_f32(input, weight, epsilon, normalized);
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = normalized[i] * (gate[i] * sigmoid_value(gate[i]));
+}
+void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<float> output) {
+    require_equal_sizes(input.size(), output.size(), "L2-normalization output");
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("L2-normalization epsilon must be finite and positive.");
+    require_finite(input, "L2-normalization input"); if (input.empty()) return;
+    double sum_squares = 0.0;
+    for (float value : input) sum_squares += static_cast<double>(value) * value;
+    const float inverse_norm = static_cast<float>(1.0 / std::sqrt(sum_squares + static_cast<double>(epsilon)));
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * inverse_norm;
+}
+void silu_f32(std::span<const float> input, std::span<float> output) {
+    require_equal_sizes(input.size(), output.size(), "SiLU output"); require_finite(input, "SiLU input");
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * sigmoid_value(input[i]);
+}
+void sigmoid_f32(std::span<const float> input, std::span<float> output) {
+    require_equal_sizes(input.size(), output.size(), "sigmoid output"); require_finite(input, "sigmoid input");
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = sigmoid_value(input[i]);
+}
+void softplus_f32(std::span<const float> input, std::span<float> output) {
+    require_equal_sizes(input.size(), output.size(), "softplus output"); require_finite(input, "softplus input");
+    for (std::size_t i = 0; i < input.size(); ++i) output[i] = softplus_value(input[i]);
+}
+void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::span<float> output) {
+    require_equal_sizes(gate.size(), up.size(), "SwiGLU up"); require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
+    require_finite(gate, "SwiGLU gate"); require_finite(up, "SwiGLU up");
+    for (std::size_t i = 0; i < gate.size(); ++i) output[i] = (gate[i] * sigmoid_value(gate[i])) * up[i];
+}
+void softmax_f32(std::span<const float> input, std::span<float> output) {
+    require_equal_sizes(input.size(), output.size(), "softmax output"); if (input.empty()) return;
+    float maximum = -std::numeric_limits<float>::infinity(); std::size_t positive_infinities = 0;
+    for (float value : input) {
+        if (std::isnan(value)) throw std::invalid_argument("Softmax input contains NaN.");
+        if (value == std::numeric_limits<float>::infinity()) ++positive_infinities;
+        maximum = std::max(maximum, value);
+    }
+    if (positive_infinities != 0) {
+        const float p = 1.0F / static_cast<float>(positive_infinities);
+        for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] == std::numeric_limits<float>::infinity() ? p : 0.0F;
+        return;
+    }
+    if (maximum == -std::numeric_limits<float>::infinity()) { std::fill(output.begin(), output.end(), 0.0F); return; }
+    double sum = 0.0;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const double value = input[i] == -std::numeric_limits<float>::infinity() ? 0.0 : std::exp(static_cast<double>(input[i] - maximum));
+        output[i] = static_cast<float>(value); sum += value;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) throw std::runtime_error("Softmax normalization encountered an invalid exponential sum.");
+    const float inverse_sum = static_cast<float>(1.0 / sum);
+    for (float& value : output) value *= inverse_sum;
+}
+}
