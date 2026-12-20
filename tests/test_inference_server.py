@@ -86,6 +86,9 @@ class InferenceServerTests(unittest.TestCase):
             status, _, body = self.request("GET", "/health")
             self.assertEqual(status, 503)
             self.assertEqual(json.loads(body)["status"], "error")
+            status, _, body = self.request("GET", "/v1/models")
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(body)["error"]["type"], "server_error")
         finally:
             self.bridge.is_alive = True
 
@@ -204,8 +207,7 @@ class InferenceServerTests(unittest.TestCase):
             )
             self.assertEqual(third["content"], "fake responseé")
         finally:
-            bridge._process.terminate()
-            bridge._process.wait(timeout=5)
+            bridge.close()
 
     def test_unknown_paths(self) -> None:
         status, _, _ = self.request("GET", "/missing")
