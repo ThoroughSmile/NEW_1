@@ -8,24 +8,25 @@
 - [x] Windows/Linux build-and-test workflow.
 
 ## Stage 1 — benchmark laboratory
-- [x] Concrete CPU backend discovery and implemented-kernel reporting.
-- [x] Repeatable F32 matrix microbenchmark with prefill-like and decode-like shapes.
+- [x] CPU backend discovery and implemented-kernel reporting.
+- [x] Repeatable F32 matrix microbenchmark for prefill-like and decode-like shapes.
+- [x] Optional Vulkan SDK detection without making Vulkan mandatory for CPU builds.
+- [x] Vulkan loader/device/compute-queue/memory-budget discovery.
+- [x] Device capability probe executable.
 - [ ] Runtime CPU feature detection and SIMD dispatch.
-- [ ] Quantized matrix microbenchmarks and memory-bandwidth measurement.
-- [ ] GPU capability and memory survey executable.
+- [ ] Quantized CPU matrix microbenchmarks and memory-bandwidth measurement.
 - [ ] Persist benchmark results with hardware/build metadata.
 
-Exit condition: reproducible CPU baseline and GPU capability/transfer report from actual hardware.
+Exit condition: reproducible CPU baseline and Vulkan capability/transfer report from actual hardware.
 
-## Stage 2 — Vulkan backend
-- [ ] Vulkan instance and physical-device discovery.
-- [ ] Per-device feature negotiation and memory heap reporting.
+## Stage 2 — Vulkan compute backend
+- [ ] Vulkan instance/device discovery verified on physical hardware.
 - [ ] Device buffer allocator and tensor-residency tracking.
 - [ ] Upload/download/synchronization tests.
 - [ ] First F32 matrix multiplication shader.
 - [ ] Differential correctness and dispatch/transfer microbenchmarks.
 
-Exit condition: real Vulkan compute runs and passes correctness tests. Device detection alone does not count.
+Exit condition: a real Vulkan compute kernel runs and passes correctness tests. Device detection alone does not count.
 
 ## Stage 3 — graph and model ingestion
 - [ ] Tensor metadata and storage abstractions.

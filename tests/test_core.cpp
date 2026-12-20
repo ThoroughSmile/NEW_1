@@ -3,6 +3,7 @@
 #include "inference/cpu/cpu_backend.hpp"
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/planning/cost_model.hpp"
+#include "inference/vulkan/vulkan_backend.hpp"
 
 #include <cmath>
 #include <exception>
@@ -62,6 +63,23 @@ void test_cpu_backend() {
     require(!backend.supports(request), "unimplemented quantized matmul is not advertised");
 }
 
+void test_vulkan_discovery_contract() {
+    inference::VulkanBackend backend;
+    const auto report = backend.discover_devices();
+
+    require(backend.kind() == inference::DeviceKind::Vulkan, "Vulkan backend kind");
+    require(report.compiled_with_vulkan == inference::VulkanBackend::compiled_with_vulkan(),
+            "compiled state is consistent");
+    require(!report.diagnostic.empty(), "Vulkan probe always provides a diagnostic");
+    require(backend.enumerate_devices().size() == report.devices.size(),
+            "device enumeration matches the diagnostic report");
+
+    inference::KernelRequest request;
+    request.operation = inference::OperationKind::MatrixMultiply;
+    require(!backend.supports(request),
+            "device discovery must not advertise unimplemented Vulkan kernels");
+}
+
 void test_cost_model_residency_and_exact_matching() {
     inference::CostModel model;
     inference::KernelRequest request;
@@ -109,6 +127,7 @@ int main() {
         test_reference_matmul();
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
+        test_vulkan_discovery_contract();
         test_cost_model_residency_and_exact_matching();
         test_cost_model_rejects_invalid_measurements();
         require(std::string(inference::to_string(inference::DeviceKind::Vulkan)) == "Vulkan",
