@@ -1,4 +1,7 @@
 #include "inference/model/gguf_reader.hpp"
+#include "inference/model/qwen35_config.hpp"
+#include "inference/model/qwen35_tensor_schema.hpp"
+#include "inference/model/qwen35_tokenizer.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -115,6 +118,25 @@ int main(int argc, char** argv) {
         print_metadata(file, "tokenizer.ggml.eos_token_id", "EOS token ID");
         print_metadata(file, "tokenizer.ggml.unknown_token_id", "Unknown token ID");
         print_metadata(file, "tokenizer.ggml.add_bos_token", "Add BOS token");
+
+        if (architecture == "qwen35") {
+            const auto config = inference::Qwen35Config::from_gguf(file);
+            const auto tokenizer = inference::Qwen35Tokenizer::from_gguf(file);
+            const auto validation = inference::Qwen35TensorSchema::validate(file, config);
+            std::cout << "\nQwen3.5-0.8B compatibility\n";
+            std::cout << "Embedding size: " << config.embedding_length << '\n';
+            std::cout << "Layers: " << config.block_count << '\n';
+            std::cout << "Vocabulary: " << tokenizer.vocabulary_size() << '\n';
+            std::cout << "Tokenizer: loaded\n";
+            std::cout << "Tensor schema: " << (validation.ok() ? "valid" : "invalid") << '\n';
+            for (const auto& warning : validation.warnings) {
+                std::cout << "Warning: " << warning << '\n';
+            }
+            for (const auto& error : validation.errors) {
+                std::cerr << "Schema error: " << error << '\n';
+            }
+            if (!validation.ok()) return 1;
+        }
 
         std::cout << "\nTensors\n";
         std::cout << "Tensor count: " << file.tensors.size() << '\n';

@@ -3,6 +3,7 @@
 #include "inference/model/gguf_reader.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
