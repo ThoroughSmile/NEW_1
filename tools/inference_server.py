@@ -107,6 +107,10 @@ class Handler(BaseHTTPRequestHandler):
     def bridge(self) -> DaemonBridge:
         return self.server.bridge  # type: ignore[attr-defined]
 
+    @property
+    def model_id(self) -> str:
+        return getattr(self.server, "model_id", MODEL_ID)
+
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
@@ -122,12 +126,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path in ("/health", "/v1/health"):
-            self._send_json(200, {"status": "ok", "model": MODEL_ID})
+            self._send_json(200, {"status": "ok", "model": self.model_id})
             return
         if self.path == "/v1/models":
             self._send_json(200, {
                 "object": "list",
-                "data": [{"id": MODEL_ID, "object": "model", "owned_by": "local"}],
+                "data": [{"id": self.model_id, "object": "model", "owned_by": "local"}],
             })
             return
         self._send_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
@@ -160,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("At least one user message is required.")
 
             requested_model = body.get("model", MODEL_ID)
-            if requested_model not in (MODEL_ID, "default"):
+            if requested_model not in (self.model_id, MODEL_ID, "default"):
                 raise ValueError(f"Unknown model: {requested_model}")
 
             max_tokens = body.get(
@@ -202,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                     "id": request_id,
                     "object": "chat.completion",
                     "created": created,
-                    "model": MODEL_ID,
+                    "model": self.model_id,
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": result["content"]},
@@ -238,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                     "id": request_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": MODEL_ID,
+                    "model": self.model_id,
                     "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
                 })
 
@@ -249,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
                 "id": request_id,
                 "object": "chat.completion.chunk",
                 "created": created,
-                "model": MODEL_ID,
+                "model": self.model_id,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": result["finish_reason"]}],
                 "usage": {
                     "prompt_tokens": result["prompt_tokens"],
@@ -267,6 +271,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="OpenAI-compatible local Qwen3.5 runtime.")
     parser.add_argument("--daemon", required=True, help="Path to inference_daemon executable.")
     parser.add_argument("--model", required=True, help="Path to Qwen3.5-0.8B GGUF.")
+    parser.add_argument("--model-id", default=MODEL_ID, help="Model ID advertised to OpenAI-compatible clients.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=4096)
@@ -278,10 +283,13 @@ def main() -> int:
         parser.error("Port must be between 1 and 65535.")
     if not (1 <= args.max_context <= 4096):
         parser.error("max-context must be between 1 and 4096 in the first release.")
+    if not args.model_id.strip() or len(args.model_id) > 4096:
+        parser.error("model-id must be a non-empty string of at most 4096 characters.")
 
     bridge = DaemonBridge([os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)])
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.bridge = bridge  # type: ignore[attr-defined]
+    server.model_id = args.model_id
     print(f"Qwen3.5 runtime ready at http://{args.host}:{args.port}/v1", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)

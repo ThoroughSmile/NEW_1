@@ -47,6 +47,7 @@ class InferenceServerTests(unittest.TestCase):
         cls.bridge = FakeBridge()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server_module.Handler)
         cls.httpd.bridge = cls.bridge
+        cls.httpd.model_id = "models/Qwen35-Q4_K_M.gguf"
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
         cls.port = cls.httpd.server_address[1]
@@ -76,11 +77,11 @@ class InferenceServerTests(unittest.TestCase):
 
         status, _, body = self.request("GET", "/v1/models")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["data"][0]["id"], server_module.MODEL_ID)
+        self.assertEqual(json.loads(body)["data"][0]["id"], "models/Qwen35-Q4_K_M.gguf")
 
     def test_non_stream_chat_completion_and_usage(self) -> None:
         payload = {
-            "model": server_module.MODEL_ID,
+            "model": "models/Qwen35-Q4_K_M.gguf",
             "messages": [
                 {"role": "system", "content": "Be concise."},
                 {"role": "user", "content": "Say hello."},
@@ -96,6 +97,7 @@ class InferenceServerTests(unittest.TestCase):
         self.assertIn("application/json", content_type)
         result = json.loads(body)
         self.assertEqual(result["choices"][0]["message"]["content"], "Hello world")
+        self.assertEqual(result["model"], "models/Qwen35-Q4_K_M.gguf")
         self.assertEqual(result["usage"]["total_tokens"], 9)
         self.assertEqual(self.bridge.calls[-1]["messages"][1]["content"], "Say hello.")
         self.assertEqual(self.bridge.calls[-1]["seed"], 123)
