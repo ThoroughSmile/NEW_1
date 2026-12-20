@@ -630,7 +630,7 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &output_barrier, 0, nullptr);
             });
-            result.timings.dispatch_wait_us= std::chrono::duration<double, std::micro>(
+            result.timings.dispatch_wait_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_compute).count();
 
             const auto start_readback = std::chrono::steady_clock::now();
