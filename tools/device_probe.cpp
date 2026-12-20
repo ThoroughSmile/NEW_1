@@ -3,6 +3,7 @@
 #include "inference/vulkan/vulkan_backend.hpp"
 #include "inference/vulkan/vulkan_matmul.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
