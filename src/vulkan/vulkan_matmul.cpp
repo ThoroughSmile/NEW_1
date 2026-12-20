@@ -379,7 +379,14 @@ struct VulkanMatmulExecutor::Impl {
                 cleanup_buffer(replacement);
                 target_capacity = minimum_capacity;
                 const auto fallback_remainder = target_capacity % copy_alignment;
-                if (fallback_remainder != 0) target_capacity += copy_alignment - fallback_remainder;
+                if (fallback_remainder != 0) {
+                    const auto padding = copy_alignment - fallback_remainder;
+                    if (padding > std::numeric_limits<VkDeviceSize>::max() - target_capacity) {
+                        throw std::runtime_error(
+                            "Shared Vulkan tensor-pool fallback alignment overflows VkDeviceSize.");
+                    }
+                    target_capacity += padding;
+                }
                 create_tensor_pool_buffer(replacement, target_capacity);
             }
 
