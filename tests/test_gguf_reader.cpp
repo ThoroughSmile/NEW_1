@@ -59,7 +59,8 @@ void write_fixture(const std::filesystem::path& path,
                    const std::array<char, 4>& magic = {'G', 'G', 'U', 'F'},
                    std::uint32_t version = 3,
                    const std::vector<std::uint64_t>& first_tensor_dimensions = {1024, 8},
-                   std::uint32_t second_tensor_type = 0) {
+                   std::uint32_t second_tensor_type = 0,
+                   std::uint32_t first_tensor_type = 1) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     require(static_cast<bool>(output), "could not create GGUF test fixture");
     output.write(magic.data(), static_cast<std::streamsize>(magic.size()));
@@ -83,7 +84,7 @@ void write_fixture(const std::filesystem::path& path,
     write_string(output, "hello");
     write_string(output, "world");
 
-    write_tensor(output, "token_embd.weight", first_tensor_dimensions, 1, 0);
+    write_tensor(output, "token_embd.weight", first_tensor_dimensions, first_tensor_type, 0);
     write_tensor(output, "blk.0.attn_norm.weight", {1024}, second_tensor_type, second_tensor_offset);
 
     const auto position = static_cast<std::uint64_t>(output.tellp());
@@ -212,7 +213,7 @@ void test_reports_target_quantization_layouts() {
 
 void test_rejects_quantized_first_dimension_misalignment() {
     const auto path = fixture_path();
-    write_fixture(path, 16384, {'G', 'G', 'U', 'F'}, 3, {1023, 8}, 12);
+    write_fixture(path, 16384, {'G', 'G', 'U', 'F'}, 3, {1023, 8}, 0, 12);
     bool rejected = false;
     try {
         (void)inference::GGUFReader{}.read(path);
