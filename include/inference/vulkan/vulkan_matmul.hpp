@@ -48,7 +48,7 @@ struct VulkanTensorPoolStats {
     std::uint64_t largest_free_block_bytes{0};
     std::uint64_t estimated_budget_available_bytes{0};
     std::uint64_t resident_tensor_count{0};
-    std::uint64_t resident_weight_count{0}; // compatibility mirror
+    std::uint64_t resident_weight_count{0}; // Slots created through the legacy weight API.
     bool has_memory_budget_estimate{false};
 };
 
@@ -96,7 +96,7 @@ public:
     [[nodiscard]] bool initialize(const std::string& device_id, std::string& diagnostic);
     [[nodiscard]] bool ready() const noexcept;
 
-    // Begin a device-resident activation chain with a row-major MxK matrix.
+    // Begin a device-resident activation chain with an MxK matrix in the shared tensor pool.
     [[nodiscard]] VulkanBufferUploadResult upload_lhs(
         std::span<const float> lhs,
         std::uint32_t rows,

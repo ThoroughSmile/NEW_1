@@ -28,7 +28,8 @@
 - [x] CPU-versus-GPU diagnostic benchmark for Qwen-sized projection shapes.
 - [x] Explicit resident-RHS upload path for fixed model weights and changing activations.
 - [x] Steady-state benchmark separates one-time weight upload from per-operation activation upload.
-- [x] Add device-resident activation ping-pong buffers and sequential F32 Vulkan matrix-operation chaining; keep intermediate outputs on-device and download only the final activation.
+- [x] Add sequential F32 Vulkan matrix-operation chaining with intermediate activations kept resident and only the final result downloaded.
+- [x] Move uploaded activations and generated outputs into the shared aligned tensor pool; retire prior internal activation slots after each completed operation.
 - [x] Add independently addressable resident F32 weight slots with handle-based selection and explicit release.
 - [x] Suballocate persistent F32 tensors from a shared aligned Vulkan buffer; retain shape metadata, coalesce released ranges, and grow with optional memory-budget headroom checks.
 - [ ] Add GPU timestamp queries to isolate device execution.

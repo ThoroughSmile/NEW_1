@@ -58,6 +58,7 @@ struct VulkanMatmulExecutor::Impl {
     std::uint32_t resident_rhs_columns{0};
     bool resident_lhs_valid{false};
     bool resident_lhs_shader_written{false};
+    VulkanTensorHandle resident_lhs_handle{0};
     std::uint32_t resident_lhs_rows{0};
     std::uint32_t resident_lhs_columns{0};
 
@@ -73,12 +74,13 @@ struct VulkanMatmulExecutor::Impl {
         BufferPoolAllocation allocation;
         std::vector<std::uint32_t> shape;
         std::uint64_t element_count{0};
+        bool is_weight{false};
     };
 
-    // These buffers remain allocated for the lifetime of the executor and grow
-    // independently when a larger workload arrives.
-    Buffer device_a, device_b, device_c;
-    Buffer staging_a, staging_b, staging_c;
+    // The legacy single-RHS slot and host-visible staging buffers are retained.
+    // Resident activations, outputs, and uploaded tensors all share tensor_pool.
+    Buffer device_b;
+    Buffer staging_b, staging_c;
     Buffer tensor_pool;
     BufferPoolAllocator tensor_allocator;
     std::unordered_map<VulkanTensorHandle, ResidentTensor> resident_tensors;
@@ -112,13 +114,10 @@ struct VulkanMatmulExecutor::Impl {
             (void)vkDeviceWaitIdle(device);
             cleanup_buffer(staging_c);
             cleanup_buffer(staging_b);
-            cleanup_buffer(staging_a);
             resident_tensors.clear();
             tensor_allocator.reset();
             cleanup_buffer(tensor_pool);
-            cleanup_buffer(device_c);
             cleanup_buffer(device_b);
-            cleanup_buffer(device_a);
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (pipeline_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
             if (descriptor_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
@@ -147,6 +146,7 @@ struct VulkanMatmulExecutor::Impl {
         resident_rhs_columns = 0;
         resident_lhs_valid = false;
         resident_lhs_shader_written = false;
+        resident_lhs_handle = 0;
         resident_lhs_rows = 0;
         resident_lhs_columns = 0;
         memory_budget_enabled = false;
@@ -271,7 +271,10 @@ struct VulkanMatmulExecutor::Impl {
         output.free_bytes = allocator_stats.free_bytes;
         output.largest_free_block_bytes = allocator_stats.largest_free_block_bytes;
         output.resident_tensor_count = allocator_stats.allocation_count;
-        output.resident_weight_count = output.resident_tensor_count;
+        for (const auto& [handle, tensor] : resident_tensors) {
+            (void)handle;
+            if (tensor.is_weight) ++output.resident_weight_count;
+        }
 
         std::uint32_t heap_index = 0xFFFFFFFFU;
         if (tensor_pool.memory_type_index != 0xFFFFFFFFU
@@ -986,6 +989,10 @@ struct VulkanMatmulExecutor::Impl {
     ) {
         const std::array<std::uint32_t, 2> shape{reduction, columns};
         const auto tensor = upload_tensor_f32(weights, shape);
+        if (tensor.success) {
+            const auto found = resident_tensors.find(tensor.handle);
+            if (found != resident_tensors.end()) found->second.is_weight = true;
+        }
         VulkanWeightUploadResult result;
         result.success = tensor.success;
         result.handle = tensor.handle;
@@ -1022,102 +1029,49 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "Resident activation dimensions must be non-zero.";
             return result;
         }
-
         const auto max_size = std::numeric_limits<std::size_t>::max();
         if (static_cast<std::size_t>(rows) > max_size / columns) {
             result.diagnostic = "Resident activation element count overflows size_t.";
             return result;
         }
-        const std::size_t lhs_count = static_cast<std::size_t>(rows) * columns;
-        if (lhs.size() < lhs_count) {
+        const auto element_count = static_cast<std::size_t>(rows) * columns;
+        if (lhs.size() < element_count) {
             result.diagnostic = "Activation span is smaller than the requested matrix shape.";
             return result;
         }
-        if (lhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
-            result.diagnostic = "Resident activation byte size overflows VkDeviceSize.";
-            return result;
+
+        const std::array<std::uint32_t, 2> shape{rows, columns};
+        const auto uploaded = upload_tensor_f32(lhs, shape);
+        result.success = uploaded.success;
+        result.buffers_reallocated = uploaded.buffers_reallocated;
+        result.diagnostic = uploaded.diagnostic;
+        result.allocation_us = uploaded.allocation_us;
+        result.upload_us = uploaded.upload_us;
+        result.total_us = uploaded.total_us;
+        if (!uploaded.success) return result;
+
+        const auto previous_handle = resident_lhs_handle;
+        if (previous_handle != 0) {
+            const auto previous = resident_tensors.find(previous_handle);
+            if (previous != resident_tensors.end()) {
+                if (!tensor_allocator.release(previous->second.allocation)) {
+                    result.success = false;
+                    result.diagnostic =
+                        "Tensor allocator could not retire the previous resident activation.";
+                    cleanup();
+                    return result;
+                }
+                resident_tensors.erase(previous);
+            }
         }
 
-        const VkDeviceSize lhs_bytes = static_cast<VkDeviceSize>(lhs_count * sizeof(float));
-        if (lhs_bytes > max_storage_buffer_range) {
-            result.diagnostic = "Resident activation exceeds this Vulkan device's maxStorageBufferRange.";
-            return result;
-        }
-
-        const auto start_total = std::chrono::steady_clock::now();
-        try {
-            resident_lhs_valid = false;
-            const auto start_allocation = std::chrono::steady_clock::now();
-            const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-            const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-            bool reallocated = false;
-            reallocated |= ensure_buffer(device_a, lhs_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            reallocated |= ensure_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                host_visible, host_preferred);
-            result.buffers_reallocated = reallocated;
-            result.allocation_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_allocation).count();
-
-            const auto start_upload = std::chrono::steady_clock::now();
-            map_and_write(staging_a, lhs.data(), lhs_bytes);
-            submit([&](VkCommandBuffer command) {
-                VkBufferMemoryBarrier host_barrier{};
-                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-                host_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.buffer = staging_a.handle;
-                host_barrier.offset = 0;
-                host_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
-
-                VkBufferMemoryBarrier destination_barrier{};
-                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                destination_barrier.srcAccessMask =
-                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.buffer = device_a.handle;
-                destination_barrier.offset = 0;
-                destination_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
-
-                VkBufferCopy copy{0, 0, lhs_bytes};
-                vkCmdCopyBuffer(command, staging_a.handle, device_a.handle, 1, &copy);
-            });
-            result.upload_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_upload).count();
-
-            resident_lhs_rows = rows;
-            resident_lhs_columns = columns;
-            resident_lhs_shader_written = false;
-            resident_lhs_valid = true;
-            result.total_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_total).count();
-            result.success = true;
-            result.diagnostic = "Activation uploaded and retained in Vulkan device memory.";
-            return result;
-        } catch (const std::exception& error) {
-            result.total_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_total).count();
-            result.diagnostic = error.what();
-            cleanup();
-            return result;
-        }
+        resident_lhs_handle = uploaded.handle;
+        resident_lhs_rows = rows;
+        resident_lhs_columns = columns;
+        resident_lhs_shader_written = false;
+        resident_lhs_valid = true;
+        result.diagnostic = "Activation uploaded into the shared Vulkan tensor pool.";
+        return result;
     }
 
     VulkanMatmulResult multiply_resident_with_weight(
@@ -1125,15 +1079,21 @@ struct VulkanMatmulExecutor::Impl {
         VkDeviceSize weight_offset,
         std::uint32_t weight_reduction,
         std::uint32_t weight_columns,
-        std::uint32_t columns
+        std::uint32_t columns,
+        VulkanTensorHandle weight_tensor_handle = 0
     ) {
         VulkanMatmulResult result;
         if (!initialized) {
             result.diagnostic = "Vulkan executor is not initialized.";
             return result;
         }
-        if (!resident_lhs_valid) {
+        if (!resident_lhs_valid || resident_lhs_handle == 0) {
             result.diagnostic = "No device-resident activation is available.";
+            return result;
+        }
+        const auto activation_found = resident_tensors.find(resident_lhs_handle);
+        if (activation_found == resident_tensors.end()) {
+            result.diagnostic = "The active resident activation handle is no longer valid.";
             return result;
         }
         if (weight_buffer == VK_NULL_HANDLE) {
@@ -1184,23 +1144,77 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "Resident matrix exceeds this Vulkan device's compute dispatch limits.";
             return result;
         }
+        if (next_tensor_handle == 0) {
+            result.diagnostic = "Resident tensor handle space is exhausted.";
+            return result;
+        }
 
+        const auto lhs_allocation = activation_found->second.allocation;
+        const auto previous_activation_handle = resident_lhs_handle;
+        const bool weight_uses_tensor_pool = weight_buffer == tensor_pool.handle;
+        const auto output_handle = next_tensor_handle;
+        BufferPoolAllocation output_allocation{};
+        bool output_allocation_reserved = false;
+        bool output_tensor_inserted = false;
         const auto start_total = std::chrono::steady_clock::now();
         try {
             const auto start_allocation = std::chrono::steady_clock::now();
-            const bool reallocated = ensure_buffer(device_c, output_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            result.timings.buffers_reallocated = reallocated;
+            output_allocation_reserved = tensor_allocator.allocate(
+                static_cast<std::uint64_t>(output_bytes),
+                static_cast<std::uint64_t>(storage_buffer_offset_alignment),
+                output_allocation);
+            bool pool_reallocated = false;
+            if (!output_allocation_reserved) {
+                const auto current_capacity =
+                    static_cast<VkDeviceSize>(tensor_allocator.capacity_bytes());
+                const auto alignment_padding = storage_buffer_offset_alignment - 1U;
+                if (output_bytes > std::numeric_limits<VkDeviceSize>::max() - current_capacity
+                    || alignment_padding > std::numeric_limits<VkDeviceSize>::max()
+                        - current_capacity - output_bytes) {
+                    throw std::runtime_error("Shared Vulkan tensor-pool capacity overflows VkDeviceSize.");
+                }
+                const auto minimum_capacity =
+                    current_capacity + output_bytes + alignment_padding;
+                pool_reallocated = ensure_tensor_pool(minimum_capacity);
+                output_allocation_reserved = tensor_allocator.allocate(
+                    static_cast<std::uint64_t>(output_bytes),
+                    static_cast<std::uint64_t>(storage_buffer_offset_alignment),
+                    output_allocation);
+                if (!output_allocation_reserved) {
+                    throw std::runtime_error(
+                        "Shared Vulkan tensor pool could not fit the matrix output slot.");
+                }
+            }
+            result.timings.buffers_reallocated = pool_reallocated;
             result.timings.allocation_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_allocation).count();
 
+            if (weight_uses_tensor_pool) weight_buffer = tensor_pool.handle;
+
+            const auto [output_entry, inserted] = resident_tensors.emplace(
+                output_handle,
+                ResidentTensor{
+                    output_allocation,
+                    std::vector<std::uint32_t>{rows, columns},
+                    static_cast<std::uint64_t>(output_count),
+                    false
+                });
+            (void)output_entry;
+            if (!inserted) throw std::runtime_error("Resident output tensor handle collision.");
+            output_tensor_inserted = true;
+
             VkDescriptorBufferInfo buffer_infos[3]{};
-            buffer_infos[0] = {device_a.handle, 0, lhs_bytes};
+            buffer_infos[0] = {
+                tensor_pool.handle,
+                static_cast<VkDeviceSize>(lhs_allocation.offset),
+                lhs_bytes
+            };
             buffer_infos[1] = {weight_buffer, weight_offset, rhs_bytes};
-            buffer_infos[2] = {device_c.handle, 0, output_bytes};
+            buffer_infos[2] = {
+                tensor_pool.handle,
+                static_cast<VkDeviceSize>(output_allocation.offset),
+                output_bytes
+            };
 
             VkWriteDescriptorSet writes[3]{};
             for (std::uint32_t i = 0; i < 3; ++i) {
@@ -1222,9 +1236,10 @@ struct VulkanMatmulExecutor::Impl {
                 activation_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
                 activation_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 activation_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                activation_barrier.buffer = device_a.handle;
-                activation_barrier.offset = 0;
-                activation_barrier.size = VK_WHOLE_SIZE;
+                activation_barrier.buffer = tensor_pool.handle;
+                activation_barrier.offset =
+                    static_cast<VkDeviceSize>(lhs_allocation.offset);
+                activation_barrier.size = lhs_bytes;
                 vkCmdPipelineBarrier(command,
                     resident_lhs_shader_written
                         ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
@@ -1253,9 +1268,10 @@ struct VulkanMatmulExecutor::Impl {
                 output_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 output_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 output_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                output_barrier.buffer = device_c.handle;
-                output_barrier.offset = 0;
-                output_barrier.size = VK_WHOLE_SIZE;
+                output_barrier.buffer = tensor_pool.handle;
+                output_barrier.offset =
+                    static_cast<VkDeviceSize>(output_allocation.offset);
+                output_barrier.size = output_bytes;
                 vkCmdPipelineBarrier(command,
                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1275,23 +1291,37 @@ struct VulkanMatmulExecutor::Impl {
             result.timings.dispatch_wait_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_compute).count();
 
-            std::swap(device_a, device_c);
+            if (previous_activation_handle != weight_tensor_handle) {
+                const auto previous = resident_tensors.find(previous_activation_handle);
+                if (previous != resident_tensors.end()) {
+                    if (!tensor_allocator.release(previous->second.allocation)) {
+                        throw std::runtime_error(
+                            "Tensor allocator could not retire the previous activation slot.");
+                    }
+                    resident_tensors.erase(previous);
+                }
+            }
+
+            resident_lhs_handle = output_handle;
             resident_lhs_columns = columns;
             resident_lhs_shader_written = true;
+            ++next_tensor_handle;
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.success = true;
-            result.diagnostic = "Resident Vulkan matrix operation completed without host transfer.";
+            result.diagnostic =
+                "Resident Vulkan matrix operation completed using the shared tensor pool.";
             return result;
         } catch (const std::exception& error) {
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.diagnostic = error.what();
+            if (output_tensor_inserted) resident_tensors.erase(output_handle);
+            if (output_allocation_reserved) (void)tensor_allocator.release(output_allocation);
             cleanup();
             return result;
         }
     }
-
 
     VulkanMatmulResult multiply_resident(std::uint32_t columns) {
         if (!resident_rhs_valid) {
@@ -1323,7 +1353,8 @@ struct VulkanMatmulExecutor::Impl {
             static_cast<VkDeviceSize>(found->second.allocation.offset),
             found->second.shape[0],
             found->second.shape[1],
-            columns);
+            columns,
+            weight);
     }
 
     bool release_tensor(VulkanTensorHandle tensor, std::string& diagnostic) {
@@ -1362,8 +1393,13 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "Vulkan executor is not initialized.";
             return result;
         }
-        if (!resident_lhs_valid) {
+        if (!resident_lhs_valid || resident_lhs_handle == 0) {
             result.diagnostic = "No device-resident activation is available.";
+            return result;
+        }
+        const auto active = resident_tensors.find(resident_lhs_handle);
+        if (active == resident_tensors.end()) {
+            result.diagnostic = "The active resident activation handle is no longer valid.";
             return result;
         }
 
@@ -1385,6 +1421,7 @@ struct VulkanMatmulExecutor::Impl {
         }
 
         const VkDeviceSize byte_count = static_cast<VkDeviceSize>(element_count * sizeof(float));
+        const auto active_allocation = active->second.allocation;
         const auto start_total = std::chrono::steady_clock::now();
         try {
             const auto start_allocation = std::chrono::steady_clock::now();
@@ -1406,9 +1443,10 @@ struct VulkanMatmulExecutor::Impl {
                 activation_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                 activation_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 activation_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                activation_barrier.buffer = device_a.handle;
-                activation_barrier.offset = 0;
-                activation_barrier.size = VK_WHOLE_SIZE;
+                activation_barrier.buffer = tensor_pool.handle;
+                activation_barrier.offset =
+                    static_cast<VkDeviceSize>(active_allocation.offset);
+                activation_barrier.size = byte_count;
                 vkCmdPipelineBarrier(command,
                     resident_lhs_shader_written
                         ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
@@ -1430,8 +1468,12 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &staging_reuse_barrier, 0, nullptr);
 
-                VkBufferCopy copy{0, 0, byte_count};
-                vkCmdCopyBuffer(command, device_a.handle, staging_c.handle, 1, &copy);
+                VkBufferCopy copy{
+                    static_cast<VkDeviceSize>(active_allocation.offset),
+                    0,
+                    byte_count
+                };
+                vkCmdCopyBuffer(command, tensor_pool.handle, staging_c.handle, 1, &copy);
 
                 VkBufferMemoryBarrier host_barrier{};
                 host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1453,7 +1495,7 @@ struct VulkanMatmulExecutor::Impl {
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.success = true;
-            result.diagnostic = "Final resident activation copied to host memory.";
+            result.diagnostic = "Final resident activation copied from the tensor pool to host memory.";
             return result;
         } catch (const std::exception& error) {
             result.timings.total_us = std::chrono::duration<double, std::micro>(
@@ -1492,231 +1534,72 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "Matrix element count overflows size_t.";
             return result;
         }
-
-        const std::size_t lhs_count = static_cast<std::size_t>(rows) * reduction;
-        const std::size_t rhs_count = static_cast<std::size_t>(reduction) * columns;
-        const std::size_t output_count = static_cast<std::size_t>(rows) * columns;
+        const auto lhs_count = static_cast<std::size_t>(rows) * reduction;
+        const auto output_count = static_cast<std::size_t>(rows) * columns;
         if (lhs.size() < lhs_count || output.size() < output_count) {
             result.diagnostic = "LHS or output span is smaller than the requested matrix shape.";
             return result;
         }
-        if (lhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)
-            || rhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)
-            || output_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
-            result.diagnostic = "Matrix byte size overflows VkDeviceSize.";
-            return result;
-        }
-
-        const VkDeviceSize lhs_bytes = static_cast<VkDeviceSize>(lhs_count * sizeof(float));
-        const VkDeviceSize rhs_bytes = static_cast<VkDeviceSize>(rhs_count * sizeof(float));
-        const VkDeviceSize output_bytes = static_cast<VkDeviceSize>(output_count * sizeof(float));
-        if (lhs_bytes > max_storage_buffer_range || rhs_bytes > max_storage_buffer_range
-            || output_bytes > max_storage_buffer_range) {
-            result.diagnostic = "Matrix exceeds this Vulkan device's maxStorageBufferRange.";
-            return result;
-        }
-
-        const auto dispatch_x = (static_cast<std::uint64_t>(columns) + 7ULL) / 8ULL;
-        const auto dispatch_y = (static_cast<std::uint64_t>(rows) + 7ULL) / 8ULL;
-        if (dispatch_x > properties.limits.maxComputeWorkGroupCount[0]
-            || dispatch_y > properties.limits.maxComputeWorkGroupCount[1]) {
-            result.diagnostic = "Matrix exceeds this Vulkan device's compute dispatch limits.";
-            return result;
-        }
 
         const auto start_total = std::chrono::steady_clock::now();
-        try {
-            resident_lhs_valid = false;
-            const auto start_allocation = std::chrono::steady_clock::now();
-            const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-            const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-            bool reallocated = false;
-            reallocated |= ensure_buffer(device_a, lhs_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            reallocated |= ensure_buffer(device_c, output_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            reallocated |= ensure_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                host_visible, host_preferred);
-            reallocated |= ensure_buffer(staging_c, output_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                host_visible, host_preferred);
-            result.timings.buffers_reallocated = reallocated;
-            result.timings.allocation_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_allocation).count();
-
-            const auto start_upload = std::chrono::steady_clock::now();
-            map_and_write(staging_a, lhs.data(), lhs_bytes);
-
-            VkDescriptorBufferInfo buffer_infos[3]{};
-            buffer_infos[0] = {device_a.handle, 0, lhs_bytes};
-            buffer_infos[1] = {device_b.handle, 0, rhs_bytes};
-            buffer_infos[2] = {device_c.handle, 0, output_bytes};
-
-            VkWriteDescriptorSet writes[3]{};
-            for (std::uint32_t i = 0; i < 3; ++i) {
-                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet = descriptor_set;
-                writes[i].dstBinding = i;
-                writes[i].descriptorCount = 1;
-                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                writes[i].pBufferInfo = &buffer_infos[i];
-            }
-            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-
-            submit([&](VkCommandBuffer command) {
-                VkBufferMemoryBarrier host_barrier{};
-                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-                host_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.buffer = staging_a.handle;
-                host_barrier.offset = 0;
-                host_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
-
-                VkBufferMemoryBarrier destination_barrier{};
-                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                destination_barrier.srcAccessMask =
-                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                destination_barrier.buffer = device_a.handle;
-                destination_barrier.offset = 0;
-                destination_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
-
-                VkBufferCopy copy{0, 0, lhs_bytes};
-                vkCmdCopyBuffer(command, staging_a.handle, device_a.handle, 1, &copy);
-            });
-            result.timings.upload_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_upload).count();
-
-            const auto start_compute = std::chrono::steady_clock::now();
-            submit([&](VkCommandBuffer command) {
-                VkBufferMemoryBarrier input_barriers[2]{};
-                const VkBuffer device_inputs[2] = {device_a.handle, device_b.handle};
-                for (std::uint32_t i = 0; i < 2; ++i) {
-                    input_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                    input_barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    input_barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    input_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    input_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    input_barriers[i].buffer = device_inputs[i];
-                    input_barriers[i].offset = 0;
-                    input_barriers[i].size = VK_WHOLE_SIZE;
-                }
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, 0, nullptr, 2, input_barriers, 0, nullptr);
-
-                VkBufferMemoryBarrier output_dependency{};
-                output_dependency.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                output_dependency.srcAccessMask =
-                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                output_dependency.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                output_dependency.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                output_dependency.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                output_dependency.buffer = device_c.handle;
-                output_dependency.offset = 0;
-                output_dependency.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, 0, nullptr, 1, &output_dependency, 0, nullptr);
-
-                vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                    pipeline_layout, 0, 1, &descriptor_set, 0, nullptr);
-
-                const std::uint32_t shape[3] = {rows, reduction, columns};
-                vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                    0, sizeof(shape), shape);
-                vkCmdDispatch(command,
-                    static_cast<std::uint32_t>(dispatch_x),
-                    static_cast<std::uint32_t>(dispatch_y), 1);
-
-                VkBufferMemoryBarrier output_barrier{};
-                output_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                output_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                output_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                output_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                output_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                output_barrier.buffer = device_c.handle;
-                output_barrier.offset = 0;
-                output_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &output_barrier, 0, nullptr);
-            });
-            result.timings.dispatch_wait_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_compute).count();
-
-            const auto start_readback = std::chrono::steady_clock::now();
-            submit([&](VkCommandBuffer command) {
-                VkBufferMemoryBarrier staging_reuse_barrier{};
-                staging_reuse_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                staging_reuse_barrier.srcAccessMask = VK_ACCESS_HOST_READ_BIT;
-                staging_reuse_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                staging_reuse_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                staging_reuse_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                staging_reuse_barrier.buffer = staging_c.handle;
-                staging_reuse_barrier.offset = 0;
-                staging_reuse_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 1, &staging_reuse_barrier, 0, nullptr);
-
-                VkBufferCopy copy{0, 0, output_bytes};
-                vkCmdCopyBuffer(command, device_c.handle, staging_c.handle, 1, &copy);
-
-                VkBufferMemoryBarrier host_barrier{};
-                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                host_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                host_barrier.buffer = staging_c.handle;
-                host_barrier.offset = 0;
-                host_barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(command,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
-            });
-            map_and_read(staging_c, output.data(), output_bytes);
-            result.timings.readback_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_readback).count();
-
+        const auto activation_upload = upload_lhs(lhs, rows, reduction);
+        if (!activation_upload.success) {
+            result.diagnostic = activation_upload.diagnostic;
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
-            result.success = true;
-            result.diagnostic = "Vulkan F32 matrix multiplication using resident RHS completed.";
-            return result;
-        } catch (const std::exception& error) {
-            result.timings.total_us = std::chrono::duration<double, std::micro>(
-                std::chrono::steady_clock::now() - start_total).count();
-            result.diagnostic = error.what();
-            cleanup();
             return result;
         }
+
+        const auto compute = multiply_resident(columns);
+        if (!compute.success) {
+            result.diagnostic = compute.diagnostic;
+            result.timings.buffers_reallocated =
+                activation_upload.buffers_reallocated || compute.timings.buffers_reallocated;
+            result.timings.allocation_us =
+                activation_upload.allocation_us + compute.timings.allocation_us;
+            result.timings.upload_us = activation_upload.upload_us;
+            result.timings.dispatch_wait_us = compute.timings.dispatch_wait_us;
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            return result;
+        }
+
+        const auto readback = download_lhs(output);
+        if (!readback.success) {
+            result.diagnostic = readback.diagnostic;
+            result.timings.buffers_reallocated =
+                activation_upload.buffers_reallocated
+                || compute.timings.buffers_reallocated
+                || readback.timings.buffers_reallocated;
+            result.timings.allocation_us =
+                activation_upload.allocation_us
+                + compute.timings.allocation_us
+                + readback.timings.allocation_us;
+            result.timings.upload_us = activation_upload.upload_us;
+            result.timings.dispatch_wait_us = compute.timings.dispatch_wait_us;
+            result.timings.readback_us = readback.timings.readback_us;
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            return result;
+        }
+
+        result.timings.buffers_reallocated =
+            activation_upload.buffers_reallocated
+            || compute.timings.buffers_reallocated
+            || readback.timings.buffers_reallocated;
+        result.timings.allocation_us =
+            activation_upload.allocation_us
+            + compute.timings.allocation_us
+            + readback.timings.allocation_us;
+        result.timings.upload_us = activation_upload.upload_us;
+        result.timings.dispatch_wait_us = compute.timings.dispatch_wait_us;
+        result.timings.readback_us = readback.timings.readback_us;
+        result.timings.total_us = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start_total).count();
+        result.success = true;
+        result.diagnostic =
+            "Vulkan F32 matrix multiplication completed with activations in the shared tensor pool.";
+        return result;
     }
 
     VulkanMatmulResult multiply(

@@ -361,11 +361,12 @@ void test_vulkan_matmul_when_available() {
                 && second_weight.handle != incompatible_weight.handle,
             "each resident weight receives a unique handle");
     const auto pool_stats = executor.weight_pool_stats();
-    require(pool_stats.resident_weight_count == 3
+    require(pool_stats.resident_tensor_count == 4
+                && pool_stats.resident_weight_count == 3
                 && pool_stats.live_bytes >= rhs.size() * sizeof(float)
                 && pool_stats.capacity_bytes >= pool_stats.live_bytes
                 && pool_stats.largest_free_block_bytes <= pool_stats.free_bytes,
-            "shared weight pool reports consistent live and free storage");
+            "shared tensor pool tracks the active activation and all weight slots");
 
     const std::array<std::uint32_t, 3> generic_shape{2, 3, 4};
     const std::vector<float> generic_values(24, 0.25F);
@@ -387,7 +388,7 @@ void test_vulkan_matmul_when_available() {
             "released tensor metadata is no longer available");
     require(!executor.release_tensor(generic_tensor.handle, tensor_release_diagnostic),
             "generic tensor cannot be released twice");
-    require(executor.tensor_pool_stats().resident_tensor_count == 3,
+    require(executor.tensor_pool_stats().resident_tensor_count == 4,
             "releasing generic tensor returns its allocation to the common pool");
 
     const std::array<std::uint32_t, 0> empty_shape{};
@@ -403,7 +404,7 @@ void test_vulkan_matmul_when_available() {
     require(!invalid_rank.success && !invalid_dimension.success
                 && !excessive_rank.success && !insufficient_data.success,
             "invalid tensor rank, dimensions, rank limit, and data size are rejected");
-    require(executor.tensor_pool_stats().resident_tensor_count == 3,
+    require(executor.tensor_pool_stats().resident_tensor_count == 4,
             "invalid tensor uploads do not consume pool allocations");
 
     // Force the backing VkBuffer to grow while the first three handles remain live.
@@ -415,12 +416,15 @@ void test_vulkan_matmul_when_available() {
                 + growth_weight.diagnostic);
     const auto grown_pool_stats = executor.weight_pool_stats();
     require(grown_pool_stats.capacity_bytes > original_pool_capacity
+                && grown_pool_stats.resident_tensor_count == 5
                 && grown_pool_stats.resident_weight_count == 4,
-            "pool growth preserves live handles and accounts for the new weight");
+            "pool growth preserves the active activation and all weight handles");
     std::string growth_release_diagnostic;
     require(executor.release_weight(growth_weight.handle, growth_release_diagnostic),
             "large growth-test weight can be released: " + growth_release_diagnostic);
-    require(executor.weight_pool_stats().resident_weight_count == 3,
+    const auto after_growth_release = executor.weight_pool_stats();
+    require(after_growth_release.resident_tensor_count == 4
+                && after_growth_release.resident_weight_count == 3,
             "releasing the growth-test weight returns its range to the shared pool");
 
     const auto first_chain_step = executor.multiply_resident(
@@ -430,6 +434,10 @@ void test_vulkan_matmul_when_available() {
     require(first_chain_step.timings.readback_us == 0.0
                 && first_chain_step.timings.upload_us == 0.0,
             "handle-selected resident operation has no host activation transfer");
+    const auto after_first_chain = executor.tensor_pool_stats();
+    require(after_first_chain.resident_tensor_count == 4
+                && after_first_chain.resident_weight_count == 3,
+            "first generated activation occupies the shared pool and retires its input slot");
 
     const auto second_chain_step = executor.multiply_resident(
         second_weight.handle, chained_columns);
@@ -438,6 +446,10 @@ void test_vulkan_matmul_when_available() {
     require(second_chain_step.timings.readback_us == 0.0
                 && second_chain_step.timings.upload_us == 0.0,
             "second handle-selected operation has no host activation transfer");
+    const auto after_second_chain = executor.tensor_pool_stats();
+    require(after_second_chain.resident_tensor_count == 4
+                && after_second_chain.resident_weight_count == 3,
+            "second generated activation replaces the first without leaking pool slots");
 
     const auto chain_readback = executor.download_lhs(chained_actual);
     require(chain_readback.success,
