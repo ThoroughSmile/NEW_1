@@ -74,7 +74,6 @@ struct VulkanMatmulExecutor::Impl {
         BufferPoolAllocation allocation;
         std::vector<std::uint32_t> shape;
         std::uint64_t element_count{0};
-        bool is_weight{false};
     };
 
     // The legacy single-RHS slot and host-visible staging buffers are retained.
@@ -271,10 +270,7 @@ struct VulkanMatmulExecutor::Impl {
         output.free_bytes = allocator_stats.free_bytes;
         output.largest_free_block_bytes = allocator_stats.largest_free_block_bytes;
         output.resident_tensor_count = allocator_stats.allocation_count;
-        for (const auto& [handle, tensor] : resident_tensors) {
-            (void)handle;
-            if (tensor.is_weight) ++output.resident_weight_count;
-        }
+        output.resident_weight_count = output.resident_tensor_count;
 
         std::uint32_t heap_index = 0xFFFFFFFFU;
         if (tensor_pool.memory_type_index != 0xFFFFFFFFU
@@ -989,10 +985,6 @@ struct VulkanMatmulExecutor::Impl {
     ) {
         const std::array<std::uint32_t, 2> shape{reduction, columns};
         const auto tensor = upload_tensor_f32(weights, shape);
-        if (tensor.success) {
-            const auto found = resident_tensors.find(tensor.handle);
-            if (found != resident_tensors.end()) found->second.is_weight = true;
-        }
         VulkanWeightUploadResult result;
         result.success = tensor.success;
         result.handle = tensor.handle;
@@ -1196,8 +1188,7 @@ struct VulkanMatmulExecutor::Impl {
                 ResidentTensor{
                     output_allocation,
                     std::vector<std::uint32_t>{rows, columns},
-                    static_cast<std::uint64_t>(output_count),
-                    false
+                    static_cast<std::uint64_t>(output_count)
                 });
             (void)output_entry;
             if (!inserted) throw std::runtime_error("Resident output tensor handle collision.");

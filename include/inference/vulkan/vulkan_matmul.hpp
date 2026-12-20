@@ -48,7 +48,7 @@ struct VulkanTensorPoolStats {
     std::uint64_t largest_free_block_bytes{0};
     std::uint64_t estimated_budget_available_bytes{0};
     std::uint64_t resident_tensor_count{0};
-    std::uint64_t resident_weight_count{0}; // Slots created through the legacy weight API.
+    std::uint64_t resident_weight_count{0}; // Legacy mirror of resident_tensor_count.
     bool has_memory_budget_estimate{false};
 };
 
