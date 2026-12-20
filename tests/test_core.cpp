@@ -176,11 +176,15 @@ void test_cost_model_residency_and_exact_matching() {
     require(resident.has_value(), "exact GPU profile found");
     require(std::fabs(resident->total_us - 82.0) < 1e-9,
             "resident estimate includes synchronization and merge but excludes transfers");
+    require(std::fabs(resident->p90_total_us - 97.0) < 1e-9,
+            "resident p90 estimate preserves execution tail latency");
 
     const auto transferred = model.estimate(request, "vulkan:0", false, false);
     require(transferred.has_value(), "GPU profile with transfers found");
     require(std::fabs(transferred->total_us - 117.0) < 1e-9,
             "non-resident estimate includes measured transfers, synchronization, and merge");
+    require(std::fabs(transferred->p90_total_us - 132.0) < 1e-9,
+            "non-resident p90 estimate includes the same measured overheads");
 
     auto unknown_shape = request;
     unknown_shape.shape.rows = 2;

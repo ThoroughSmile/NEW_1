@@ -27,12 +27,14 @@ struct KernelMeasurement {
 
 struct LatencyEstimate {
     double execution_us{0.0};
+    double p90_execution_us{0.0};
     double launch_us{0.0};
     double input_transfer_us{0.0};
     double output_transfer_us{0.0};
     double synchronization_us{0.0};
     double merge_us{0.0};
     double total_us{0.0};
+    double p90_total_us{0.0};
 };
 
 class CostModel {

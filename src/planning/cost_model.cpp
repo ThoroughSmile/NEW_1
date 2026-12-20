@@ -56,14 +56,17 @@ std::optional<LatencyEstimate> CostModel::estimate(
 
         LatencyEstimate result;
         result.execution_us = measurement.median_execution_us;
+        result.p90_execution_us = measurement.p90_execution_us;
         result.launch_us = measurement.launch_overhead_us;
         result.input_transfer_us = input_is_resident ? 0.0 : measurement.input_transfer_us;
         result.output_transfer_us = output_stays_resident ? 0.0 : measurement.output_transfer_us;
         result.synchronization_us = measurement.synchronization_us;
         result.merge_us = measurement.merge_us;
-        result.total_us = result.execution_us + result.launch_us
+        const double fixed_overhead_us = result.launch_us
             + result.input_transfer_us + result.output_transfer_us
             + result.synchronization_us + result.merge_us;
+        result.total_us = result.execution_us + fixed_overhead_us;
+        result.p90_total_us = result.p90_execution_us + fixed_overhead_us;
         return result;
     }
     return std::nullopt;
