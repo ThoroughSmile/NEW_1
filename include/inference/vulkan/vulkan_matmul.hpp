@@ -16,6 +16,15 @@ struct VulkanMatmulTimings {
     double total_us{0.0};
 };
 
+struct VulkanBufferUploadResult {
+    bool success{false};
+    bool buffers_reallocated{false};
+    std::string diagnostic;
+    double allocation_us{0.0};
+    double upload_us{0.0};
+    double total_us{0.0};
+};
+
 struct VulkanMatmulResult {
     bool success{false};
     std::string diagnostic;
@@ -38,6 +47,23 @@ public:
     [[nodiscard]] bool initialize(const std::string& device_id, std::string& diagnostic);
     [[nodiscard]] bool ready() const noexcept;
 
+    // Upload a fixed RHS matrix (typically model weights) once.
+    [[nodiscard]] VulkanBufferUploadResult upload_rhs(
+        std::span<const float> rhs,
+        std::uint32_t reduction,
+        std::uint32_t columns
+    );
+
+    // Uploads only changing LHS activations and executes against resident RHS weights.
+    [[nodiscard]] VulkanMatmulResult multiply_with_resident_rhs(
+        std::span<const float> lhs,
+        std::span<float> output,
+        std::uint32_t rows,
+        std::uint32_t reduction,
+        std::uint32_t columns
+    );
+
+    // Convenience path that uploads both matrices before executing.
     [[nodiscard]] VulkanMatmulResult multiply(
         std::span<const float> lhs,
         std::span<const float> rhs,

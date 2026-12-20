@@ -40,6 +40,7 @@ bool benchmark_workload(
         static_cast<std::size_t>(workload.rows) * workload.columns;
 
     std::vector<float> lhs(lhs_count);
+    std::vector<float> base_lhs(lhs_count);
     std::vector<float> rhs(rhs_count);
     std::vector<float> cpu_output(output_count);
     std::vector<float> gpu_output(output_count);
@@ -47,6 +48,7 @@ bool benchmark_workload(
     for (std::size_t i = 0; i < lhs.size(); ++i) {
         lhs[i] = static_cast<float>((i * 13U) % 101U) / 101.0F - 0.5F;
     }
+    base_lhs = lhs;
     for (std::size_t i = 0; i < rhs.size(); ++i) {
         rhs[i] = static_cast<float>((i * 29U) % 97U) / 97.0F - 0.5F;
     }
@@ -58,11 +60,17 @@ bool benchmark_workload(
     const inference::MatrixViewF32 cpu_result{
         cpu_output.data(), workload.rows, workload.columns, workload.columns};
 
-    // Warm both implementations. The GPU warm-up also allocates its persistent buffers.
+    const auto rhs_upload = gpu.upload_rhs(rhs, workload.reduction, workload.columns);
+    if (!rhs_upload.success) {
+        std::cerr << "GPU resident-weight upload failed for " << workload.name
+                  << ": " << rhs_upload.diagnostic << '\n';
+        return false;
+    }
+
+    // Warm both implementations. The fixed RHS remains resident after this upload.
     inference::matmul_f32_optimized(a, b, cpu_result);
-    auto gpu_warmup = gpu.multiply(
-        lhs, rhs, gpu_output,
-        workload.rows, workload.reduction, workload.columns);
+    const auto gpu_warmup = gpu.multiply_with_resident_rhs(
+        lhs, gpu_output, workload.rows, workload.reduction, workload.columns);
     if (!gpu_warmup.success) {
         std::cerr << "GPU warm-up failed for " << workload.name
                   << ": " << gpu_warmup.diagnostic << '\n';
@@ -73,32 +81,37 @@ bool benchmark_workload(
     std::vector<double> cpu_times;
     std::vector<double> gpu_total_times;
     std::vector<double> gpu_dispatch_times;
-    std::vector<double> gpu_upload_times;
+    std::vector<double> gpu_activation_upload_times;
     std::vector<double> gpu_readback_times;
     cpu_times.reserve(repetitions);
     gpu_total_times.reserve(repetitions);
     gpu_dispatch_times.reserve(repetitions);
-    gpu_upload_times.reserve(repetitions);
+    gpu_activation_upload_times.reserve(repetitions);
     gpu_readback_times.reserve(repetitions);
 
     for (std::size_t repeat = 0; repeat < repetitions; ++repeat) {
+        const float scale = 1.0F + static_cast<float>(repeat) * 0.01F;
+        for (std::size_t i = 0; i < lhs.size(); ++i) {
+            lhs[i] = base_lhs[i] * scale;
+        }
+
         const auto cpu_start = Clock::now();
         inference::matmul_f32_optimized(a, b, cpu_result);
         const auto cpu_stop = Clock::now();
         cpu_times.push_back(
             std::chrono::duration<double, std::micro>(cpu_stop - cpu_start).count());
 
-        const auto gpu_result = gpu.multiply(
-            lhs, rhs, gpu_output,
+        const auto gpu_result = gpu.multiply_with_resident_rhs(
+            lhs, gpu_output,
             workload.rows, workload.reduction, workload.columns);
         if (!gpu_result.success) {
-            std::cerr << "GPU execution failed for " << workload.name
+            std::cerr << "GPU resident-weight execution failed for " << workload.name
                       << ": " << gpu_result.diagnostic << '\n';
             return false;
         }
         gpu_total_times.push_back(gpu_result.timings.total_us);
         gpu_dispatch_times.push_back(gpu_result.timings.dispatch_wait_us);
-        gpu_upload_times.push_back(gpu_result.timings.upload_us);
+        gpu_activation_upload_times.push_back(gpu_result.timings.upload_us);
         gpu_readback_times.push_back(gpu_result.timings.readback_us);
         if (gpu_result.timings.buffers_reallocated) {
             std::cerr << "Unexpected GPU buffer reallocation during steady-state benchmark.\n";
@@ -126,9 +139,11 @@ bool benchmark_workload(
               << workload.reduction << ','
               << workload.columns << ','
               << std::fixed << std::setprecision(2)
+              << rhs_upload.allocation_us << ','
+              << rhs_upload.upload_us << ','
               << cpu_median << ','
               << gpu_median << ','
-              << median(gpu_upload_times) << ','
+              << median(gpu_activation_upload_times) << ','
               << median(gpu_dispatch_times) << ','
               << median(gpu_readback_times) << ','
               << speedup << ','
@@ -151,20 +166,20 @@ int main() {
         [](const inference::DeviceInfo& device) {
             return device.has_compute_queue && device.discrete_device;
         });
-    const auto selected_integrated = selected_discrete == discovery.devices.end()
+    const auto selected_gpu = selected_discrete == discovery.devices.end()
         ? std::find_if(discovery.devices.begin(), discovery.devices.end(),
             [](const inference::DeviceInfo& device) {
                 return device.has_compute_queue && device.integrated_device;
             })
         : selected_discrete;
-    if (selected_integrated == discovery.devices.end()) {
+    if (selected_gpu == discovery.devices.end()) {
         std::cerr << "No physical integrated or discrete Vulkan GPU was discovered.\n";
         return 2;
     }
 
     inference::VulkanMatmulExecutor gpu;
     std::string diagnostic;
-    if (!gpu.initialize(selected_integrated->id, diagnostic)) {
+    if (!gpu.initialize(selected_gpu->id, diagnostic)) {
         std::cerr << "Could not initialize Vulkan executor: " << diagnostic << '\n';
         return 1;
     }
@@ -174,12 +189,13 @@ int main() {
     std::cout << "# cpu=" << cpu_devices.front().vendor << ' '
               << cpu_devices.front().architecture
               << ", logical_processors=" << cpu_devices.front().logical_processors
-              << ", gpu=" << selected_integrated->name
-              << ", gpu_type=" << selected_integrated->physical_device_type << '\n';
-    std::cout << "# median of 5 steady-state runs; GPU buffers are retained between runs\n";
-    std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_total_median_us,"
-                 "gpu_upload_median_us,gpu_dispatch_wait_median_us,"
-                 "gpu_readback_median_us,cpu_over_gpu_speedup,max_abs_error\n";
+              << ", gpu=" << selected_gpu->name
+              << ", gpu_type=" << selected_gpu->physical_device_type << '\n';
+    std::cout << "# median of 5 steady-state runs; RHS is uploaded once and retained on the GPU\n";
+    std::cout << "workload,rows,reduction,columns,gpu_rhs_allocation_us,gpu_rhs_upload_us,"
+                 "cpu_median_us,gpu_resident_total_median_us,gpu_activation_upload_median_us,"
+                 "gpu_dispatch_wait_median_us,gpu_readback_median_us,cpu_over_gpu_speedup,"
+                 "max_abs_error\n";
 
     const Workload workloads[] = {
         {"decode_projection", 1, 1024, 3584},

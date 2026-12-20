@@ -212,6 +212,55 @@ void test_vulkan_matmul_when_available() {
     }
 }
 
+    // Upload the fixed RHS once, then invoke the resident-weight path repeatedly.
+    const auto weight_upload = executor.upload_rhs(rhs, reduction, columns);
+    require(weight_upload.success, "resident RHS upload: " + weight_upload.diagnostic);
+    require(weight_upload.total_us > 0.0, "resident RHS upload reports elapsed time");
+
+    const auto resident_first = executor.multiply_with_resident_rhs(
+        lhs, actual, rows, reduction, columns);
+    require(resident_first.success,
+            "first resident-RHS multiply: " + resident_first.diagnostic);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::fabs(actual[i] - expected[i]) < 1e-4F,
+                "resident-RHS first output matches CPU reference");
+    }
+
+    const auto resident_second = executor.multiply_with_resident_rhs(
+        lhs, actual, rows, reduction, columns);
+    require(resident_second.success,
+            "second resident-RHS multiply: " + resident_second.diagnostic);
+    require(!resident_second.timings.buffers_reallocated,
+            "resident-RHS steady-state multiply reuses all working buffers");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::fabs(actual[i] - expected[i]) < 1e-4F,
+                "resident-RHS repeated output matches CPU reference");
+    }
+
+    auto changed_rhs = rhs;
+    for (auto& value : changed_rhs) value *= 0.5F;
+    const auto updated_weight_upload = executor.upload_rhs(changed_rhs, reduction, columns);
+    require(updated_weight_upload.success,
+            "resident RHS can be updated: " + updated_weight_upload.diagnostic);
+    inference::matmul_f32_reference(
+        {lhs.data(), rows, reduction, reduction},
+        {changed_rhs.data(), reduction, columns, columns},
+        {expected.data(), rows, columns, columns});
+    const auto changed_weight_result = executor.multiply_with_resident_rhs(
+        lhs, actual, rows, reduction, columns);
+    require(changed_weight_result.success,
+            "multiply after resident RHS update: " + changed_weight_result.diagnostic);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::fabs(actual[i] - expected[i]) < 1e-4F,
+                "updated resident RHS is used by the next operation");
+    }
+
+    const auto mismatched_resident = executor.multiply_with_resident_rhs(
+        lhs, actual, rows, reduction + 1U, columns);
+    require(!mismatched_resident.success,
+            "resident RHS rejects an incompatible reduction dimension");
+
+
 void test_feature_unknown_is_not_reported_as_unsupported() {
     inference::DeviceFeatures features;
     require(features.fp16_arithmetic == inference::FeatureSupport::Unknown,
