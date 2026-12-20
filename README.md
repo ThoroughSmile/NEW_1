@@ -17,7 +17,7 @@ The inference core is developed and packaged independently from the AI Workspace
 
 ## Status
 
-**First CPU inference path implemented; release validation remains open.** The repository now contains a Qwen3.5 0.8B text-generation path for GGUF models: metadata/tensor loading, block dequantization, tokenizer and chat formatting, recurrent and full-attention layer execution, sampling, a persistent native daemon, and a loopback OpenAI-compatible HTTP server. The first release is deliberately limited to CPU model execution and a 4096-token context. The Vulkan backend is currently a separate F32 matrix diagnostic path; it is not yet connected to Qwen model execution. The opt-in AI Workspace Settings → Manage Inference integration is implemented, including verified package import, provider selection, shared GGUF storage, load/unload routing, and streaming chat. The remaining first-release blockers are a successful native-engine build/package, real-model reference correctness, and a live package-to-Workspace smoke test. No performance claim against llama.cpp is established.
+**First CPU inference path implemented; release validation remains open.** The repository contains a Qwen3.5 0.8B text-generation path for GGUF models: metadata/tensor loading, block dequantization, tokenizer and chat formatting, recurrent and full-attention layer execution, sampling, a persistent native daemon, and a loopback OpenAI-compatible HTTP server. The first release is deliberately limited to CPU model execution and a 4096-token context. A clean Linux x86_64 Release build and all registered automated tests have passed locally. Windows packaging, real-model reference correctness, and a live package-to-Workspace smoke test remain outstanding. The Vulkan backend is currently a separate F32 matrix diagnostic path; it is not yet connected to Qwen model execution. The opt-in AI Workspace Settings → Manage Inference integration is implemented, including verified package import, provider selection, shared GGUF storage, load/unload routing, and streaming chat. No performance claim against llama.cpp is established.
 
 ## Build
 
@@ -45,13 +45,14 @@ python -m pip install pyinstaller
 python tools/package_runtime.py --build-dir build --output-dir dist --version 0.1.0-preview.1
 ```
 
-The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. The package workflow is configured to publish the extracted folder directly as an artifact, so Workspace needs only one extraction step. The workflow has not produced a verified artifact yet because NEW_1 Actions jobs are failing before runner allocation.
+The output directory contains an extracted `package-<platform>-<version>` folder and a ZIP archive. The folder contains the native daemon, self-contained HTTP server executable, and `runtime-manifest.json` SHA-256 manifest. Build the package on its target operating system; a Windows package must be built on Windows. See [Local build and test workflow](docs/LOCAL_TESTING.md) for the repeatable local procedure. GitHub is used for source organization, not automated builds or tests.
 
 ## Documentation
 
 - [Architecture and heterogeneous execution](docs/ARCHITECTURE.md)
 - [First-model completion plan and acceptance gates](docs/COMPLETION_PLAN.md)
 - [Development roadmap](docs/ROADMAP.md)
+- [Local build and test workflow](docs/LOCAL_TESTING.md)
 
 The native daemon and generator are built when `INFERENCE_BUILD_RUNTIME=ON` (the default), independently of the optional microbenchmarks. `cmake --install build --prefix <install-dir>` places the executables in `bin` and the HTTP bridge script in `share/inference`.
 

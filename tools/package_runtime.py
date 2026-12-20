@@ -63,6 +63,36 @@ def main() -> int:
     if daemon_source is None:
         raise SystemExit("inference_daemon was not found. Build with INFERENCE_BUILD_RUNTIME=ON first.")
 
+    # Build and verify the server executable before touching the destination package.
+    # A missing PyInstaller install or failed freezer run must not leave a partial
+    # folder that could be mistaken for an importable runtime package.
+    with tempfile.TemporaryDirectory(prefix="inference-server-build-") as temporary:
+        scratch = Path(temporary)
+        pyinstaller_work = scratch / "work"
+        pyinstaller_dist = scratch / "dist"
+        pyinstaller_spec = scratch / "spec"
+        try:
+            run([
+                sys.executable, "-m", "PyInstaller",
+                "--onefile", "--clean", "--noconfirm", "--console",
+                "--name", "inference_server",
+                "--distpath", str(pyinstaller_dist),
+                "--workpath", str(pyinstaller_work),
+                "--specpath", str(pyinstaller_spec),
+                str(repository / "tools" / "inference_server.py"),
+            ])
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(
+                "Could not freeze the HTTP server executable. Install PyInstaller "
+                "in this Python environment with 'python -m pip install PyInstaller', "
+                "then retry the package command."
+            ) from error
+        server_name = "inference_server" + extension
+        server_source = pyinstaller_dist / server_name
+        if not server_source.is_file():
+            raise SystemExit(f"Packaged HTTP server was not produced: {server_source}")
+        server_binary = server_source.read_bytes()
+
     package_root = output_dir / f"package-{system}-{architecture}-{args.version}"
     if package_root.exists():
         shutil.rmtree(package_root)
@@ -74,28 +104,10 @@ def main() -> int:
     if system != "windows":
         daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
 
-    with tempfile.TemporaryDirectory(prefix="inference-server-build-") as temporary:
-        scratch = Path(temporary)
-        pyinstaller_work = scratch / "work"
-        pyinstaller_dist = scratch / "dist"
-        pyinstaller_spec = scratch / "spec"
-        run([
-            sys.executable, "-m", "PyInstaller",
-            "--onefile", "--clean", "--noconfirm", "--console",
-            "--name", "inference_server",
-            "--distpath", str(pyinstaller_dist),
-            "--workpath", str(pyinstaller_work),
-            "--specpath", str(pyinstaller_spec),
-            str(repository / "tools" / "inference_server.py"),
-        ])
-        server_name = "inference_server" + extension
-        server_source = pyinstaller_dist / server_name
-        if not server_source.is_file():
-            raise SystemExit(f"Packaged HTTP server was not produced: {server_source}")
-        server_target = binary_dir / server_name
-        shutil.copy2(server_source, server_target)
-        if system != "windows":
-            server_target.chmod(server_target.stat().st_mode | 0o111)
+    server_target = binary_dir / server_name
+    server_target.write_bytes(server_binary)
+    if system != "windows":
+        server_target.chmod(server_target.stat().st_mode | 0o111)
 
     (package_root / "PACKAGE_README.txt").write_text(
         "Custom Inference Engine runtime package\n"

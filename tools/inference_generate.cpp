@@ -46,13 +46,13 @@ std::uint32_t greedy_token(const std::vector<float>& logits) {
 
 int main(int argc, char** argv) {
     if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64]\\n";
+        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64]\n";
         return 2;
     }
 
     std::size_t max_new_tokens = 64;
     if (argc == 4 && !parse_count(argv[3], max_new_tokens)) {
-        std::cerr << "max_new_tokens must be a positive integer.\\n";
+        std::cerr << "max_new_tokens must be a positive integer.\n";
         return 2;
     }
 
@@ -90,10 +90,10 @@ int main(int argc, char** argv) {
                 logits = context.forward_token(next);
             }
         }
-        std::cout << '\\n';
+        std::cout << '\n';
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "Inference failed: " << error.what() << '\\n';
+        std::cerr << "Inference failed: " << error.what() << '\n';
         return 1;
     }
 }

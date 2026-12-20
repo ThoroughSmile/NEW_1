@@ -1,5 +1,7 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
+#include <algorithm>
+
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -65,8 +67,9 @@ void test_invalid_shapes_are_rejected() {
     inference::Qwen35GatedDeltaState state(1,2);
     std::array<float,2> q{1,0},k{1,0},v{1,1},out{};
     std::array<float,1> gate{0};
+    std::array<float,2> mismatched_beta{0, 0};
     bool rejected=false;
-    try { inference::qwen35_gated_delta_step_f32(q,k,v,gate,gate,state,out); }
+    try { inference::qwen35_gated_delta_step_f32(q,k,v,gate,mismatched_beta,state,out); }
     catch(const std::invalid_argument&) { rejected=true; }
     require(rejected,"GDN beta/head count mismatch rejected");
 }

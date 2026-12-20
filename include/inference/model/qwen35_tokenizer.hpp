@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <optional>
 #include <string>
 #include <span>
 #include <string_view>

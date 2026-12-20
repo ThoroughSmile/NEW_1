@@ -50,7 +50,7 @@ void add_boolean_array(inference::GGUFFile& file, const std::string& key,
     item.type = 9;
     item.array_element_type = 7;
     std::vector<inference::GGUFScalar> array;
-    for (const auto value : values) array.emplace_back(value);
+    for (const bool value : values) array.emplace_back(value);
     item.value = std::move(array);
     file.metadata.emplace(key, std::move(item));
 }
@@ -99,7 +99,8 @@ void test_parses_first_release_profile() {
     require(config.recurrent_layers.size() == 24
                 && config.recurrent_layers[0]
                 && !config.recurrent_layers[3]
-                && config.recurrent_layers[23],
+                && config.recurrent_layers[22]
+                && !config.recurrent_layers[23],
             "hybrid attention schedule");
 }
 

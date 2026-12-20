@@ -23,7 +23,7 @@ void add_scalar(inference::GGUFFile& file, const std::string& key,
                 std::uint32_t type, inference::GGUFScalar value) {
     inference::GGUFMetadataValue item;
     item.type = type;
-    item.value = std::move(value);
+    item.value.emplace<inference::GGUFScalar>(std::move(value));
     file.metadata.emplace(key, std::move(item));
 }
 
@@ -58,7 +58,7 @@ void add_signed_array(inference::GGUFFile& file, const std::string& key,
     item.array_element_type = 5;
     std::vector<inference::GGUFScalar> array;
     array.reserve(values.size());
-    for (const auto value : values) array.emplace_back(value);
+    for (const std::int64_t value : values) array.emplace_back(value);
     item.value = std::move(array);
     file.metadata.emplace(key, std::move(item));
 }
@@ -91,7 +91,7 @@ std::string byte_symbol(std::uint8_t value) {
     std::uint32_t codepoint = 0;
     const bool printable = (value >= 33 && value <= 126)
         || (value >= 161 && value <= 172)
-        || (value >= 174 && value <= 255);
+        || (value >= 174);
     if (printable) {
         codepoint = value;
     } else {
@@ -194,9 +194,13 @@ void add_tensor(inference::GGUFFile& file, std::string name,
     tensor.ggml_type = type;
     tensor.element_count = 1;
     for (const auto dimension : tensor.dimensions) tensor.element_count *= dimension;
-    tensor.offset = file.tensor_storage.size();
-    tensor.absolute_file_offset = tensor.offset;
     tensor.byte_size = encoded_bytes(type, tensor.dimensions);
+    // This fixture validates model metadata/schema only; assign contiguous synthetic
+    // offsets without pretending GGUFFile owns the separately loaded tensor bytes.
+    tensor.offset = file.tensors.empty()
+        ? 0
+        : file.tensors.back().offset + file.tensors.back().byte_size.value_or(0);
+    tensor.absolute_file_offset = tensor.offset;
     file.tensors.push_back(std::move(tensor));
 }
 

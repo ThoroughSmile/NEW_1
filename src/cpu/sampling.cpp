@@ -42,7 +42,7 @@ std::uint32_t sample_logits_f32(
     };
     if (config.temperature == 0.0F) {
         const auto best = std::max_element(candidates.begin(), candidates.end(),
-            [](const auto& left, const auto& right) { return descending(right, left); });
+            [&descending](const auto& left, const auto& right) { return descending(right, left); });
         return best->second;
     }
 

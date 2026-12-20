@@ -59,7 +59,7 @@ void add_boolean(inference::GGUFFile& file, const std::string& key, bool value) 
 std::string byte_symbol(std::uint8_t value) {
     std::uint32_t codepoint = 0;
     if ((value >= 33 && value <= 126) || (value >= 161 && value <= 172)
-        || (value >= 174 && value <= 255)) {
+        || (value >= 174)) {
         codepoint = value;
     } else {
         std::uint32_t extra = 0;
@@ -141,7 +141,7 @@ void test_chat_template_uses_real_newline_separators() {
 
 void test_unicode_and_qwen35_pretokenization() {
     const auto tokenizer = inference::Qwen35Tokenizer::from_gguf(make_tokenizer_fixture());
-    for (const std::string input : {
+    for (const std::string& input : {
             std::string("café"),
             std::string("你好，世界"),
             std::string("hello\n\nworld"),

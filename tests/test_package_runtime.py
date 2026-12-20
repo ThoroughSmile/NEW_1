@@ -90,6 +90,38 @@ class RuntimePackageBuilderTests(unittest.TestCase):
                 names = set(archive.namelist())
             self.assertEqual(names, relative_files)
 
+    def test_failed_pyinstaller_does_not_leave_a_partial_package(self):
+        with tempfile.TemporaryDirectory(prefix="runtime-package-failure-") as temporary:
+            root = Path(temporary)
+            build = root / "build"
+            output = root / "dist"
+            build.mkdir()
+            output.mkdir()
+            extension = ".exe" if os.name == "nt" else ""
+            magic = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+            (build / f"inference_daemon{extension}").write_bytes(magic + b"native daemon fixture")
+
+            version = "failure.1"
+            argv = [
+                "package_runtime.py",
+                "--build-dir", str(build),
+                "--output-dir", str(output),
+                "--version", version,
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(
+                    package_module.subprocess,
+                    "run",
+                    side_effect=package_module.subprocess.CalledProcessError(1, ["pyinstaller"]),
+                ),
+            ):
+                with self.assertRaisesRegex(SystemExit, "Install PyInstaller"):
+                    package_module.main()
+
+            platform_id = f"{platform.system().casefold()}-x64"
+            self.assertFalse((output / f"package-{platform_id}-{version}").exists())
+
     def test_rejects_a_version_that_could_escape_the_output_directory(self):
         with tempfile.TemporaryDirectory(prefix="runtime-package-version-") as temporary:
             root = Path(temporary)
