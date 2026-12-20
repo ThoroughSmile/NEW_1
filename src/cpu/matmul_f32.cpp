@@ -18,6 +18,9 @@ void validate_view(const float* data, std::size_t rows, std::size_t columns,
 }
 
 void clear_output(MatrixViewF32 output) {
+    if (output.rows == 0 || output.columns == 0) {
+        return;
+    }
     for (std::size_t row = 0; row < output.rows; ++row) {
         std::fill_n(output.data + row * output.row_stride, output.columns, 0.0F);
     }

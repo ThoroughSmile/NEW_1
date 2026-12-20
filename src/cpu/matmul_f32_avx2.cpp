@@ -12,6 +12,9 @@ void matmul_f32_avx2(
 ) {
     validate_matmul_f32(lhs, rhs, output);
 
+    if (output.rows == 0 || output.columns == 0) {
+        return;
+    }
     for (std::size_t row = 0; row < output.rows; ++row) {
         std::fill_n(output.data + row * output.row_stride, output.columns, 0.0F);
     }

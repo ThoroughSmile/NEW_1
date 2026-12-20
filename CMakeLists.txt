@@ -19,12 +19,14 @@ set(INFERENCE_HAS_AVX2_KERNEL 0)
 set(INFERENCE_CPU_SOURCES)
 if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86|X86")
     if(MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        list(APPEND INFERENCE_CPU_SOURCES src/cpu/matmul_f32_avx2.cpp)
+        list(APPEND INFERENCE_CPU_SOURCES src/cpu/matmul_f32_avx2.cpp src/cpu/matmul_f32_avx2_fma.cpp)
         set(INFERENCE_HAS_AVX2_KERNEL 1)
         if(MSVC)
             set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         else()
             set_source_files_properties(src/cpu/matmul_f32_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         endif()
     endif()
 endif()
@@ -46,6 +48,7 @@ target_compile_features(inference_core PUBLIC cxx_std_20)
 target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_VULKAN=$<BOOL:${Vulkan_FOUND}>
     INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
+    INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
 )
 
 if(Vulkan_FOUND)

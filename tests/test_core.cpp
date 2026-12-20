@@ -76,6 +76,26 @@ void test_optimized_matmul_parallel_shape() {
     }
 }
 
+void test_empty_matmul_shapes_are_safe() {
+    const float lhs[] = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    const float* no_rhs = nullptr;
+    float* no_output = nullptr;
+
+    // A non-empty row count with zero columns must not perform null-pointer arithmetic.
+    inference::matmul_f32_reference(
+        {lhs, 2, 3, 3}, {no_rhs, 3, 0, 0}, {no_output, 2, 0, 0});
+    inference::matmul_f32_optimized(
+        {lhs, 2, 3, 3}, {no_rhs, 3, 0, 0}, {no_output, 2, 0, 0});
+
+    // An empty reduction produces a correctly zero-filled output.
+    float zero_output[] = {9.0F, 9.0F, 9.0F, 9.0F};
+    inference::matmul_f32_reference(
+        {nullptr, 2, 0, 0}, {nullptr, 0, 2, 2}, {zero_output, 2, 2, 2});
+    for (const auto value : zero_output) {
+        require(value == 0.0F, "zero-length reduction produces zeros");
+    }
+}
+
 void test_matmul_rejects_invalid_dimensions() {
     const float lhs[] = {1, 2, 3, 4};
     const float rhs[] = {1, 2, 3};
@@ -183,6 +203,7 @@ int main() {
         test_reference_matmul();
         test_optimized_matmul_matches_reference_with_tails();
         test_optimized_matmul_parallel_shape();
+        test_empty_matmul_shapes_are_safe();
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
         test_vulkan_discovery_contract();
