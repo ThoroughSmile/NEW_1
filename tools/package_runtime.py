@@ -114,6 +114,7 @@ def main() -> int:
         f"Version: {args.version}\n"
         f"Platform: {system}-{architecture}\n"
         "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
+        "Maximum configured context: 32768 tokens (default: 4096).\n"
         "In Workspace, open Settings > Manage Inference and import this extracted folder.\n",
         encoding="utf-8",
     )
