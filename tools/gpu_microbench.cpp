@@ -147,12 +147,18 @@ int main() {
         return 2;
     }
 
-    const auto selected = std::find_if(discovery.devices.begin(), discovery.devices.end(),
+    const auto selected_discrete = std::find_if(discovery.devices.begin(), discovery.devices.end(),
         [](const inference::DeviceInfo& device) {
-            return device.has_compute_queue;
+            return device.has_compute_queue && device.discrete_device;
         });
-    if (selected == discovery.devices.end()) {
-        std::cerr << "No Vulkan compute-capable device was discovered.\n";
+    const auto selected_integrated = selected_discrete == discovery.devices.end()
+        ? std::find_if(discovery.devices.begin(), discovery.devices.end(),
+            [](const inference::DeviceInfo& device) {
+                return device.has_compute_queue && device.integrated_device;
+            })
+        : selected_discrete;
+    if (selected_integrated == discovery.devices.end()) {
+        std::cerr << "No physical integrated or discrete Vulkan GPU was discovered.\n";
         return 2;
     }
 
