@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -30,7 +31,8 @@ double median(std::vector<double> values) {
 
 bool benchmark_workload(
     inference::VulkanMatmulExecutor& gpu,
-    const Workload& workload
+    const Workload& workload,
+    std::span<const float> rhs
 ) {
     const std::size_t lhs_count =
         static_cast<std::size_t>(workload.rows) * workload.reduction;
@@ -39,9 +41,13 @@ bool benchmark_workload(
     const std::size_t output_count =
         static_cast<std::size_t>(workload.rows) * workload.columns;
 
+    if (rhs.size() < rhs_count) {
+        std::cerr << "Resident RHS span is too small for " << workload.name << '\n';
+        return false;
+    }
+
     std::vector<float> lhs(lhs_count);
     std::vector<float> base_lhs(lhs_count);
-    std::vector<float> rhs(rhs_count);
     std::vector<float> cpu_output(output_count);
     std::vector<float> gpu_output(output_count);
 
@@ -49,9 +55,6 @@ bool benchmark_workload(
         lhs[i] = static_cast<float>((i * 13U) % 101U) / 101.0F - 0.5F;
     }
     base_lhs = lhs;
-    for (std::size_t i = 0; i < rhs.size(); ++i) {
-        rhs[i] = static_cast<float>((i * 29U) % 97U) / 97.0F - 0.5F;
-    }
 
     const inference::ConstMatrixViewF32 a{
         lhs.data(), workload.rows, workload.reduction, workload.reduction};
@@ -60,14 +63,7 @@ bool benchmark_workload(
     const inference::MatrixViewF32 cpu_result{
         cpu_output.data(), workload.rows, workload.columns, workload.columns};
 
-    const auto rhs_upload = gpu.upload_rhs(rhs, workload.reduction, workload.columns);
-    if (!rhs_upload.success) {
-        std::cerr << "GPU resident-weight upload failed for " << workload.name
-                  << ": " << rhs_upload.diagnostic << '\n';
-        return false;
-    }
-
-    // Warm both implementations. The fixed RHS remains resident after this upload.
+    // Warm both implementations. The fixed RHS was uploaded once by main().
     inference::matmul_f32_optimized(a, b, cpu_result);
     const auto gpu_warmup = gpu.multiply_with_resident_rhs(
         lhs, gpu_output, workload.rows, workload.reduction, workload.columns);
@@ -90,6 +86,7 @@ bool benchmark_workload(
     gpu_readback_times.reserve(repetitions);
 
     for (std::size_t repeat = 0; repeat < repetitions; ++repeat) {
+        // Emulate changing activations while keeping model weights resident.
         const float scale = 1.0F + static_cast<float>(repeat) * 0.01F;
         for (std::size_t i = 0; i < lhs.size(); ++i) {
             lhs[i] = base_lhs[i] * scale;
@@ -139,8 +136,6 @@ bool benchmark_workload(
               << workload.reduction << ','
               << workload.columns << ','
               << std::fixed << std::setprecision(2)
-              << rhs_upload.allocation_us << ','
-              << rhs_upload.upload_us << ','
               << cpu_median << ','
               << gpu_median << ','
               << median(gpu_activation_upload_times) << ','
@@ -184,6 +179,22 @@ int main() {
         return 1;
     }
 
+    constexpr std::uint32_t weight_reduction = 1024;
+    constexpr std::uint32_t weight_columns = 3584;
+    std::vector<float> resident_rhs(
+        static_cast<std::size_t>(weight_reduction) * weight_columns);
+    for (std::size_t i = 0; i < resident_rhs.size(); ++i) {
+        resident_rhs[i] = static_cast<float>((i * 29U) % 97U) / 97.0F - 0.5F;
+    }
+
+    const auto weight_upload = gpu.upload_rhs(
+        resident_rhs, weight_reduction, weight_columns);
+    if (!weight_upload.success) {
+        std::cerr << "GPU resident-weight upload failed: "
+                  << weight_upload.diagnostic << '\n';
+        return 1;
+    }
+
     inference::CpuBackend cpu;
     const auto cpu_devices = cpu.enumerate_devices();
     std::cout << "# cpu=" << cpu_devices.front().vendor << ' '
@@ -191,19 +202,21 @@ int main() {
               << ", logical_processors=" << cpu_devices.front().logical_processors
               << ", gpu=" << selected_gpu->name
               << ", gpu_type=" << selected_gpu->physical_device_type << '\n';
-    std::cout << "# median of 5 steady-state runs; RHS is uploaded once and retained on the GPU\n";
-    std::cout << "workload,rows,reduction,columns,gpu_rhs_allocation_us,gpu_rhs_upload_us,"
-                 "cpu_median_us,gpu_resident_total_median_us,gpu_activation_upload_median_us,"
-                 "gpu_dispatch_wait_median_us,gpu_readback_median_us,cpu_over_gpu_speedup,"
-                 "max_abs_error\n";
+    std::cout << "# median of 5 steady-state runs; one RHS is uploaded once and reused across both workloads\n";
+    std::cout << "# RHS allocation=" << weight_upload.allocation_us
+              << " us, upload=" << weight_upload.upload_us
+              << " us, total=" << weight_upload.total_us << " us\n";
+    std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_resident_total_median_us,"
+                 "gpu_activation_upload_median_us,gpu_dispatch_wait_median_us,"
+                 "gpu_readback_median_us,cpu_over_gpu_speedup,max_abs_error\n";
 
     const Workload workloads[] = {
-        {"decode_projection", 1, 1024, 3584},
-        {"prefill_projection", 16, 1024, 3584}
+        {"decode_projection", 1, weight_reduction, weight_columns},
+        {"prefill_projection", 16, weight_reduction, weight_columns}
     };
 
     for (const auto& workload : workloads) {
-        if (!benchmark_workload(gpu, workload)) {
+        if (!benchmark_workload(gpu, workload, resident_rhs)) {
             return 1;
         }
     }
