@@ -75,6 +75,9 @@ struct GGUFFile {
     [[nodiscard]] std::optional<double> get_number(std::string_view key) const;
     [[nodiscard]] std::optional<bool> get_boolean(std::string_view key) const;
     [[nodiscard]] std::optional<std::vector<std::uint64_t>> get_unsigned_array(std::string_view key) const;
+    [[nodiscard]] std::optional<std::vector<std::int64_t>> get_signed_array(std::string_view key) const;
+    [[nodiscard]] std::optional<std::vector<double>> get_number_array(std::string_view key) const;
+    [[nodiscard]] std::optional<std::vector<std::string>> get_string_array(std::string_view key) const;
     [[nodiscard]] std::optional<std::vector<bool>> get_boolean_array(std::string_view key) const;
 };
 

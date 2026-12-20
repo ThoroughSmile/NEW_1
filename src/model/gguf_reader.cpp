@@ -262,6 +262,64 @@ std::optional<std::vector<std::uint64_t>> GGUFFile::get_unsigned_array(std::stri
     return result;
 }
 
+
+std::optional<std::vector<std::int64_t>> GGUFFile::get_signed_array(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* values = item ? item->array() : nullptr;
+    if (!values) return std::nullopt;
+
+    std::vector<std::int64_t> result;
+    result.reserve(values->size());
+    for (const auto& value : *values) {
+        if (const auto* number = std::get_if<std::int64_t>(&value)) {
+            result.push_back(*number);
+        } else if (const auto* unsigned_number = std::get_if<std::uint64_t>(&value);
+                   unsigned_number
+                   && *unsigned_number <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            result.push_back(static_cast<std::int64_t>(*unsigned_number));
+        } else {
+            return std::nullopt;
+        }
+    }
+    return result;
+}
+
+std::optional<std::vector<double>> GGUFFile::get_number_array(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* values = item ? item->array() : nullptr;
+    if (!values) return std::nullopt;
+
+    std::vector<double> result;
+    result.reserve(values->size());
+    for (const auto& value : *values) {
+        if (const auto* number = std::get_if<double>(&value)) {
+            result.push_back(*number);
+        } else if (const auto* unsigned_number = std::get_if<std::uint64_t>(&value)) {
+            result.push_back(static_cast<double>(*unsigned_number));
+        } else if (const auto* signed_number = std::get_if<std::int64_t>(&value)) {
+            result.push_back(static_cast<double>(*signed_number));
+        } else {
+            return std::nullopt;
+        }
+    }
+    return result;
+}
+
+std::optional<std::vector<std::string>> GGUFFile::get_string_array(std::string_view key) const {
+    const auto* item = find_metadata(key);
+    const auto* values = item ? item->array() : nullptr;
+    if (!values) return std::nullopt;
+
+    std::vector<std::string> result;
+    result.reserve(values->size());
+    for (const auto& value : *values) {
+        const auto* string_value = std::get_if<std::string>(&value);
+        if (!string_value) return std::nullopt;
+        result.push_back(*string_value);
+    }
+    return result;
+}
+
 std::optional<std::vector<bool>> GGUFFile::get_boolean_array(std::string_view key) const {
     const auto* item = find_metadata(key);
     const auto* values = item ? item->array() : nullptr;

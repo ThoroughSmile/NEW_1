@@ -23,7 +23,9 @@ Completed in the initial parser/inspection milestone:
 Remaining before Gate 1 exits:
 
 - [ ] Run the inspector against the actual Qwen3.5-0.8B Q4_K_M file and confirm every tensor type used by that file is supported.
-- [ ] Decode and validate the tokenizer vocabulary, merges, token scores/types, special token IDs and chat template into a runtime-ready tokenizer object.
+- [x] Decode tokenizer vocabulary/merges, apply Qwen3.5 byte-level BPE and Unicode-aware pre-tokenization, split control/user-defined special tokens, and validate optional BOS/EOS IDs and token types. Unit fixtures cover merges, Unicode, whitespace, contractions, special tokens and malformed UTF-8.
+- [ ] Validate tokenizer output against reference token IDs and special-token behavior using the actual Qwen3.5-0.8B GGUF and a trusted tokenizer reference.
+- [ ] Load and implement the model's embedded chat template for the initial text-only messages API.
 - [ ] Produce a complete, machine-readable manifest covering all model dimensions, tensor names/types/shapes, per-tensor byte sizes and tokenizer metadata.
 - [ ] Validate and run the new in-memory tensor loader against the actual Qwen3.5-0.8B Q4_K_M file.
 - [x] Parse and strictly validate the Qwen3.5-0.8B metadata profile: dimensions, attention geometry, RoPE sections, Gated DeltaNet dimensions and 3-recurrent/1-full-attention schedule.
