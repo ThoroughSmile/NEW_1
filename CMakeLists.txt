@@ -89,6 +89,7 @@ add_library(inference_core
     src/model/dequantize.cpp
     src/model/gguf_model.cpp
     src/model/qwen35_config.cpp
+    src/model/qwen35_model.cpp
     src/model/qwen35_tokenizer.cpp
     src/model/qwen35_tensor_schema.cpp
     src/model/qwen35_weights.cpp
