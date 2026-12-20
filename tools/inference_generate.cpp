@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -55,7 +56,8 @@ int main(int argc, char** argv) {
         if (prompt_tokens.empty()) {
             throw std::runtime_error("Prompt tokenization returned no input tokens.");
         }
-        if (prompt_tokens.size() + max_new_tokens > first_release_context) {
+        if (max_new_tokens > first_release_context
+            || prompt_tokens.size() > first_release_context - max_new_tokens) {
             throw std::length_error("Prompt plus requested generation exceeds the 4096-token first-release context.");
         }
 
@@ -73,7 +75,9 @@ int main(int argc, char** argv) {
             std::cout.write(decoded.data(), static_cast<std::streamsize>(decoded.size()));
             std::cout.flush();
 
-            logits = context.forward_token(next);
+            if (generated + 1U < max_new_tokens) {
+                logits = context.forward_token(next);
+            }
         }
         std::cout << '\\n';
         return 0;

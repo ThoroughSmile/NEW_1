@@ -466,6 +466,9 @@ std::string Qwen35Tokenizer::format_user_prompt(std::string_view prompt) const {
     if (!token_id("<|im_start|>") || !token_id("<|im_end|>")) {
         throw GGUFError("Qwen3.5 chat tokenizer is missing its im_start/im_end control tokens.");
     }
+    if (prompt.size() > std::string{}.max_size() - 64U) {
+        throw std::length_error("Prompt is too large to format.");
+    }
     std::string formatted;
     formatted.reserve(prompt.size() + 64U);
     formatted += "<|im_start|>user\\n";
