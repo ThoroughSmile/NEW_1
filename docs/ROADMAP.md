@@ -12,8 +12,9 @@
 - [x] Runtime CPU feature detection.
 - [x] Portable cache-blocked CPU F32 kernel.
 - [x] Runtime-dispatched AVX2 CPU F32 kernel where supported.
+- [x] Runtime-dispatched AVX2+FMA kernel where supported.
 - [x] Parallel row execution for sufficiently large F32 workloads.
-- [x] Reference-vs-optimized matrix correctness tests.
+- [x] Reference-vs-optimized matrix correctness tests, including tail shapes and empty dimensions.
 - [x] CPU microbenchmark for prefill-like and decode-like shapes.
 - [x] Optional Vulkan SDK detection.
 - [x] Vulkan loader/device/compute-queue/memory-budget discovery.

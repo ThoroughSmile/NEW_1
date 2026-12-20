@@ -27,8 +27,10 @@ void CostModel::record(KernelMeasurement measurement) {
     }
     if (!valid_non_negative(measurement.launch_overhead_us)
         || !valid_non_negative(measurement.input_transfer_us)
-        || !valid_non_negative(measurement.output_transfer_us)) {
-        throw std::invalid_argument("launch and transfer times must be finite and non-negative");
+        || !valid_non_negative(measurement.output_transfer_us)
+        || !valid_non_negative(measurement.synchronization_us)
+        || !valid_non_negative(measurement.merge_us)) {
+        throw std::invalid_argument("launch, transfer, synchronization, and merge times must be finite and non-negative");
     }
 
     for (auto& existing : measurements_) {
@@ -57,8 +59,11 @@ std::optional<LatencyEstimate> CostModel::estimate(
         result.launch_us = measurement.launch_overhead_us;
         result.input_transfer_us = input_is_resident ? 0.0 : measurement.input_transfer_us;
         result.output_transfer_us = output_stays_resident ? 0.0 : measurement.output_transfer_us;
+        result.synchronization_us = measurement.synchronization_us;
+        result.merge_us = measurement.merge_us;
         result.total_us = result.execution_us + result.launch_us
-            + result.input_transfer_us + result.output_transfer_us;
+            + result.input_transfer_us + result.output_transfer_us
+            + result.synchronization_us + result.merge_us;
         return result;
     }
     return std::nullopt;

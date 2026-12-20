@@ -84,6 +84,8 @@ void test_empty_matmul_shapes_are_safe() {
     // A non-empty row count with zero columns must not perform null-pointer arithmetic.
     inference::matmul_f32_reference(
         {lhs, 2, 3, 3}, {no_rhs, 3, 0, 0}, {no_output, 2, 0, 0});
+    inference::matmul_f32_blocked(
+        {lhs, 2, 3, 3}, {no_rhs, 3, 0, 0}, {no_output, 2, 0, 0});
     inference::matmul_f32_optimized(
         {lhs, 2, 3, 3}, {no_rhs, 3, 0, 0}, {no_output, 2, 0, 0});
 
@@ -166,17 +168,19 @@ void test_cost_model_residency_and_exact_matching() {
     request.shape = {1, 1024, 4096, 1};
 
     model.record({request, "cpu:host", 100.0, 125.0, 3.0, 0.0, 0.0});
-    model.record({request, "vulkan:0", 60.0, 75.0, 12.0, 20.0, 15.0});
+    // GPU profile: execution 60, launch 12, transfers 20+15,
+    // synchronization 4, and cooperative merge 6 microseconds.
+    model.record({request, "vulkan:0", 60.0, 75.0, 12.0, 20.0, 15.0, 4.0, 6.0});
 
     const auto resident = model.estimate(request, "vulkan:0", true, true);
     require(resident.has_value(), "exact GPU profile found");
-    require(std::fabs(resident->total_us - 72.0) < 1e-9,
-            "resident estimate excludes transfer times");
+    require(std::fabs(resident->total_us - 82.0) < 1e-9,
+            "resident estimate includes synchronization and merge but excludes transfers");
 
     const auto transferred = model.estimate(request, "vulkan:0", false, false);
     require(transferred.has_value(), "GPU profile with transfers found");
-    require(std::fabs(transferred->total_us - 107.0) < 1e-9,
-            "non-resident estimate includes measured transfers");
+    require(std::fabs(transferred->total_us - 117.0) < 1e-9,
+            "non-resident estimate includes measured transfers, synchronization, and merge");
 
     auto unknown_shape = request;
     unknown_shape.shape.rows = 2;
@@ -194,6 +198,14 @@ void test_cost_model_rejects_invalid_measurements() {
         threw = true;
     }
     require(threw, "zero median execution time must be rejected");
+
+    threw = false;
+    try {
+        model.record({request, "cpu:host", 5.0, 6.0, 0.0, 0.0, 0.0, -1.0, 0.0});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "negative synchronization time must be rejected");
 }
 
 } // namespace

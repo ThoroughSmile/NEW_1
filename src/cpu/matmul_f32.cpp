@@ -52,6 +52,9 @@ void matmul_f32_reference(
 ) {
     validate_matmul_f32(lhs, rhs, output);
     clear_output(output);
+    if (output.rows == 0 || output.columns == 0) {
+        return;
+    }
 
     for (std::size_t row = 0; row < output.rows; ++row) {
         for (std::size_t inner = 0; inner < lhs.columns; ++inner) {
@@ -73,6 +76,9 @@ void matmul_f32_blocked(
 ) {
     validate_matmul_f32(lhs, rhs, output);
     clear_output(output);
+    if (output.rows == 0 || output.columns == 0) {
+        return;
+    }
 
     constexpr std::size_t block_rows = 16;
     constexpr std::size_t block_reduction = 64;
