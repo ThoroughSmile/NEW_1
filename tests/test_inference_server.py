@@ -130,6 +130,38 @@ class InferenceServerTests(unittest.TestCase):
             status, _, body = self.request("POST", "/v1/chat/completions", payload)
             self.assertEqual(status, 400, body.decode("utf-8"))
 
+
+    def test_daemon_bridge_subprocess_protocol(self) -> None:
+        import sys
+
+        fake_daemon = pathlib.Path(__file__).with_name("fake_inference_daemon.py")
+        bridge = server_module.DaemonBridge([sys.executable, str(fake_daemon)])
+        try:
+            result = bridge.request(
+                [{"role": "user", "content": "protocol test"}],
+                max_tokens=6,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=0,
+                seed=77,
+            )
+            self.assertEqual(result["content"], "fake response")
+            self.assertEqual(result["finish_reason"], "stop")
+            self.assertEqual(result["completion_tokens"], 2)
+            self.assertEqual(result["prompt_tokens"], 5)
+            second = bridge.request(
+                [{"role": "user", "content": "second request"}],
+                max_tokens=3,
+                temperature=0.5,
+                top_p=0.9,
+                top_k=10,
+                seed=78,
+            )
+            self.assertEqual(second["content"], "fake response")
+        finally:
+            bridge._process.terminate()
+            bridge._process.wait(timeout=5)
+
     def test_unknown_paths(self) -> None:
         status, _, _ = self.request("GET", "/missing")
         self.assertEqual(status, 404)
