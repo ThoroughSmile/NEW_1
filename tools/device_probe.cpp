@@ -93,8 +93,16 @@ bool run_vulkan_matmul_diagnostic(const inference::VulkanDiscoveryResult& report
               << "  buffers: " << (result.timings.buffers_reallocated ? "allocated/grown" : "reused") << "\n"
               << "  allocation: " << result.timings.allocation_us << " us\n"
               << "  upload/staging: " << result.timings.upload_us << " us\n"
-              << "  dispatch + fence wait: " << result.timings.dispatch_wait_us << " us\n"
-              << "  readback: " << result.timings.readback_us << " us\n"
+              << "  dispatch + fence wait: " << result.timings.dispatch_wait_us << " us\n";
+    if (result.timings.gpu_timing_valid) {
+        std::cout << "  device execution (timestamp): "
+                  << result.timings.device_execution_us << " us\n";
+    } else if (result.timings.gpu_timestamps_available) {
+        std::cout << "  device execution (timestamp): unavailable (query result invalid)\n";
+    } else {
+        std::cout << "  device execution (timestamp): unsupported by selected queue\n";
+    }
+    std::cout << "  readback: " << result.timings.readback_us << " us\n"
               << "  total: " << result.timings.total_us << " us\n";
     return true;
 }

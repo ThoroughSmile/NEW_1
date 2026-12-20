@@ -77,11 +77,16 @@ bool benchmark_workload(
     std::vector<double> cpu_times;
     std::vector<double> gpu_total_times;
     std::vector<double> gpu_dispatch_times;
+    std::vector<double> gpu_device_execution_times;
     std::vector<double> gpu_activation_upload_times;
+    bool gpu_timestamps_supported = false;
+    bool gpu_timestamp_support_initialized = false;
+    bool gpu_device_timing_valid = true;
     std::vector<double> gpu_readback_times;
     cpu_times.reserve(repetitions);
     gpu_total_times.reserve(repetitions);
     gpu_dispatch_times.reserve(repetitions);
+    gpu_device_execution_times.reserve(repetitions);
     gpu_activation_upload_times.reserve(repetitions);
     gpu_readback_times.reserve(repetitions);
 
@@ -108,6 +113,18 @@ bool benchmark_workload(
         }
         gpu_total_times.push_back(gpu_result.timings.total_us);
         gpu_dispatch_times.push_back(gpu_result.timings.dispatch_wait_us);
+        if (!gpu_timestamp_support_initialized) {
+            gpu_timestamps_supported = gpu_result.timings.gpu_timestamps_available;
+            gpu_timestamp_support_initialized = true;
+        } else if (gpu_timestamps_supported != gpu_result.timings.gpu_timestamps_available) {
+            std::cerr << "GPU timestamp support changed during a single benchmark workload.\n";
+            return false;
+        }
+        if (gpu_result.timings.gpu_timing_valid) {
+            gpu_device_execution_times.push_back(gpu_result.timings.device_execution_us);
+        } else {
+            gpu_device_timing_valid = false;
+        }
         gpu_activation_upload_times.push_back(gpu_result.timings.upload_us);
         gpu_readback_times.push_back(gpu_result.timings.readback_us);
         if (gpu_result.timings.buffers_reallocated) {
@@ -130,6 +147,13 @@ bool benchmark_workload(
     const double cpu_median = median(cpu_times);
     const double gpu_median = median(gpu_total_times);
     const double speedup = gpu_median > 0.0 ? cpu_median / gpu_median : 0.0;
+    const bool device_timing_valid = gpu_timestamps_supported
+        && gpu_device_timing_valid
+        && gpu_device_execution_times.size() == repetitions;
+    const double device_execution_median = device_timing_valid
+        ? median(gpu_device_execution_times) : 0.0;
+    const char* timestamp_status = !gpu_timestamps_supported
+        ? "unsupported" : (device_timing_valid ? "valid" : "unavailable");
 
     std::cout << workload.name << ','
               << workload.rows << ','
@@ -140,6 +164,8 @@ bool benchmark_workload(
               << gpu_median << ','
               << median(gpu_activation_upload_times) << ','
               << median(gpu_dispatch_times) << ','
+              << device_execution_median << ','
+              << timestamp_status << ','
               << median(gpu_readback_times) << ','
               << speedup << ','
               << max_absolute_error << '\n';
@@ -208,6 +234,7 @@ int main() {
               << " us, total=" << weight_upload.total_us << " us\n";
     std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_resident_total_median_us,"
                  "gpu_activation_upload_median_us,gpu_dispatch_wait_median_us,"
+                 "gpu_device_execution_median_us,gpu_timestamp_status,"
                  "gpu_readback_median_us,cpu_over_gpu_speedup,max_abs_error\n";
 
     const Workload workloads[] = {
