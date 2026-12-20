@@ -64,7 +64,7 @@ bool benchmark_workload(
     const inference::MatrixViewF32 cpu_result{
         cpu_output.data(), workload.rows, workload.columns, workload.columns};
 
-    // Warm both implementations. The fixed RHS was uploaded once by main().
+    // Warm both implementations. The pooled RHS was uploaded once by main().
     inference::matmul_f32_optimized(a, b, cpu_result);
     const auto warmup_upload = gpu.upload_lhs(lhs, workload.rows, workload.reduction);
     if (!warmup_upload.success) {
@@ -255,7 +255,7 @@ int main() {
               << ", gpu=" << selected_gpu->name
               << ", gpu_type=" << selected_gpu->physical_device_type << '\n';
     std::cout << "# median of 5 steady-state runs; one pooled weight tensor is uploaded once and reused across both workloads\n";
-    std::cout << "# RHS allocation=" << weight_upload.allocation_us
+    std::cout << "# pooled weight allocation=" << weight_upload.allocation_us
               << " us, upload=" << weight_upload.upload_us
               << " us, total=" << weight_upload.total_us << " us\n";
     std::cout << "workload,rows,reduction,columns,cpu_median_us,gpu_pooled_weight_total_median_us,"
