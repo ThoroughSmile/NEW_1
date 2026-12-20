@@ -53,7 +53,7 @@ For a repeatable Windows x64 Release build, test and package in one step, run:
 .\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.3
 ```
 
-The script creates an isolated `.package-venv`, installs PyInstaller if needed, configures the Visual Studio x64 generator with Vulkan disabled, runs the full CTest suite, then verifies the extracted package and ZIP. It requires Windows x64, Visual Studio C++ x64 build tools, CMake 3.24+, and Python 3.10+. The output is written to `dist-windows\` by default.
+The script creates an isolated `.package-venv`, installs PyInstaller if needed, configures the Visual Studio x64 generator with Vulkan disabled, runs the full CTest suite, then verifies the extracted package and ZIP. It requires Windows x64, Visual Studio C++ x64 build tools, CMake 3.24+, and Python 3.10+. The output is written to `dist-windows\` by default. The package advertises a 32,768-token configurable context ceiling (4,096-token default); the GGUF model metadata advertises 262,144 tokens, but the first CPU release bounds full-attention cache allocation.
 
 ## Release validation still required
 
