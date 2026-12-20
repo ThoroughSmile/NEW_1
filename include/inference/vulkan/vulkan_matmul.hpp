@@ -47,6 +47,20 @@ public:
     [[nodiscard]] bool initialize(const std::string& device_id, std::string& diagnostic);
     [[nodiscard]] bool ready() const noexcept;
 
+    // Begin a device-resident activation chain with a row-major MxK matrix.
+    [[nodiscard]] VulkanBufferUploadResult upload_lhs(
+        std::span<const float> lhs,
+        std::uint32_t rows,
+        std::uint32_t columns
+    );
+
+    // Multiply the current device-resident activation by the resident KxN RHS.
+    // The result stays on the GPU and becomes the activation for the next operation.
+    [[nodiscard]] VulkanMatmulResult multiply_resident(std::uint32_t columns);
+
+    // Copy the current device-resident activation to host memory.
+    [[nodiscard]] VulkanMatmulResult download_lhs(std::span<float> output);
+
     // Upload a fixed RHS matrix (typically model weights) once.
     [[nodiscard]] VulkanBufferUploadResult upload_rhs(
         std::span<const float> rhs,

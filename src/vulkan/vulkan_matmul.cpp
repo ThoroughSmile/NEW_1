@@ -48,6 +48,10 @@ struct VulkanMatmulExecutor::Impl {
     bool resident_rhs_valid{false};
     std::uint32_t resident_rhs_reduction{0};
     std::uint32_t resident_rhs_columns{0};
+    bool resident_lhs_valid{false};
+    bool resident_lhs_shader_written{false};
+    std::uint32_t resident_lhs_rows{0};
+    std::uint32_t resident_lhs_columns{0};
 
     struct Buffer {
         VkBuffer handle{VK_NULL_HANDLE};
@@ -119,6 +123,10 @@ struct VulkanMatmulExecutor::Impl {
         resident_rhs_valid = false;
         resident_rhs_reduction = 0;
         resident_rhs_columns = 0;
+        resident_lhs_valid = false;
+        resident_lhs_shader_written = false;
+        resident_lhs_rows = 0;
+        resident_lhs_columns = 0;
         initialized = false;
     }
 
@@ -530,6 +538,21 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &host_barrier, 0, nullptr);
 
+                VkBufferMemoryBarrier destination_barrier{};
+                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                destination_barrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.buffer = device_b.handle;
+                destination_barrier.offset = 0;
+                destination_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
+
                 VkBufferCopy copy{0, 0, rhs_bytes};
                 vkCmdCopyBuffer(command, staging_b.handle, device_b.handle, 1, &copy);
             });
@@ -546,6 +569,393 @@ struct VulkanMatmulExecutor::Impl {
             return result;
         } catch (const std::exception& error) {
             result.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.diagnostic = error.what();
+            cleanup();
+            return result;
+        }
+    }
+
+
+    VulkanBufferUploadResult upload_lhs(
+        std::span<const float> lhs,
+        std::uint32_t rows,
+        std::uint32_t columns
+    ) {
+        VulkanBufferUploadResult result;
+        if (!initialized) {
+            result.diagnostic = "Vulkan executor is not initialized.";
+            return result;
+        }
+        if (rows == 0 || columns == 0) {
+            result.diagnostic = "Resident activation dimensions must be non-zero.";
+            return result;
+        }
+
+        const auto max_size = std::numeric_limits<std::size_t>::max();
+        if (static_cast<std::size_t>(rows) > max_size / columns) {
+            result.diagnostic = "Resident activation element count overflows size_t.";
+            return result;
+        }
+        const std::size_t lhs_count = static_cast<std::size_t>(rows) * columns;
+        if (lhs.size() < lhs_count) {
+            result.diagnostic = "Activation span is smaller than the requested matrix shape.";
+            return result;
+        }
+        if (lhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
+            result.diagnostic = "Resident activation byte size overflows VkDeviceSize.";
+            return result;
+        }
+
+        const VkDeviceSize lhs_bytes = static_cast<VkDeviceSize>(lhs_count * sizeof(float));
+        if (lhs_bytes > max_storage_buffer_range) {
+            result.diagnostic = "Resident activation exceeds this Vulkan device's maxStorageBufferRange.";
+            return result;
+        }
+
+        const auto start_total = std::chrono::steady_clock::now();
+        try {
+            resident_lhs_valid = false;
+            const auto start_allocation = std::chrono::steady_clock::now();
+            const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+            bool reallocated = false;
+            reallocated |= ensure_buffer(device_a, lhs_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            reallocated |= ensure_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                host_visible, host_preferred);
+            result.buffers_reallocated = reallocated;
+            result.allocation_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_allocation).count();
+
+            const auto start_upload = std::chrono::steady_clock::now();
+            map_and_write(staging_a, lhs.data(), lhs_bytes);
+            submit([&](VkCommandBuffer command) {
+                VkBufferMemoryBarrier host_barrier{};
+                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+                host_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.buffer = staging_a.handle;
+                host_barrier.offset = 0;
+                host_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
+
+                VkBufferMemoryBarrier destination_barrier{};
+                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                destination_barrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.buffer = device_a.handle;
+                destination_barrier.offset = 0;
+                destination_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
+
+                VkBufferCopy copy{0, 0, lhs_bytes};
+                vkCmdCopyBuffer(command, staging_a.handle, device_a.handle, 1, &copy);
+            });
+            result.upload_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_upload).count();
+
+            resident_lhs_rows = rows;
+            resident_lhs_columns = columns;
+            resident_lhs_shader_written = false;
+            resident_lhs_valid = true;
+            result.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.success = true;
+            result.diagnostic = "Activation uploaded and retained in Vulkan device memory.";
+            return result;
+        } catch (const std::exception& error) {
+            result.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.diagnostic = error.what();
+            cleanup();
+            return result;
+        }
+    }
+
+    VulkanMatmulResult multiply_resident(std::uint32_t columns) {
+        VulkanMatmulResult result;
+        if (!initialized) {
+            result.diagnostic = "Vulkan executor is not initialized.";
+            return result;
+        }
+        if (!resident_lhs_valid) {
+            result.diagnostic = "No device-resident activation is available.";
+            return result;
+        }
+        if (!resident_rhs_valid) {
+            result.diagnostic = "No resident RHS weights are available.";
+            return result;
+        }
+        if (columns == 0 || resident_lhs_rows == 0 || resident_lhs_columns == 0
+            || resident_lhs_columns != resident_rhs_reduction
+            || columns != resident_rhs_columns) {
+            result.diagnostic =
+                "Resident activation and RHS dimensions do not match the requested output.";
+            return result;
+        }
+
+        const auto max_size = std::numeric_limits<std::size_t>::max();
+        const auto rows = resident_lhs_rows;
+        const auto reduction = resident_lhs_columns;
+        if (static_cast<std::size_t>(rows) > max_size / reduction
+            || static_cast<std::size_t>(reduction) > max_size / columns
+            || static_cast<std::size_t>(rows) > max_size / columns) {
+            result.diagnostic = "Resident matrix element count overflows size_t.";
+            return result;
+        }
+
+        const std::size_t lhs_count = static_cast<std::size_t>(rows) * reduction;
+        const std::size_t rhs_count = static_cast<std::size_t>(reduction) * columns;
+        const std::size_t output_count = static_cast<std::size_t>(rows) * columns;
+        if (lhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)
+            || rhs_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)
+            || output_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
+            result.diagnostic = "Resident matrix byte size overflows VkDeviceSize.";
+            return result;
+        }
+
+        const VkDeviceSize lhs_bytes = static_cast<VkDeviceSize>(lhs_count * sizeof(float));
+        const VkDeviceSize rhs_bytes = static_cast<VkDeviceSize>(rhs_count * sizeof(float));
+        const VkDeviceSize output_bytes = static_cast<VkDeviceSize>(output_count * sizeof(float));
+        if (lhs_bytes > max_storage_buffer_range || rhs_bytes > max_storage_buffer_range
+            || output_bytes > max_storage_buffer_range) {
+            result.diagnostic = "Resident matrix exceeds this Vulkan device's maxStorageBufferRange.";
+            return result;
+        }
+
+        const auto dispatch_x = (static_cast<std::uint64_t>(columns) + 7ULL) / 8ULL;
+        const auto dispatch_y = (static_cast<std::uint64_t>(rows) + 7ULL) / 8ULL;
+        if (dispatch_x > properties.limits.maxComputeWorkGroupCount[0]
+            || dispatch_y > properties.limits.maxComputeWorkGroupCount[1]) {
+            result.diagnostic = "Resident matrix exceeds this Vulkan device's compute dispatch limits.";
+            return result;
+        }
+
+        const auto start_total = std::chrono::steady_clock::now();
+        try {
+            const auto start_allocation = std::chrono::steady_clock::now();
+            const bool reallocated = ensure_buffer(device_c, output_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            result.timings.buffers_reallocated = reallocated;
+            result.timings.allocation_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_allocation).count();
+
+            VkDescriptorBufferInfo buffer_infos[3]{};
+            buffer_infos[0] = {device_a.handle, 0, lhs_bytes};
+            buffer_infos[1] = {device_b.handle, 0, rhs_bytes};
+            buffer_infos[2] = {device_c.handle, 0, output_bytes};
+
+            VkWriteDescriptorSet writes[3]{};
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = descriptor_set;
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo = &buffer_infos[i];
+            }
+            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+
+            const auto start_compute = std::chrono::steady_clock::now();
+            submit([&](VkCommandBuffer command) {
+                VkBufferMemoryBarrier activation_barrier{};
+                activation_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                activation_barrier.srcAccessMask = resident_lhs_shader_written
+                    ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+                activation_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                activation_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                activation_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                activation_barrier.buffer = device_a.handle;
+                activation_barrier.offset = 0;
+                activation_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    resident_lhs_shader_written
+                        ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 0, nullptr, 1, &activation_barrier, 0, nullptr);
+
+                VkBufferMemoryBarrier rhs_barrier{};
+                rhs_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                rhs_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                rhs_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                rhs_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                rhs_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                rhs_barrier.buffer = device_b.handle;
+                rhs_barrier.offset = 0;
+                rhs_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 0, nullptr, 1, &rhs_barrier, 0, nullptr);
+
+                VkBufferMemoryBarrier output_barrier{};
+                output_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                output_barrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                output_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                output_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                output_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                output_barrier.buffer = device_c.handle;
+                output_barrier.offset = 0;
+                output_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 0, nullptr, 1, &output_barrier, 0, nullptr);
+
+                vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeline_layout, 0, 1, &descriptor_set, 0, nullptr);
+
+                const std::uint32_t shape[3] = {rows, reduction, columns};
+                vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                    0, sizeof(shape), shape);
+                vkCmdDispatch(command,
+                    static_cast<std::uint32_t>(dispatch_x),
+                    static_cast<std::uint32_t>(dispatch_y), 1);
+            });
+            result.timings.dispatch_wait_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_compute).count();
+
+            std::swap(device_a, device_c);
+            resident_lhs_columns = columns;
+            resident_lhs_shader_written = true;
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.success = true;
+            result.diagnostic = "Resident Vulkan matrix operation completed without host transfer.";
+            return result;
+        } catch (const std::exception& error) {
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.diagnostic = error.what();
+            cleanup();
+            return result;
+        }
+    }
+
+    VulkanMatmulResult download_lhs(std::span<float> output) {
+        VulkanMatmulResult result;
+        if (!initialized) {
+            result.diagnostic = "Vulkan executor is not initialized.";
+            return result;
+        }
+        if (!resident_lhs_valid) {
+            result.diagnostic = "No device-resident activation is available.";
+            return result;
+        }
+
+        const auto max_size = std::numeric_limits<std::size_t>::max();
+        if (resident_lhs_rows == 0 || resident_lhs_columns == 0
+            || static_cast<std::size_t>(resident_lhs_rows) > max_size / resident_lhs_columns) {
+            result.diagnostic = "Resident activation shape is invalid or overflows size_t.";
+            return result;
+        }
+        const std::size_t element_count =
+            static_cast<std::size_t>(resident_lhs_rows) * resident_lhs_columns;
+        if (output.size() < element_count) {
+            result.diagnostic = "Output span is smaller than the resident activation.";
+            return result;
+        }
+        if (element_count > std::numeric_limits<VkDeviceSize>::max() / sizeof(float)) {
+            result.diagnostic = "Resident activation byte size overflows VkDeviceSize.";
+            return result;
+        }
+
+        const VkDeviceSize byte_count = static_cast<VkDeviceSize>(element_count * sizeof(float));
+        const auto start_total = std::chrono::steady_clock::now();
+        try {
+            const auto start_allocation = std::chrono::steady_clock::now();
+            const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            result.timings.buffers_reallocated = ensure_buffer(
+                staging_c, byte_count, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                host_visible, host_preferred);
+            result.timings.allocation_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_allocation).count();
+
+            const auto start_readback = std::chrono::steady_clock::now();
+            submit([&](VkCommandBuffer command) {
+                VkBufferMemoryBarrier activation_barrier{};
+                activation_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                activation_barrier.srcAccessMask = resident_lhs_shader_written
+                    ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+                activation_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                activation_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                activation_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                activation_barrier.buffer = device_a.handle;
+                activation_barrier.offset = 0;
+                activation_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    resident_lhs_shader_written
+                        ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &activation_barrier, 0, nullptr);
+
+                VkBufferMemoryBarrier staging_reuse_barrier{};
+                staging_reuse_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                staging_reuse_barrier.srcAccessMask = VK_ACCESS_HOST_READ_BIT;
+                staging_reuse_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                staging_reuse_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                staging_reuse_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                staging_reuse_barrier.buffer = staging_c.handle;
+                staging_reuse_barrier.offset = 0;
+                staging_reuse_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &staging_reuse_barrier, 0, nullptr);
+
+                VkBufferCopy copy{0, 0, byte_count};
+                vkCmdCopyBuffer(command, device_a.handle, staging_c.handle, 1, &copy);
+
+                VkBufferMemoryBarrier host_barrier{};
+                host_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                host_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                host_barrier.buffer = staging_c.handle;
+                host_barrier.offset = 0;
+                host_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    0, 0, nullptr, 1, &host_barrier, 0, nullptr);
+            });
+            map_and_read(staging_c, output.data(), byte_count);
+            result.timings.readback_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_readback).count();
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start_total).count();
+            result.success = true;
+            result.diagnostic = "Final resident activation copied to host memory.";
+            return result;
+        } catch (const std::exception& error) {
+            result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.diagnostic = error.what();
             cleanup();
@@ -615,6 +1025,7 @@ struct VulkanMatmulExecutor::Impl {
 
         const auto start_total = std::chrono::steady_clock::now();
         try {
+            resident_lhs_valid = false;
             const auto start_allocation = std::chrono::steady_clock::now();
             const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
             const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
@@ -622,10 +1033,14 @@ struct VulkanMatmulExecutor::Impl {
 
             bool reallocated = false;
             reallocated |= ensure_buffer(device_a, lhs_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             reallocated |= ensure_buffer(device_c, output_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             reallocated |= ensure_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 host_visible, host_preferred);
@@ -669,6 +1084,21 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 1, &host_barrier, 0, nullptr);
 
+                VkBufferMemoryBarrier destination_barrier{};
+                destination_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                destination_barrier.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                destination_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                destination_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                destination_barrier.buffer = device_a.handle;
+                destination_barrier.offset = 0;
+                destination_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &destination_barrier, 0, nullptr);
+
                 VkBufferCopy copy{0, 0, lhs_bytes};
                 vkCmdCopyBuffer(command, staging_a.handle, device_a.handle, 1, &copy);
             });
@@ -693,6 +1123,21 @@ struct VulkanMatmulExecutor::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, 0, nullptr, 2, input_barriers, 0, nullptr);
+
+                VkBufferMemoryBarrier output_dependency{};
+                output_dependency.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                output_dependency.srcAccessMask =
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                output_dependency.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                output_dependency.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                output_dependency.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                output_dependency.buffer = device_c.handle;
+                output_dependency.offset = 0;
+                output_dependency.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 0, nullptr, 1, &output_dependency, 0, nullptr);
 
                 vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -724,6 +1169,20 @@ struct VulkanMatmulExecutor::Impl {
 
             const auto start_readback = std::chrono::steady_clock::now();
             submit([&](VkCommandBuffer command) {
+                VkBufferMemoryBarrier staging_reuse_barrier{};
+                staging_reuse_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                staging_reuse_barrier.srcAccessMask = VK_ACCESS_HOST_READ_BIT;
+                staging_reuse_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                staging_reuse_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                staging_reuse_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                staging_reuse_barrier.buffer = staging_c.handle;
+                staging_reuse_barrier.offset = 0;
+                staging_reuse_barrier.size = VK_WHOLE_SIZE;
+                vkCmdPipelineBarrier(command,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 1, &staging_reuse_barrier, 0, nullptr);
+
                 VkBufferCopy copy{0, 0, output_bytes};
                 vkCmdCopyBuffer(command, device_c.handle, staging_c.handle, 1, &copy);
 
@@ -788,6 +1247,26 @@ struct VulkanMatmulExecutor::Impl {
     }
 
 #else
+    VulkanBufferUploadResult upload_lhs(
+        std::span<const float>, std::uint32_t, std::uint32_t
+    ) {
+        VulkanBufferUploadResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
+    VulkanMatmulResult multiply_resident(std::uint32_t) {
+        VulkanMatmulResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
+    VulkanMatmulResult download_lhs(std::span<float>) {
+        VulkanMatmulResult result;
+        result.diagnostic = "Vulkan F32 shader execution is not included in this build.";
+        return result;
+    }
+
     bool initialize(const std::string&, std::string& diagnostic) {
         diagnostic = "Vulkan F32 shader execution is not included in this build.";
         return false;
@@ -832,6 +1311,22 @@ bool VulkanMatmulExecutor::initialize(const std::string& device_id, std::string&
 
 bool VulkanMatmulExecutor::ready() const noexcept {
     return impl_ && impl_->initialized;
+}
+
+VulkanBufferUploadResult VulkanMatmulExecutor::upload_lhs(
+    std::span<const float> lhs,
+    std::uint32_t rows,
+    std::uint32_t columns
+) {
+    return impl_->upload_lhs(lhs, rows, columns);
+}
+
+VulkanMatmulResult VulkanMatmulExecutor::multiply_resident(std::uint32_t columns) {
+    return impl_->multiply_resident(columns);
+}
+
+VulkanMatmulResult VulkanMatmulExecutor::download_lhs(std::span<float> output) {
+    return impl_->download_lhs(output);
 }
 
 VulkanBufferUploadResult VulkanMatmulExecutor::upload_rhs(

@@ -258,6 +258,75 @@ void test_vulkan_matmul_when_available() {
         lhs, actual, rows, reduction + 1U, columns);
     require(!mismatched_resident.success,
             "resident RHS rejects an incompatible reduction dimension");
+
+    // Chain two projections without reading the intermediate activation back.
+    const auto missing_activation = executor.multiply_resident(columns);
+    require(!missing_activation.success,
+            "resident multiply rejects a missing initial activation");
+
+    constexpr std::uint32_t chained_columns = 4;
+    std::vector<float> second_rhs(columns * chained_columns);
+    std::vector<float> intermediate(rows * columns);
+    std::vector<float> chained_expected(rows * chained_columns);
+    std::vector<float> chained_actual(rows * chained_columns);
+    for (std::size_t i = 0; i < second_rhs.size(); ++i) {
+        second_rhs[i] = static_cast<float>((i * 7U) % 19U) / 11.0F - 0.4F;
+    }
+
+    inference::matmul_f32_reference(
+        {lhs.data(), rows, reduction, reduction},
+        {rhs.data(), reduction, columns, columns},
+        {intermediate.data(), rows, columns, columns});
+    inference::matmul_f32_reference(
+        {intermediate.data(), rows, columns, columns},
+        {second_rhs.data(), columns, chained_columns, chained_columns},
+        {chained_expected.data(), rows, chained_columns, chained_columns});
+
+    const auto activation_upload = executor.upload_lhs(lhs, rows, reduction);
+    require(activation_upload.success,
+            "initial resident activation upload: " + activation_upload.diagnostic);
+    std::vector<float> incompatible_rhs((reduction - 1U) * columns, 0.25F);
+    const auto incompatible_weights = executor.upload_rhs(
+        incompatible_rhs, reduction - 1U, columns);
+    require(incompatible_weights.success,
+            "incompatible test weights upload: " + incompatible_weights.diagnostic);
+    const auto incompatible_chain_step = executor.multiply_resident(columns);
+    require(!incompatible_chain_step.success,
+            "resident multiply rejects mismatched activation and weight dimensions");
+
+    const auto first_chain_weights = executor.upload_rhs(rhs, reduction, columns);
+    require(first_chain_weights.success,
+            "first chain weight upload: " + first_chain_weights.diagnostic);
+    const auto first_chain_step = executor.multiply_resident(columns);
+    require(first_chain_step.success,
+            "first device-resident chain operation: " + first_chain_step.diagnostic);
+    require(first_chain_step.timings.readback_us == 0.0,
+            "device-resident operation does not read its output back");
+    require(first_chain_step.timings.upload_us == 0.0,
+            "device-resident operation does not upload its input");
+
+    const auto second_chain_weights = executor.upload_rhs(
+        second_rhs, columns, chained_columns);
+    require(second_chain_weights.success,
+            "second chain weight upload: " + second_chain_weights.diagnostic);
+    const auto second_chain_step = executor.multiply_resident(chained_columns);
+    require(second_chain_step.success,
+            "second device-resident chain operation: " + second_chain_step.diagnostic);
+    require(second_chain_step.timings.readback_us == 0.0,
+            "second device-resident operation does not read its output back");
+
+    const auto chain_readback = executor.download_lhs(chained_actual);
+    require(chain_readback.success,
+            "final chain activation download: " + chain_readback.diagnostic);
+    for (std::size_t i = 0; i < chained_actual.size(); ++i) {
+        require(std::fabs(chained_actual[i] - chained_expected[i]) < 1e-4F,
+                "two-operation GPU-resident chain matches CPU reference");
+    }
+
+    std::vector<float> undersized_output(chained_actual.size() - 1);
+    const auto undersized_readback = executor.download_lhs(undersized_output);
+    require(!undersized_readback.success,
+            "resident activation readback rejects undersized output spans");
 }
 
 void test_feature_unknown_is_not_reported_as_unsupported() {
