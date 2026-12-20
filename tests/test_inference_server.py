@@ -149,6 +149,7 @@ class InferenceServerTests(unittest.TestCase):
         fake_daemon = pathlib.Path(__file__).with_name("fake_inference_daemon.py")
         bridge = server_module.DaemonBridge([sys.executable, str(fake_daemon)])
         try:
+            chunks: list[str] = []
             result = bridge.request(
                 [{"role": "user", "content": "protocol test"}],
                 max_tokens=6,
@@ -156,10 +157,12 @@ class InferenceServerTests(unittest.TestCase):
                 top_p=1.0,
                 top_k=0,
                 seed=77,
+                on_chunk=chunks.append,
             )
-            self.assertEqual(result["content"], "fake response")
+            self.assertEqual(result["content"], "fake responseé")
+            self.assertEqual(chunks, ["fake response", "é"])
             self.assertEqual(result["finish_reason"], "stop")
-            self.assertEqual(result["completion_tokens"], 2)
+            self.assertEqual(result["completion_tokens"], 3)
             self.assertEqual(result["prompt_tokens"], 5)
             second = bridge.request(
                 [{"role": "user", "content": "second request"}],
@@ -169,7 +172,27 @@ class InferenceServerTests(unittest.TestCase):
                 top_k=10,
                 seed=78,
             )
-            self.assertEqual(second["content"], "fake response")
+            self.assertEqual(second["content"], "fake responseé")
+
+            with self.assertRaisesRegex(RuntimeError, "callback failed"):
+                bridge.request(
+                    [{"role": "user", "content": "callback failure"}],
+                    max_tokens=3,
+                    temperature=0.5,
+                    top_p=0.9,
+                    top_k=10,
+                    seed=79,
+                    on_chunk=lambda _piece: (_ for _ in ()).throw(RuntimeError("callback failed")),
+                )
+            third = bridge.request(
+                [{"role": "user", "content": "after callback failure"}],
+                max_tokens=3,
+                temperature=0.5,
+                top_p=0.9,
+                top_k=10,
+                seed=80,
+            )
+            self.assertEqual(third["content"], "fake responseé")
         finally:
             bridge._process.terminate()
             bridge._process.wait(timeout=5)
