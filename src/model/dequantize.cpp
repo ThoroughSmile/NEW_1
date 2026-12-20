@@ -220,9 +220,7 @@ void dequantize_simple(std::uint32_t type, std::span<const std::byte> encoded,
             for (std::size_t i = 0; i < 32; ++i) {
                 const auto q = u8(input, low_offset + i % 16);
                 const auto nibble = i < 16 ? (q & 15U) : (q >> 4U);
-                const auto high_bit_index = i < 16 ? i : i - 16 + 12;
-                const auto high = (u8(input, high_offset + high_bit_index / 8)
-                    >> (high_bit_index % 8)) & 1U;
+                const auto high = (u8(input, high_offset + i / 8) >> (i % 8)) & 1U;
                 const auto quant = static_cast<unsigned>(nibble | (high << 4U));
                 dst[i] = d * static_cast<float>(quant) + m
                     - (with_min ? 0.0F : d * 16.0F);

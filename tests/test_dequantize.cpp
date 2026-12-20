@@ -65,30 +65,26 @@ void test_q4_and_q5_32_element_blocks() {
 
     auto q5_0 = bytes(22);
     put_u16(q5_0, 0, 0x3c00);
-    q5_0[2] = std::byte{0xff};
-    q5_0[3] = std::byte{0xff};
+    q5_0[4] = std::byte{0x01};
     for (std::size_t i = 0; i < 16; ++i) q5_0[6 + i] = std::byte{0x10};
     inference::dequantize_ggml_to_f32(6, q5_0, output);
     for (std::size_t i = 0; i < 16; ++i)
-        require(output[i] == 0.0F, "Q5_0 lower fifth-bit plane");
-    for (std::size_t i = 16; i < 20; ++i)
-        require(output[i] == 1.0F, "Q5_0 high plane uses bits 12 through 15");
-    for (std::size_t i = 20; i < 32; ++i)
-        require(output[i] == -15.0F, "Q5_0 high plane uses bits 16 through 27");
+        require(output[i] == -16.0F, "Q5_0 lower fifth-bit plane");
+    require(output[16] == 1.0F, "Q5_0 upper fifth-bit plane begins at bit 16");
+    for (std::size_t i = 17; i < 32; ++i)
+        require(output[i] == -15.0F, "Q5_0 upper nibble uses the matching high-bit lane");
 
     auto q5_1 = bytes(24);
     put_u16(q5_1, 0, 0x3c00);
     put_u16(q5_1, 2, 0x3800);
-    q5_1[4] = std::byte{0xff};
-    q5_1[5] = std::byte{0xff};
+    q5_1[6] = std::byte{0x01};
     for (std::size_t i = 0; i < 16; ++i) q5_1[8 + i] = std::byte{0x10};
     inference::dequantize_ggml_to_f32(7, q5_1, output);
     for (std::size_t i = 0; i < 16; ++i)
-        require(output[i] == 16.5F, "Q5_1 lower fifth-bit plane");
-    for (std::size_t i = 16; i < 20; ++i)
-        require(output[i] == 17.5F, "Q5_1 high plane uses bits 12 through 15");
-    for (std::size_t i = 20; i < 32; ++i)
-        require(output[i] == 1.5F, "Q5_1 high plane uses bits 16 through 27");
+        require(output[i] == 0.5F, "Q5_1 lower fifth-bit plane");
+    require(output[16] == 17.5F, "Q5_1 upper fifth-bit plane begins at bit 16");
+    for (std::size_t i = 17; i < 32; ++i)
+        require(output[i] == 1.5F, "Q5_1 upper nibble uses the matching high-bit lane");
 
     auto q8_0 = bytes(34);
     put_u16(q8_0, 0, 0x3c00);
