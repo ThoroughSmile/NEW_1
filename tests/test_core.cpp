@@ -194,7 +194,7 @@ void test_buffer_pool_allocator_randomized_stress() {
     std::vector<inference::BufferPoolAllocation> live;
     std::uint64_t expected_live_bytes = 0;
     std::uint64_t random_state = 0x9E3779B97F4A7C15ULL;
-    const auto next_random = [&random_state]() mutable {
+    const auto next_random = [&random_state]() {
         random_state ^= random_state << 13U;
         random_state ^= random_state >> 7U;
         random_state ^= random_state << 17U;
