@@ -1,0 +1,114 @@
+# Engine architecture and heterogeneous execution
+
+## Project boundary
+
+The engine is a standalone native project. It must build, test, load models, and benchmark without importing or modifying the AI Workspace application or either MCP project. Product integration is a later milestone through a small, versioned local interface.
+
+The engine owns model execution, tensor lifetime, graph transformations, device placement, memory planning, token generation, and streaming. The application eventually owns user-facing controls, permissions, conversations, and model selection.
+
+## Runtime pipeline
+
+```text
+Model files -> Format readers/tokenizer -> Normalized model + tensor catalog
+            -> Architecture implementation -> Engine graph / IR
+            -> Graph optimization + kernel selection
+            -> Measured-cost planner
+                 |                    |
+              CPU backend         GPU backend(s)
+                 |                    |
+                 +---- Memory manager+
+                           |
+                    Execution + sampler
+                           |
+                      Token stream/API
+```
+
+## Core subsystems
+
+### Model ingestion
+
+Initial import targets are GGUF and Safetensors. These are file formats, not execution engines. No GGML or llama.cpp runtime is linked into this project.
+
+The format reader supplies metadata, tokenizer data, tensor names, shapes, quantization details, alignment, and source offsets. Internally, tensors use engine-owned descriptors. Any optimized model cache must be reproducible and must not modify the original model.
+
+### Architecture definitions
+
+An architecture maps model metadata to a typed graph of operations and state. The first target is Qwen3.5 text inference. It must represent Gated DeltaNet and gated attention explicitly rather than approximating the model as a conventional all-attention Transformer.
+
+The 0.8B model card describes a 24-layer hybrid layout with three Gated DeltaNet blocks followed by one gated-attention block, hidden dimension 1024, and FFN intermediate dimension 3584. See the [official model card](https://huggingface.co/Qwen/Qwen3.5-0.8B).
+
+Vision is out of scope for the first runnable model.
+
+### Engine graph
+
+Use an engine-owned typed graph. Nodes describe semantic operations, tensor shapes, precision, dependencies, and mutable recurrent state. The graph must support operation fusion, tiled execution, subgraph placement, persistent device residency, separate prefill/decode plans, and cooperative CPU/GPU partitioning where supported.
+
+The graph must not depend on Vulkan, CUDA, Metal, or CPU instruction-set types.
+
+### Kernel registry and backends
+
+Each backend advertises the operations, shapes, data types, and features it actually implements. Hardware feature support alone is insufficient: a device is eligible only when a compatible engine kernel exists.
+
+The native CPU backend is mandatory. Vulkan is the first portable GPU backend. CUDA and Metal are separate backend implementations. Optional features such as subgroup operations, reduced precision, integer dot products, and cooperative matrices are queried per device, never assumed.
+
+Correctness-first reference kernels establish expected behavior. Optimized kernels must pass differential tests against them.
+
+### Memory manager
+
+Track model weights, quantization metadata, activations, recurrent state, attention cache, scratch space, staging buffers, and in-flight transfers separately. Track the residency and ownership of every tensor.
+
+Unified memory does not make transfers, cache effects, synchronization, or bandwidth contention free. Discrete GPU memory capacity and system memory capacity must be budgeted independently.
+
+## CPU/GPU execution modes
+
+1. **CPU-only:** all operations execute on native CPU kernels. This is the guaranteed fallback and must itself be optimized.
+2. **GPU-assisted:** selected operations or subgraphs execute on a GPU. Keep weights and intermediates resident on that GPU across compatible operations.
+3. **Cooperative:** eligible operations are divided into tiles or partitions executed concurrently by CPU and GPU. Initial candidates are output-channel/row partitions of suitable matrix operations. Reduction partitions must include their merge cost.
+
+A detected GPU is not proof of acceleration. End-to-end latency includes dispatch, kernel execution, transfers, synchronization, memory pressure, and merge costs.
+
+## Why fixed layer-offload counts are insufficient
+
+A layer-count setting ignores different operation types, different kernel support, device memory, prefill/decode differences, launch cost, tensor residency, and the fact that some operations may be slower on a GPU.
+
+The planner works with graph operations and eligible tiles, not a single number of layers.
+
+## Prefill and decode are separate workloads
+
+Prefill processes many prompt tokens and tends to expose larger parallel matrix operations. Decode often processes one new token per sequence and is more sensitive to memory bandwidth, dispatch overhead, and synchronization.
+
+Maintain separate kernel measurements, graph-fusion decisions, placement plans, and benchmarks for prefill and decode. A plan that wins during prefill is not assumed to win during decode.
+
+## Measured placement cost
+
+For an eligible candidate:
+
+`total = dispatch + execution + required transfers + synchronization + merge`
+
+The first cost model uses exact measured workload profiles. Unknown shapes and devices receive no invented estimates. Later interpolation or online adaptation must be checked against held-out measurements.
+
+Consider median and tail latency. A small median improvement with unstable p90 latency may not be a worthwhile placement.
+
+## Portability
+
+- C++20 core with CMake.
+- Platform API types stay inside backend directories.
+- CPU kernels use runtime feature detection and safe fallbacks.
+- Vulkan extensions and optional capabilities are negotiated per physical device.
+- File I/O, threading, and memory mapping use narrow platform abstractions.
+- The core does not require an application runtime or inference framework.
+
+## Performance rules
+
+1. Measure prompt prefill and token decode independently.
+2. Separate kernel execution from dispatch, transfer, and synchronization time.
+3. Keep tensors resident between compatible operations.
+4. Fuse operations when this reduces memory traffic without worsening placement.
+5. Split work across devices only when total measured latency beats the best single-device plan.
+6. Compare against llama.cpp using the same model revision, quantization, prompt, context, batch, sampling, and hardware.
+
+## Benchmark acceptance
+
+For every model compare native CPU, best single-GPU, heterogeneous placement, llama.cpp CPU, and llama.cpp best GPU placement. Report model load, prefill, time-to-first-token, steady decode, end-to-end latency, median, p90, memory, and environment details.
+
+The existing project reference speeds are approximately 20 tokens/sec for Qwen3.5 0.8B Q4_K_M and 4.4–4.6 tokens/sec for Qwen3.5 4B Q4_K_M. These are historical references, not measurements of this engine. No claim of superiority is valid until correctness and repeatable matched benchmarks pass.
