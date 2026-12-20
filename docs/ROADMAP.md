@@ -1,5 +1,7 @@
 # Development roadmap
 
+The fixed first-model scope, gate order and release acceptance criteria are maintained in [COMPLETION_PLAN.md](COMPLETION_PLAN.md). That plan is authoritative for execution; this file retains the longer-term architecture roadmap.
+
 ## Stage 0 — foundation
 - [x] Standalone repository separate from application/MCP projects.
 - [x] CPU/GPU-first architecture and backend contracts.

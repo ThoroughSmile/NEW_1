@@ -36,6 +36,7 @@ The device probe reports Vulkan devices and capabilities when the Vulkan SDK is 
 ## Documentation
 
 - [Architecture and heterogeneous execution](docs/ARCHITECTURE.md)
+- [First-model completion plan and acceptance gates](docs/COMPLETION_PLAN.md)
 - [Development roadmap](docs/ROADMAP.md)
 
 The project is not a wrapper or fork of llama.cpp, LM Studio, Ollama, or another inference runtime. The AI Workspace and MCP repositories are not development dependencies and will not be modified during standalone engine development.
