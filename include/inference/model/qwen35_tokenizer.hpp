@@ -8,11 +8,17 @@
 #include <optional>
 #include <optional>
 #include <string>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace inference {
+
+struct Qwen35ChatMessage {
+    std::string role;
+    std::string content;
+};
 
 class Qwen35Tokenizer {
 public:
@@ -21,6 +27,8 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> token_id(std::string_view token) const;
     [[nodiscard]] bool is_end_of_turn(std::uint32_t token) const;
     [[nodiscard]] std::string format_user_prompt(std::string_view prompt) const;
+    [[nodiscard]] std::string format_messages(
+        std::span<const Qwen35ChatMessage> messages) const;
 
     [[nodiscard]] std::vector<std::uint32_t> encode(
         std::string_view text,

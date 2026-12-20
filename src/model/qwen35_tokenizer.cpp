@@ -463,17 +463,44 @@ bool Qwen35Tokenizer::is_end_of_turn(std::uint32_t token) const {
 }
 
 std::string Qwen35Tokenizer::format_user_prompt(std::string_view prompt) const {
+    const Qwen35ChatMessage message{"user", std::string(prompt)};
+    return format_messages(std::span<const Qwen35ChatMessage>(&message, 1));
+}
+
+std::string Qwen35Tokenizer::format_messages(
+    std::span<const Qwen35ChatMessage> messages) const {
     if (!token_id("<|im_start|>") || !token_id("<|im_end|>")) {
         throw GGUFError("Qwen3.5 chat tokenizer is missing its im_start/im_end control tokens.");
     }
-    if (prompt.size() > std::string{}.max_size() - 64U) {
-        throw std::length_error("Prompt is too large to format.");
+    if (messages.empty()) {
+        throw std::invalid_argument("At least one chat message is required.");
     }
+    std::size_t reserve_size = 32;
+    for (const auto& message : messages) {
+        if (message.role != "system" && message.role != "user" && message.role != "assistant") {
+            throw std::invalid_argument("Only system, user and assistant chat roles are supported.");
+        }
+        if (message.content.size() > std::string{}.max_size() - reserve_size - 64U) {
+            throw std::length_error("Chat prompt is too large to format.");
+        }
+        reserve_size += message.content.size() + message.role.size() + 32U;
+    }
+
     std::string formatted;
-    formatted.reserve(prompt.size() + 64U);
-    formatted += "<|im_start|>user\\n";
-    formatted.append(prompt);
-    formatted += "<|im_end|>\\n<|im_start|>assistant\\n";
+    formatted.reserve(reserve_size);
+    bool has_user = false;
+    for (const auto& message : messages) {
+        formatted += "<|im_start|>";
+        formatted += message.role;
+        formatted += "\\n";
+        formatted += message.content;
+        formatted += "<|im_end|>\\n";
+        has_user = has_user || message.role == "user";
+    }
+    if (!has_user) {
+        throw std::invalid_argument("Chat prompt must contain at least one user message.");
+    }
+    formatted += "<|im_start|>assistant\\n";
     return formatted;
 }
 
