@@ -71,6 +71,11 @@ class InferenceServerTests(unittest.TestCase):
         connection.close()
         return status, content_type, result
 
+    def test_runtime_context_ceiling_is_32k(self) -> None:
+        self.assertEqual(server_module.MAX_CONTEXT_TOKENS, 32768)
+        self.assertLessEqual(32768, server_module.MAX_CONTEXT_TOKENS)
+        self.assertGreater(32769, server_module.MAX_CONTEXT_TOKENS)
+
     def test_health_and_models_endpoints(self) -> None:
         status, _, body = self.request("GET", "/health")
         self.assertEqual(status, 200)
