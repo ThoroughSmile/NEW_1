@@ -8,6 +8,7 @@
 namespace inference {
 
 struct VulkanMatmulTimings {
+    bool buffers_reallocated{false};
     double allocation_us{0.0};
     double upload_us{0.0};
     double dispatch_wait_us{0.0};

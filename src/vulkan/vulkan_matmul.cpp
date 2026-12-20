@@ -49,9 +49,14 @@ struct VulkanMatmulExecutor::Impl {
     struct Buffer {
         VkBuffer handle{VK_NULL_HANDLE};
         VkDeviceMemory memory{VK_NULL_HANDLE};
-        VkDeviceSize allocation_size{0};
+        VkDeviceSize capacity_bytes{0};
         bool host_coherent{false};
     };
+
+    // These buffers remain allocated for the lifetime of the executor and grow
+    // independently when a larger workload arrives.
+    Buffer device_a, device_b, device_c;
+    Buffer staging_a, staging_b, staging_c;
 
     ~Impl() {
         cleanup();
@@ -78,6 +83,13 @@ struct VulkanMatmulExecutor::Impl {
 
     void cleanup() noexcept {
         if (device != VK_NULL_HANDLE) {
+            (void)vkDeviceWaitIdle(device);
+            cleanup_buffer(staging_c);
+            cleanup_buffer(staging_b);
+            cleanup_buffer(staging_a);
+            cleanup_buffer(device_c);
+            cleanup_buffer(device_b);
+            cleanup_buffer(device_a);
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (pipeline_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
             if (descriptor_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
@@ -147,7 +159,7 @@ struct VulkanMatmulExecutor::Impl {
             allocate_info.allocationSize = requirements.size;
             allocate_info.memoryTypeIndex = memory_type;
             check(vkAllocateMemory(device, &allocate_info, nullptr, &output.memory), "vkAllocateMemory");
-            output.allocation_size = requirements.size;
+            output.capacity_bytes = size;
             output.host_coherent =
                 (memory_properties.memoryTypes[memory_type].propertyFlags
                     & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
@@ -156,6 +168,21 @@ struct VulkanMatmulExecutor::Impl {
             cleanup_buffer(output);
             throw;
         }
+    }
+
+    bool ensure_buffer(
+        Buffer& buffer,
+        VkDeviceSize required_size,
+        VkBufferUsageFlags usage,
+        VkMemoryPropertyFlags required,
+        VkMemoryPropertyFlags preferred
+    ) {
+        if (buffer.handle != VK_NULL_HANDLE && buffer.capacity_bytes >= required_size) {
+            return false;
+        }
+        cleanup_buffer(buffer);
+        create_buffer(buffer, required_size, usage, required, preferred);
+        return true;
     }
 
     void map_and_write(Buffer& buffer, const float* source, VkDeviceSize byte_count) {
@@ -487,29 +514,31 @@ struct VulkanMatmulExecutor::Impl {
         }
 
         const auto start_total = std::chrono::steady_clock::now();
-        Buffer device_a, device_b, device_c, staging_a, staging_b, staging_c;
 
         try {
             const auto start_allocation = std::chrono::steady_clock::now();
-            create_buffer(device_a, lhs_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            create_buffer(device_b, rhs_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            create_buffer(device_c, output_bytes,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
             const auto host_visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
             const auto host_preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            create_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          host_visible, host_preferred);
-            create_buffer(staging_b, rhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          host_visible, host_preferred);
-            create_buffer(staging_c, output_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          host_visible, host_preferred);
+
+            bool reallocated = false;
+            reallocated |= ensure_buffer(device_a, lhs_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            reallocated |= ensure_buffer(device_b, rhs_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            reallocated |= ensure_buffer(device_c, output_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            reallocated |= ensure_buffer(staging_a, lhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                host_visible, host_preferred);
+            reallocated |= ensure_buffer(staging_b, rhs_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                host_visible, host_preferred);
+            reallocated |= ensure_buffer(staging_c, output_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                host_visible, host_preferred);
+
+            result.timings.buffers_reallocated = reallocated;
             result.timings.allocation_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_allocation).count();
 
@@ -627,28 +656,16 @@ struct VulkanMatmulExecutor::Impl {
             result.timings.readback_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_readback).count();
 
-            cleanup_buffer(staging_c);
-            cleanup_buffer(staging_b);
-            cleanup_buffer(staging_a);
-            cleanup_buffer(device_c);
-            cleanup_buffer(device_b);
-            cleanup_buffer(device_a);
-
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.success = true;
             result.diagnostic = "Vulkan F32 matrix multiplication completed.";
             return result;
         } catch (const std::exception& error) {
-            cleanup_buffer(staging_c);
-            cleanup_buffer(staging_b);
-            cleanup_buffer(staging_a);
-            cleanup_buffer(device_c);
-            cleanup_buffer(device_b);
-            cleanup_buffer(device_a);
             result.timings.total_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start_total).count();
             result.diagnostic = error.what();
+            cleanup();
             return result;
         }
     }

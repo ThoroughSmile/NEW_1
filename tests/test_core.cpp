@@ -198,6 +198,18 @@ void test_vulkan_matmul_when_available() {
                 "Vulkan matmul must match CPU reference");
     }
     require(result.timings.total_us > 0.0, "Vulkan operation reports non-zero total time");
+    require(result.timings.buffers_reallocated,
+            "first Vulkan execution allocates its working buffers");
+
+    std::fill(actual.begin(), actual.end(), 0.0F);
+    const auto reused_result = executor.multiply(lhs, rhs, actual, rows, reduction, columns);
+    require(reused_result.success, "second Vulkan execution: " + reused_result.diagnostic);
+    require(!reused_result.timings.buffers_reallocated,
+            "same-size repeated Vulkan execution reuses device and staging buffers");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::fabs(actual[i] - expected[i]) < 1e-4F,
+                "reused Vulkan buffers preserve output correctness");
+    }
 }
 
 void test_feature_unknown_is_not_reported_as_unsupported() {
