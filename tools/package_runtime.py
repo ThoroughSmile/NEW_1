@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -35,8 +36,8 @@ def main() -> int:
     parser.add_argument("--version", default="0.1.0-preview.1")
     args = parser.parse_args()
 
-    if not args.version or any(character in args.version for character in ("/", "\\", "\0")):
-        raise SystemExit("Version must be a non-empty filename-safe value.")
+    if not isinstance(args.version, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", args.version):
+        raise SystemExit("Version must contain only letters, numbers, dot, underscore, or hyphen (max 80 characters).")
 
     repository = Path(__file__).resolve().parents[1]
     build_dir = args.build_dir.resolve()
