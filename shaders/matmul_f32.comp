@@ -30,7 +30,8 @@ void main() {
     const uint local_row = gl_LocalInvocationID.y;
     const uint row = gl_WorkGroupID.y * 8u + local_row;
     const uint column = gl_WorkGroupID.x * 8u + local_column;
-    const uint tile_count = (shape.reduction + 7u) / 8u;
+    const uint tile_count = shape.reduction / 8u
+        + ((shape.reduction % 8u) == 0u ? 0u : 1u);
 
     float accumulator = 0.0;
     for (uint tile = 0u; tile < tile_count; ++tile) {

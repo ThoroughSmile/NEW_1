@@ -1194,6 +1194,15 @@ struct VulkanMatmulExecutor::Impl {
             result.diagnostic = "Resident matrix byte size overflows VkDeviceSize.";
             return result;
         }
+        constexpr auto max_shader_elements =
+            static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        if (lhs_count > max_shader_elements || rhs_count > max_shader_elements
+            || output_count > max_shader_elements
+            || reduction > std::numeric_limits<std::uint32_t>::max() - 7U) {
+            result.diagnostic =
+                "Resident matrix exceeds the current shader's safe 32-bit indexing range.";
+            return result;
+        }
 
         const VkDeviceSize lhs_bytes = static_cast<VkDeviceSize>(lhs_count * sizeof(float));
         const VkDeviceSize rhs_bytes = static_cast<VkDeviceSize>(rhs_count * sizeof(float));
