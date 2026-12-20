@@ -35,7 +35,8 @@ The integration code has passed the Workspace backend suite and frontend build o
 - [ ] CMake configure/build succeeds on Linux in CPU-only mode.
 - [ ] All CTest tests pass on both platforms.
 - [ ] A Vulkan-enabled build compiles the shader and passes its conditional correctness tests on a real Vulkan-capable runner. This is a separate backend gate, not a prerequisite for CPU model inference.
-- [ ] CI failures are actionable and include logs; a job that fails before running steps is not evidence of a source failure or a pass.\n- [ ] Restore NEW_1 Actions runner allocation: recent Linux and Windows jobs have runner_id 0, no steps, and no logs, so no native C++ build or package has been verified.
+- [ ] CI failures are actionable and include logs; a job that fails before running steps is not evidence of a source failure or a pass.
+- [ ] Restore NEW_1 Actions runner allocation: recent Linux and Windows jobs have runner_id 0, no steps, and no logs, so no native C++ build or package has been verified.
 
 ### Gate 2 — Real-model correctness
 - [ ] Load the exact Qwen3.5 0.8B GGUF target and record its metadata, tensor inventory, quantization types, and tokenizer metadata.
