@@ -17,7 +17,7 @@ This project is developed independently from the AI Workspace application and MC
 
 ## Status
 
-**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. A GGUF metadata/tensor manifest reader and inspection CLI are being built as the first model-ingestion gate. Tokenization and full-model inference are not implemented yet.
+**Early execution stage.** The standalone CPU core and a Vulkan F32 diagnostic matrix path are implemented. A GGUF metadata/tensor manifest reader, bounded in-memory tensor loader and CPU block dequantizers are being built as the first model-ingestion gate. Tokenization and full-model inference are not implemented yet.
 
 ## Build
 

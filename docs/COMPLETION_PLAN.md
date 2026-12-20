@@ -25,10 +25,13 @@ Remaining before Gate 1 exits:
 - [ ] Run the inspector against the actual Qwen3.5-0.8B Q4_K_M file and confirm every tensor type used by that file is supported.
 - [ ] Decode and validate the tokenizer vocabulary, merges, token scores/types, special token IDs and chat template into a runtime-ready tokenizer object.
 - [ ] Produce a complete, machine-readable manifest covering all model dimensions, tensor names/types/shapes, per-tensor byte sizes and tokenizer metadata.
+- [ ] Validate and run the new in-memory tensor loader against the actual Qwen3.5-0.8B Q4_K_M file.
 
 Exit: load the target GGUF and validate every required tensor range and metadata field without invoking a third-party inference runtime.
 
 ## Gate 2 — deterministic CPU model execution
+
+An in-memory GGUF tensor loader is implemented. It retains the parsed descriptors, loads only the tensor-data section under a configurable memory ceiling, exposes named tensor byte spans, and rejects unknown or unvalidated payload ranges. A focused loader test fixture covers offsets, limits and invalid descriptors.
 
 Initial CPU storage-decoder work is implemented for F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K. Focused deterministic block-layout tests cover the current decoder implementation.
 
