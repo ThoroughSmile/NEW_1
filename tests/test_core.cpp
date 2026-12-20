@@ -340,6 +340,53 @@ void test_vulkan_matmul_when_available() {
                 "reused Vulkan buffers preserve output correctness");
     }
 
+    // Exercise the tiled shader at and around its 8x8 workgroup boundaries.
+    // The three dimensions independently cover row, column, and reduction tails.
+    constexpr std::array<std::array<std::uint32_t, 3>, 7> tiled_shapes{{
+        {1, 1, 1},
+        {7, 7, 7},
+        {8, 8, 8},
+        {9, 9, 9},
+        {15, 17, 16},
+        {17, 15, 9},
+        {9, 17, 15}
+    }};
+    for (std::size_t case_index = 0; case_index < tiled_shapes.size(); ++case_index) {
+        const auto [case_rows, case_reduction, case_columns] = tiled_shapes[case_index];
+        std::vector<float> case_lhs(
+            static_cast<std::size_t>(case_rows) * case_reduction);
+        std::vector<float> case_rhs(
+            static_cast<std::size_t>(case_reduction) * case_columns);
+        std::vector<float> case_expected(
+            static_cast<std::size_t>(case_rows) * case_columns);
+        std::vector<float> case_actual(case_expected.size());
+
+        for (std::size_t i = 0; i < case_lhs.size(); ++i) {
+            case_lhs[i] = static_cast<float>((i * 11U + case_index * 3U) % 29U)
+                / 31.0F - 0.45F;
+        }
+        for (std::size_t i = 0; i < case_rhs.size(); ++i) {
+            case_rhs[i] = static_cast<float>((i * 7U + case_index * 5U) % 23U)
+                / 27.0F - 0.4F;
+        }
+
+        inference::matmul_f32_reference(
+            {case_lhs.data(), case_rows, case_reduction, case_reduction},
+            {case_rhs.data(), case_reduction, case_columns, case_columns},
+            {case_expected.data(), case_rows, case_columns, case_columns});
+        const auto tiled_result = executor.multiply(
+            case_lhs, case_rhs, case_actual,
+            case_rows, case_reduction, case_columns);
+        require(tiled_result.success,
+                "tiled Vulkan shape " + std::to_string(case_index)
+                    + " executes: " + tiled_result.diagnostic);
+        for (std::size_t i = 0; i < case_actual.size(); ++i) {
+            require(std::fabs(case_actual[i] - case_expected[i]) < 1e-4F,
+                    "tiled Vulkan shape " + std::to_string(case_index)
+                        + " matches the CPU reference across tile boundaries");
+        }
+    }
+
     // Upload the fixed RHS once, then invoke the resident-weight path repeatedly.
     const auto weight_upload = executor.upload_rhs(rhs, reduction, columns);
     require(weight_upload.success, "resident RHS upload: " + weight_upload.diagnostic);
