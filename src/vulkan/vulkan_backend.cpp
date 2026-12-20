@@ -5,6 +5,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef INFERENCE_HAS_VULKAN
@@ -94,19 +95,6 @@ void fill_memory_info(
 
     output.unified_with_system_memory =
         device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-
-    for (std::uint32_t type_index = 0; type_index < memory_properties.memoryTypeCount; ++type_index) {
-        const auto& memory_type = memory_properties.memoryTypes[type_index];
-        if ((memory_type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
-            continue;
-        }
-        const auto heap_index = memory_type.heapIndex;
-        if (heap_index < memory_properties.memoryHeapCount
-            && (memory_properties.memoryHeaps[heap_index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-            output.unified_with_system_memory = true;
-            break;
-        }
-    }
 
     if (!has_device_extension(physical_device, "VK_EXT_memory_budget")) {
         return;

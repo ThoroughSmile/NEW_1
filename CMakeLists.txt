@@ -9,6 +9,7 @@ option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
 option(INFERENCE_BUILD_BENCHMARKS "Build benchmark and diagnostic tools" ON)
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 
+set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
     find_package(Vulkan QUIET)
 endif()

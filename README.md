@@ -27,7 +27,10 @@ Requires CMake 3.24+ and a C++20 compiler.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+./build/inference_device_probe
 ```
+
+The device probe reports Vulkan devices and capabilities when the Vulkan SDK is available. It does not execute GPU inference kernels yet.
 
 ## Documentation
 
