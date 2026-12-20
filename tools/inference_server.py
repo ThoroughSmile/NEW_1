@@ -131,6 +131,23 @@ class DaemonBridge:
                 raise RuntimeError("Inference daemon returned an invalid protocol record.")
 
 
+    @property
+    def is_alive(self) -> bool:
+        return self._process.poll() is None
+
+    def close(self) -> None:
+        if self._process.poll() is None:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+        for stream in (self._process.stdin, self._process.stdout):
+            if stream is not None:
+                stream.close()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LocalInference/0.1"
     protocol_version = "HTTP/1.1"
@@ -158,6 +175,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path in ("/health", "/v1/health"):
+            if not self.bridge.is_alive:
+                self._send_json(503, {
+                    "status": "error",
+                    "model": self.model_id,
+                    "error": "Inference daemon is not running",
+                })
+                return
             self._send_json(200, {"status": "ok", "model": self.model_id})
             return
         if self.path == "/v1/models":
@@ -333,7 +357,13 @@ def main() -> int:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
 
     bridge = DaemonBridge([os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)])
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        server = ThreadingHTTPServer((args.host, args.port), Handler)
+    except BaseException:
+        # Do not orphan the already-started model process if the port is busy
+        # or HTTP server construction fails for another reason.
+        bridge.close()
+        raise
     server.bridge = bridge  # type: ignore[attr-defined]
     server.model_id = args.model_id
     print(f"Qwen3.5 runtime ready at http://{args.host}:{args.port}/v1", flush=True)
@@ -344,12 +374,7 @@ def main() -> int:
     finally:
         server.shutdown()
         server.server_close()
-        if bridge._process.poll() is None:
-            bridge._process.terminate()
-            try:
-                bridge._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                bridge._process.kill()
+        bridge.close()
     return 0
 
 

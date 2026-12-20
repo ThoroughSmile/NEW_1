@@ -19,6 +19,7 @@ SPEC.loader.exec_module(server_module)
 class FakeBridge:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.is_alive = True
 
     def request(self, messages, max_tokens, temperature, top_p, top_k, seed, on_chunk=None):
         self.calls.append({
@@ -78,6 +79,15 @@ class InferenceServerTests(unittest.TestCase):
         status, _, body = self.request("GET", "/v1/models")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["data"][0]["id"], "models/Qwen35-Q4_K_M.gguf")
+
+    def test_health_reports_an_exited_daemon(self) -> None:
+        self.bridge.is_alive = False
+        try:
+            status, _, body = self.request("GET", "/health")
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(body)["status"], "error")
+        finally:
+            self.bridge.is_alive = True
 
     def test_non_stream_chat_completion_and_usage(self) -> None:
         payload = {
