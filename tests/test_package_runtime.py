@@ -60,6 +60,7 @@ class RuntimePackageBuilderTests(unittest.TestCase):
             self.assertEqual(manifest["format_version"], 1)
             self.assertEqual(manifest["engine"], "custom-inference-engine")
             self.assertEqual(manifest["platform"], platform_id)
+            self.assertEqual(manifest["max_context"], 32768)
             self.assertEqual(set(manifest["files"]), {
                 f"inference_daemon{extension}",
                 f"inference_server{extension}",
