@@ -1,9 +1,14 @@
 #include "inference/cpu/cpu_backend.hpp"
+#include "inference/cpu/matmul_f32.hpp"
 #include "inference/vulkan/vulkan_backend.hpp"
+#include "inference/vulkan/vulkan_matmul.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -22,6 +27,74 @@ std::string format_api_version(std::uint32_t version) {
     const auto minor = (version >> 12U) & 0x3FFU;
     const auto patch = version & 0xFFFU;
     return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+}
+
+bool run_vulkan_matmul_diagnostic(const inference::VulkanDiscoveryResult& report) {
+    if (!inference::VulkanBackend::matmul_shader_available()) {
+        std::cout << "\nVulkan F32 matmul: shader was not built.\n";
+        return true;
+    }
+
+    const auto selected = std::find_if(report.devices.begin(), report.devices.end(),
+        [](const inference::DeviceInfo& device) {
+            return device.has_compute_queue;
+        });
+    if (selected == report.devices.end()) {
+        std::cout << "\nVulkan F32 matmul: no compute-capable device was found.\n";
+        return true;
+    }
+
+    inference::VulkanMatmulExecutor executor;
+    std::string diagnostic;
+    if (!executor.initialize(selected->id, diagnostic)) {
+        std::cerr << "\nVulkan F32 matmul initialization failed: " << diagnostic << '\n';
+        return false;
+    }
+
+    // An odd-sized workload checks bounds handling in the shader dispatch.
+    constexpr std::uint32_t rows = 5;
+    constexpr std::uint32_t reduction = 7;
+    constexpr std::uint32_t columns = 3;
+    std::vector<float> lhs(rows * reduction);
+    std::vector<float> rhs(reduction * columns);
+    std::vector<float> expected(rows * columns);
+    std::vector<float> actual(rows * columns);
+
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        lhs[i] = static_cast<float>((i * 3U) % 13U) / 7.0F - 0.5F;
+    }
+    for (std::size_t i = 0; i < rhs.size(); ++i) {
+        rhs[i] = static_cast<float>((i * 5U) % 17U) / 9.0F - 0.5F;
+    }
+
+    inference::matmul_f32_reference(
+        {lhs.data(), rows, reduction, reduction},
+        {rhs.data(), reduction, columns, columns},
+        {expected.data(), rows, columns, columns});
+
+    const auto result = executor.multiply(lhs, rhs, actual, rows, reduction, columns);
+    if (!result.success) {
+        std::cerr << "\nVulkan F32 matmul failed: " << result.diagnostic << '\n';
+        return false;
+    }
+
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (std::fabs(actual[i] - expected[i]) > 1e-4F) {
+            std::cerr << "\nVulkan F32 matmul mismatch at output element " << i
+                      << ": expected " << expected[i] << ", got " << actual[i] << '\n';
+            return false;
+        }
+    }
+
+    std::cout << "\nVulkan F32 matmul: CPU reference comparison passed on "
+              << selected->name << " (" << selected->physical_device_type << ").\n"
+              << std::fixed << std::setprecision(2)
+              << "  allocation: " << result.timings.allocation_us << " us\n"
+              << "  upload/staging: " << result.timings.upload_us << " us\n"
+              << "  dispatch + fence wait: " << result.timings.dispatch_wait_us << " us\n"
+              << "  readback: " << result.timings.readback_us << " us\n"
+              << "  total: " << result.timings.total_us << " us\n";
+    return true;
 }
 
 } // namespace
@@ -75,6 +148,5 @@ int main() {
                   << " (subgroup size " << device.features.subgroup_size << ")\n";
     }
 
-    std::cout << "\nGPU inference kernels: not implemented yet.\n";
-    return 0;
+    return run_vulkan_matmul_diagnostic(report) ? 0 : 1;
 }
