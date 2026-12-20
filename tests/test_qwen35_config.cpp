@@ -39,7 +39,7 @@ void add_unsigned_array(inference::GGUFFile& file, const std::string& key,
     item.type = 9;
     item.array_element_type = 4;
     std::vector<inference::GGUFScalar> array;
-    for (const auto value : values) array.emplace_back(value);
+    for (const std::uint64_t value : values) array.emplace_back(value);
     item.value = std::move(array);
     file.metadata.emplace(key, std::move(item));
 }
@@ -104,6 +104,44 @@ void test_parses_first_release_profile() {
             "hybrid attention schedule");
 }
 
+void test_parses_upstream_gguf_without_recurrent_array_and_with_mtp_layer() {
+    auto file = make_qwen35_08b_metadata();
+    file.metadata.erase("qwen35.attention.recurrent_layers");
+
+    auto& block_count = file.metadata.find("qwen35.block_count")->second.value;
+    auto* stored_count = std::get_if<inference::GGUFScalar>(&block_count);
+    require(stored_count != nullptr, "block count fixture is a scalar");
+    *stored_count = std::uint64_t{25};
+    add_unsigned(file, "qwen35.nextn_predict_layers", 1);
+    add_unsigned(file, "qwen35.full_attention_interval", 4);
+
+    const auto config = inference::Qwen35Config::from_gguf(file);
+    require(config.total_block_count == 25 && config.block_count == 24
+                && config.nextn_predict_layers == 1,
+            "MTP decoder block is excluded from the executable trunk");
+    require(config.recurrent_layers.size() == 24
+                && config.recurrent_layers[0]
+                && config.recurrent_layers[1]
+                && config.recurrent_layers[2]
+                && !config.recurrent_layers[3]
+                && config.recurrent_layers[22]
+                && !config.recurrent_layers[23],
+            "missing recurrent-layer array is reconstructed from full-attention interval");
+}
+
+void test_rejects_zero_full_attention_interval() {
+    auto file = make_qwen35_08b_metadata();
+    file.metadata.erase("qwen35.attention.recurrent_layers");
+    add_unsigned(file, "qwen35.full_attention_interval", 0);
+    bool rejected = false;
+    try {
+        (void)inference::Qwen35Config::from_gguf(file);
+    } catch (const inference::GGUFError&) {
+        rejected = true;
+    }
+    require(rejected, "zero full-attention interval rejected");
+}
+
 void test_rejects_wrong_layer_schedule() {
     auto file = make_qwen35_08b_metadata();
     auto& metadata = file.metadata.find("qwen35.attention.recurrent_layers")->second;
@@ -149,6 +187,8 @@ void test_rejects_other_architectures_and_missing_fields() {
 int main() {
     try {
         test_parses_first_release_profile();
+        test_parses_upstream_gguf_without_recurrent_array_and_with_mtp_layer();
+        test_rejects_zero_full_attention_interval();
         test_rejects_wrong_layer_schedule();
         test_rejects_other_architectures_and_missing_fields();
         std::cout << "All Qwen3.5 config tests passed.\n";
