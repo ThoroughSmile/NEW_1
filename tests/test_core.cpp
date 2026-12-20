@@ -12,6 +12,7 @@
 #include <array>
 
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
@@ -184,6 +185,82 @@ void test_buffer_pool_allocator_alignment_release_and_growth() {
             "free ranges also coalesce across the original pool boundary");
     require(!allocator.allocate(1, 0, large), "pool rejects zero alignment");
     require(!allocator.allocate(0, 1, large), "pool rejects zero-sized allocation");
+}
+
+void test_buffer_pool_allocator_randomized_stress() {
+    inference::BufferPoolAllocator allocator;
+    allocator.reset(4096);
+
+    std::vector<inference::BufferPoolAllocation> live;
+    std::uint64_t expected_live_bytes = 0;
+    std::uint64_t random_state = 0x9E3779B97F4A7C15ULL;
+    const auto next_random = [&random_state]() mutable {
+        random_state ^= random_state << 13U;
+        random_state ^= random_state >> 7U;
+        random_state ^= random_state << 17U;
+        return random_state;
+    };
+    constexpr std::array<std::uint64_t, 5> alignments{1, 4, 16, 64, 256};
+
+    for (std::size_t operation = 0; operation < 25000; ++operation) {
+        const auto choice = next_random();
+        if (!live.empty() && choice % 3U == 0U) {
+            const auto index = static_cast<std::size_t>(
+                next_random() % static_cast<std::uint64_t>(live.size()));
+            const auto allocation = live[index];
+            require(allocator.release(allocation),
+                    "random stress operation releases a live allocation");
+            expected_live_bytes -= allocation.size;
+            live[index] = live.back();
+            live.pop_back();
+        } else {
+            const auto size = 1U + next_random() % 192U;
+            const auto alignment = alignments[
+                static_cast<std::size_t>(next_random() % alignments.size())];
+            inference::BufferPoolAllocation allocation{};
+            if (allocator.allocate(size, alignment, allocation)) {
+                require(allocation.size == size && allocation.offset % alignment == 0,
+                        "random allocation preserves size and alignment");
+                require(allocation.offset <= allocator.capacity_bytes()
+                            && allocation.size <= allocator.capacity_bytes() - allocation.offset,
+                        "random allocation remains inside pool capacity");
+                for (const auto& existing : live) {
+                    const bool disjoint =
+                        allocation.offset + allocation.size <= existing.offset
+                        || existing.offset + existing.size <= allocation.offset;
+                    require(disjoint, "random live allocations never overlap");
+                }
+                live.push_back(allocation);
+                expected_live_bytes += size;
+            }
+        }
+
+        if (operation != 0 && operation % 997U == 0U) {
+            const auto new_capacity = allocator.capacity_bytes() + 1024U;
+            require(allocator.grow(new_capacity),
+                    "random stress pool grows while allocations remain live");
+        }
+
+        const auto stats = allocator.stats();
+        require(stats.live_bytes == expected_live_bytes
+                    && stats.allocation_count == live.size()
+                    && stats.capacity_bytes == allocator.capacity_bytes()
+                    && stats.free_bytes == stats.capacity_bytes - stats.live_bytes,
+                "randomized allocator statistics match tracked live allocations");
+        require(stats.largest_free_block_bytes <= stats.free_bytes,
+                "randomized largest free block does not exceed total free space");
+    }
+
+    for (const auto& allocation : live) {
+        require(allocator.release(allocation),
+                "all randomized allocations can be released");
+    }
+    const auto final_stats = allocator.stats();
+    require(final_stats.live_bytes == 0
+                && final_stats.allocation_count == 0
+                && final_stats.free_bytes == final_stats.capacity_bytes
+                && final_stats.largest_free_block_bytes == final_stats.capacity_bytes,
+            "randomized release sequence coalesces the entire pool");
 }
 
 void test_vulkan_discovery_contract() {
@@ -583,6 +660,7 @@ int main() {
         test_matmul_rejects_invalid_dimensions();
         test_cpu_backend();
         test_buffer_pool_allocator_alignment_release_and_growth();
+        test_buffer_pool_allocator_randomized_stress();
         test_vulkan_discovery_contract();
         test_vulkan_matmul_when_available();
         test_feature_unknown_is_not_reported_as_unsupported();
