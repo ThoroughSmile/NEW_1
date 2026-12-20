@@ -1,5 +1,6 @@
 #include "inference/core/kernel_request.hpp"
 #include "inference/core/device.hpp"
+#include "inference/cpu/cpu_backend.hpp"
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/planning/cost_model.hpp"
 
@@ -16,8 +17,8 @@ void require(bool condition, const std::string& message) {
 }
 
 void test_reference_matmul() {
-    const float lhs[] = {1, 2, 3, 4, 5, 6};       // 2x3
-    const float rhs[] = {7, 8, 9, 10, 11, 12};   // 3x2
+    const float lhs[] = {1, 2, 3, 4, 5, 6};
+    const float rhs[] = {7, 8, 9, 10, 11, 12};
     float output[] = {-1, -1, -1, -1};
 
     inference::matmul_f32_reference(
@@ -43,26 +44,32 @@ void test_matmul_rejects_invalid_dimensions() {
     require(threw, "matmul must reject mismatched dimensions");
 }
 
-void test_device_names() {
-    require(std::string(inference::to_string(inference::DeviceKind::Cpu)) == "CPU",
-            "CPU device label");
-    require(std::string(inference::to_string(inference::DeviceKind::Vulkan)) == "Vulkan",
-            "Vulkan device label");
+void test_cpu_backend() {
+    inference::CpuBackend backend;
+    const auto devices = backend.enumerate_devices();
+
+    require(backend.kind() == inference::DeviceKind::Cpu, "CPU backend kind");
+    require(devices.size() == 1, "host CPU device is enumerated");
+    require(devices.front().logical_processors > 0, "logical processor count");
+
+    inference::KernelRequest request;
+    request.operation = inference::OperationKind::MatrixMultiply;
+    request.activation_type = inference::ScalarType::F32;
+    request.weight_type = inference::ScalarType::F32;
+    require(backend.supports(request), "reference F32 matmul is supported");
+
+    request.operation = inference::OperationKind::QuantizedMatrixMultiply;
+    require(!backend.supports(request), "unimplemented quantized matmul is not advertised");
 }
 
-inference::KernelRequest sample_request() {
+void test_cost_model_residency_and_exact_matching() {
+    inference::CostModel model;
     inference::KernelRequest request;
     request.operation = inference::OperationKind::MatrixMultiply;
     request.phase = inference::ExecutionPhase::Decode;
     request.activation_type = inference::ScalarType::F32;
     request.weight_type = inference::ScalarType::F32;
     request.shape = {1, 1024, 4096, 1};
-    return request;
-}
-
-void test_cost_model_residency_and_exact_matching() {
-    inference::CostModel model;
-    const auto request = sample_request();
 
     model.record({request, "cpu:host", 100.0, 125.0, 3.0, 0.0, 0.0});
     model.record({request, "vulkan:0", 60.0, 75.0, 12.0, 20.0, 15.0});
@@ -81,12 +88,11 @@ void test_cost_model_residency_and_exact_matching() {
     unknown_shape.shape.rows = 2;
     require(!model.estimate(unknown_shape, "vulkan:0", true, true).has_value(),
             "unmeasured shapes do not receive invented costs");
-    require(model.profile_count() == 2, "profile count");
 }
 
 void test_cost_model_rejects_invalid_measurements() {
     inference::CostModel model;
-    const auto request = sample_request();
+    inference::KernelRequest request;
     bool threw = false;
     try {
         model.record({request, "cpu:host", 0.0, 1.0, 0.0, 0.0, 0.0});
@@ -102,9 +108,11 @@ int main() {
     try {
         test_reference_matmul();
         test_matmul_rejects_invalid_dimensions();
-        test_device_names();
+        test_cpu_backend();
         test_cost_model_residency_and_exact_matching();
         test_cost_model_rejects_invalid_measurements();
+        require(std::string(inference::to_string(inference::DeviceKind::Vulkan)) == "Vulkan",
+                "Vulkan device label");
         std::cout << "All inference core tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

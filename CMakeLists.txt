@@ -6,9 +6,11 @@ project(CustomInferenceEngine VERSION 0.1.0
 )
 
 option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
+option(INFERENCE_BUILD_BENCHMARKS "Build CPU microbenchmarks" ON)
 
 add_library(inference_core
     src/core/device.cpp
+    src/cpu/cpu_backend.cpp
     src/cpu/matmul_f32.cpp
     src/planning/cost_model.cpp
 )
@@ -35,4 +37,10 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_core_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_core_tests COMMAND inference_core_tests)
+endif()
+
+if(INFERENCE_BUILD_BENCHMARKS)
+    add_executable(inference_cpu_microbench tools/cpu_microbench.cpp)
+    target_link_libraries(inference_cpu_microbench PRIVATE inference::core)
+    target_compile_features(inference_cpu_microbench PRIVATE cxx_std_20)
 endif()
