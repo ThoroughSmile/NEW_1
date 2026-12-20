@@ -24,4 +24,7 @@ for line in sys.stdin:
         break
     response = "fake response"
     print("CHUNK\t" + base64.b64encode(response.encode("utf-8")).decode("ascii"), flush=True)
-    print("DONE\tstop\t2\t5", flush=True)
+    # One UTF-8 code point is deliberately split across separate token chunks.
+    print("CHUNK\t" + base64.b64encode(b"\xc3").decode("ascii"), flush=True)
+    print("CHUNK\t" + base64.b64encode(b"\xa9").decode("ascii"), flush=True)
+    print("DONE\tstop\t3\t5", flush=True)
