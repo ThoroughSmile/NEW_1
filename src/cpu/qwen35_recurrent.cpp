@@ -20,7 +20,6 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     std::span<const float> q,
     std::span<const float> k,
     std::span<const float> v,
-    std::span<const float> gate,
     std::span<const float> beta,
     Qwen35GatedDeltaState& state,
     std::span<float> output);
@@ -88,18 +87,6 @@ void qwen35_gated_delta_step_f32(
     require_finite(gate, "GDN gate");
     require_finite(beta, "GDN beta");
 
-#if INFERENCE_HAS_AVX2_KERNEL
-    static const CpuCapabilities capabilities = detect_cpu_capabilities();
-    if (capabilities.avx2 == FeatureSupport::Supported
-        && state.dimension >= 8U && state.dimension % 8U == 0U) {
-        qwen35_gated_delta_step_f32_avx2_unchecked(
-            q, k, v, gate, beta, state, output);
-        return;
-    }
-#endif
-
-    const float scale = 1.0F / std::sqrt(static_cast<float>(state.dimension));
-    const std::size_t matrix_size = state.dimension * state.dimension;
     auto& delta = state.delta_scratch;
     auto& decays = state.decay_scratch;
 
@@ -110,6 +97,19 @@ void qwen35_gated_delta_step_f32(
             throw std::invalid_argument("GDN gate produces a non-finite state decay.");
         }
     }
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && state.dimension >= 8U && state.dimension % 8U == 0U) {
+        qwen35_gated_delta_step_f32_avx2_unchecked(
+            q, k, v, beta, state, output);
+        return;
+    }
+#endif
+
+    const float scale = 1.0F / std::sqrt(static_cast<float>(state.dimension));
+    const std::size_t matrix_size = state.dimension * state.dimension;
 
     for (std::size_t head = 0; head < state.heads; ++head) {
         const float decay = decays[head];

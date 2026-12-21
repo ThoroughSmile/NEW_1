@@ -2,8 +2,6 @@
 
 #include <cmath>
 #include <immintrin.h>
-#include <stdexcept>
-#include <vector>
 
 namespace inference {
 namespace {
@@ -90,7 +88,6 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     std::span<const float> q,
     std::span<const float> k,
     std::span<const float> v,
-    std::span<const float> gate,
     std::span<const float> beta,
     Qwen35GatedDeltaState& state,
     std::span<float> output) {
