@@ -76,6 +76,11 @@ def main() -> int:
     parser.add_argument("--prompt-tokens", type=int, default=13)
     parser.add_argument("--generation-tokens", type=int, default=9)
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument(
+        "--reuse-existing",
+        action="store_true",
+        help="Reuse the pinned checkout and llama-bench binary already built in --work-dir",
+    )
     args = parser.parse_args()
 
     model = args.model.resolve(strict=True)
@@ -91,38 +96,47 @@ def main() -> int:
     work_dir = args.work_dir.resolve()
     source_dir = work_dir / "llama.cpp"
     build_dir = source_dir / "build"
-    work_dir.mkdir(parents=True, exist_ok=True)
 
-    run_checked(["git", "init", str(source_dir)])
-    run_checked(["git", "remote", "add", "origin", LLAMA_CPP_REPOSITORY], cwd=source_dir)
-    run_checked(["git", "fetch", "--depth", "1", "origin", LLAMA_CPP_COMMIT], cwd=source_dir)
-    run_checked(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=source_dir)
+    if args.reuse_existing:
+        if not (source_dir / ".git").is_dir() or not build_dir.is_dir():
+            raise SystemExit("--reuse-existing requires an existing llama.cpp checkout and build.")
+        current_commit = run_checked(["git", "rev-parse", "HEAD"], cwd=source_dir).strip()
+        if current_commit != LLAMA_CPP_COMMIT:
+            raise SystemExit(
+                f"Existing llama.cpp checkout is not the pinned revision: {current_commit}"
+            )
+    else:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        run_checked(["git", "init", str(source_dir)])
+        run_checked(["git", "remote", "add", "origin", LLAMA_CPP_REPOSITORY], cwd=source_dir)
+        run_checked(["git", "fetch", "--depth", "1", "origin", LLAMA_CPP_COMMIT], cwd=source_dir)
+        run_checked(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=source_dir)
 
-    configure = [
-        "cmake", "-S", str(source_dir), "-B", str(build_dir),
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DGGML_NATIVE=OFF",
-        "-DGGML_AVX2=ON",
-        "-DGGML_FMA=ON",
-        "-DGGML_F16C=ON",
-        "-DGGML_AVX512=OFF",
-        "-DGGML_AVX_VNNI=OFF",
-        "-DGGML_AVX512_VBMI=OFF",
-        "-DGGML_AVX512_VNNI=OFF",
-        "-DGGML_CUDA=OFF",
-        "-DGGML_VULKAN=OFF",
-        "-DLLAMA_BUILD_TESTS=OFF",
-        "-DLLAMA_BUILD_TOOLS=ON",
-        "-DLLAMA_BUILD_EXAMPLES=OFF",
-        "-DLLAMA_BUILD_SERVER=OFF",
-        "-DLLAMA_BUILD_APP=OFF",
-        "-DLLAMA_BUILD_UI=OFF",
-    ]
-    run_checked(configure)
-    run_checked([
-        "cmake", "--build", str(build_dir), "--config", "Release",
-        "--parallel", str(args.threads), "--target", "llama-bench",
-    ])
+        configure = [
+            "cmake", "-S", str(source_dir), "-B", str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_AVX2=ON",
+            "-DGGML_FMA=ON",
+            "-DGGML_F16C=ON",
+            "-DGGML_AVX512=OFF",
+            "-DGGML_AVX_VNNI=OFF",
+            "-DGGML_AVX512_VBMI=OFF",
+            "-DGGML_AVX512_VNNI=OFF",
+            "-DGGML_CUDA=OFF",
+            "-DGGML_VULKAN=OFF",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_TOOLS=ON",
+            "-DLLAMA_BUILD_EXAMPLES=OFF",
+            "-DLLAMA_BUILD_SERVER=OFF",
+            "-DLLAMA_BUILD_APP=OFF",
+            "-DLLAMA_BUILD_UI=OFF",
+        ]
+        run_checked(configure)
+        run_checked([
+            "cmake", "--build", str(build_dir), "--config", "Release",
+            "--parallel", str(args.threads), "--target", "llama-bench",
+        ])
 
     benchmark = find_benchmark(build_dir)
     command = [

@@ -50,14 +50,20 @@ std::uint32_t greedy_token(const std::vector<float>& logits) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64]\n";
+    if (argc < 3 || argc > 5) {
+        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64] [prompt_repetitions=1]\n";
         return 2;
     }
 
     std::size_t max_new_tokens = 64;
-    if (argc == 4 && !parse_count(argv[3], max_new_tokens)) {
+    if (argc >= 4 && !parse_count(argv[3], max_new_tokens)) {
         std::cerr << "max_new_tokens must be a positive integer.\n";
+        return 2;
+    }
+    std::size_t prompt_repetitions = 1;
+    if (argc == 5
+        && (!parse_count(argv[4], prompt_repetitions) || prompt_repetitions > 1024U)) {
+        std::cerr << "prompt_repetitions must be between 1 and 1024.\n";
         return 2;
     }
 
@@ -72,7 +78,21 @@ int main(int argc, char** argv) {
         inference::Qwen35ExecutionContext context(*model, first_release_context);
         const auto context_finished = Clock::now();
 
-        const auto formatted = model->tokenizer().format_user_prompt(argv[2]);
+        std::string prompt_text(argv[2]);
+        if (prompt_repetitions > 1U) {
+            const std::string one_prompt = prompt_text;
+            if (!one_prompt.empty()
+                && prompt_repetitions > prompt_text.max_size() / one_prompt.size()) {
+                throw std::length_error("Repeated prompt text exceeds the supported string size.");
+            }
+            prompt_text.clear();
+            prompt_text.reserve(one_prompt.size() * prompt_repetitions + prompt_repetitions - 1U);
+            for (std::size_t repetition = 0; repetition < prompt_repetitions; ++repetition) {
+                if (repetition != 0) prompt_text.push_back(' ');
+                prompt_text += one_prompt;
+            }
+        }
+        const auto formatted = model->tokenizer().format_user_prompt(prompt_text);
         const auto prompt_tokens = model->tokenizer().encode(
             formatted, model->tokenizer().metadata_adds_bos(), true);
         if (prompt_tokens.empty()) {
@@ -186,6 +206,7 @@ int main(int argc, char** argv) {
                   << "MODEL_LOAD_MS=" << milliseconds(load_started, load_finished) << '\n'
                   << "CONTEXT_INIT_MS=" << milliseconds(context_started, context_finished) << '\n'
                   << "PROMPT_TOKENS=" << prompt_tokens.size() << '\n'
+                  << "PROMPT_REPETITIONS=" << prompt_repetitions << '\n'
                   << "BENCHMARK_WARMUP_RUNS=1" << '\n'
                   << "BENCHMARK_REPETITIONS=" << benchmark_repetitions << '\n'
                   << "PREFILL_MS=" << prefill_ms << '\n'

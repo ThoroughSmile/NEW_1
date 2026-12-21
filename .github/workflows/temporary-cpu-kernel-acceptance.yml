@@ -76,6 +76,44 @@ jobs:
             --prompt-tokens 13 \
             --generation-tokens 9 \
             --repetitions 5
+      - name: Long-context Qwen3.5 generation benchmark
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            GENERATOR="./build/Release/inference_generate.exe"
+          else
+            GENERATOR="./build/inference_generate"
+          fi
+          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 2>&1 | tee long_context_engine.log
+          PROMPT_TOKENS=$(python - <<'PY'
+          import pathlib
+          import re
+
+          log = pathlib.Path("long_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          matches = re.findall(r"^PROMPT_TOKENS=(\d+)$", log, flags=re.MULTILINE)
+          if not matches:
+              raise SystemExit("Long-context engine run did not report PROMPT_TOKENS.")
+          print(matches[-1])
+          PY
+          )
+          echo "LONG_CONTEXT_PROMPT_TOKENS=$PROMPT_TOKENS"
+          printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
+      - name: Matched long-context llama.cpp benchmark
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROMPT_TOKENS=$(cat long_context_prompt_tokens.txt)
+          python tools/benchmark_llama_cpp.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --threads 4 \
+            --prompt-tokens "$PROMPT_TOKENS" \
+            --generation-tokens 9 \
+            --repetitions 5 \
+            --reuse-existing
       - name: Real HTTP daemon and sampled-generation acceptance
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
