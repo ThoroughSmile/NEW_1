@@ -178,68 +178,33 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
     if (source.size() != block_elements) {
         throw std::invalid_argument("Q4_K Q8_K activation block must contain 256 values.");
     }
-
     QuantizedQ8KActivationBlock block;
-    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
-    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
-    __m256 maximum_lanes = _mm256_setzero_ps();
-
-    // Find the block maximum eight values at a time. This replaces the
-    // scalar validation/absolute-maximum pass used for every Q4_K projection.
-    for (std::size_t i = 0; i < block_elements; i += 8U) {
-        const __m256 values = _mm256_loadu_ps(source.data() + i);
-        const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
-        const __m256 finite = _mm256_cmp_ps(absolute_values, finite_limit, _CMP_LE_OQ);
-        if (_mm256_movemask_ps(finite) != 0xff) {
+    float signed_max = 0.0F;
+    float absolute_max = 0.0F;
+    for (const float value : source) {
+        if (!std::isfinite(value)) {
             throw std::invalid_argument("Q4_K activation contains a non-finite value.");
         }
-        maximum_lanes = _mm256_max_ps(maximum_lanes, absolute_values);
+        const float absolute = std::abs(value);
+        if (absolute > absolute_max) {
+            absolute_max = absolute;
+            signed_max = value;
+        }
     }
-
-    alignas(32) float lane_maxima[8];
-    _mm256_store_ps(lane_maxima, maximum_lanes);
-    const float absolute_max = *std::max_element(
-        std::begin(lane_maxima), std::end(lane_maxima));
     if (absolute_max == 0.0F) return block;
 
-    // Preserve the existing Q8_K convention: the sign of the first value
-    // with maximum magnitude determines the sign of the block scale.
-    float signed_max = 0.0F;
-    for (const float value : source) {
-        if (std::abs(value) == absolute_max) {
-            signed_max = value;
-            break;
-        }
-    }
     const float inverse_scale = -127.0F / signed_max;
     block.scale = 1.0F / inverse_scale;
-
-    const __m256 inverse_scale_lanes = _mm256_set1_ps(inverse_scale);
-    const __m256i minimum_quant = _mm256_set1_epi32(-127);
-    const __m256i maximum_quant = _mm256_set1_epi32(127);
-    alignas(32) std::int32_t quantized_lanes[8];
-
-    // CVTPS2DQ uses the current MXCSR rounding mode, matching nearbyint,
-    // while converting eight activations per iteration.
-    for (std::size_t i = 0; i < block_elements; i += 8U) {
-        const __m256 values = _mm256_loadu_ps(source.data() + i);
-        const __m256 scaled = _mm256_mul_ps(values, inverse_scale_lanes);
-        __m256i quantized = _mm256_cvtps_epi32(scaled);
-        quantized = _mm256_min_epi32(quantized, maximum_quant);
-        quantized = _mm256_max_epi32(quantized, minimum_quant);
-        _mm256_store_si256(
-            reinterpret_cast<__m256i*>(quantized_lanes), quantized);
-
-        for (std::size_t lane = 0; lane < 8U; ++lane) {
-            const auto value = static_cast<int>(quantized_lanes[lane]);
-            block.values[i + lane] = static_cast<std::int8_t>(value);
-            const auto sum_index = (i + lane) / 16U;
-            block.sums[sum_index] = static_cast<std::int16_t>(
-                static_cast<int>(block.sums[sum_index]) + value);
-        }
+    for (std::size_t i = 0; i < block_elements; ++i) {
+        const int quantized = std::clamp(
+            static_cast<int>(std::nearbyint(inverse_scale * source[i])), -127, 127);
+        block.values[i] = static_cast<std::int8_t>(quantized);
+        block.sums[i / 16U] = static_cast<std::int16_t>(
+            static_cast<int>(block.sums[i / 16U]) + quantized);
     }
     return block;
 }
+
 std::vector<QuantizedQ8KActivationBlock> quantize_q8k_activations(
     std::span<const float> input) {
     constexpr std::size_t block_elements = 256U;
