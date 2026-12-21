@@ -178,7 +178,8 @@ void test_wide_ssm_convolution_matches_scalar_reference() {
         inference::qwen35_ssm_conv_step_f32(input, weights, actual, actual_output);
         for (std::size_t channel = 0; channel < channels; ++channel) {
             near(actual_output[channel], expected_output[channel], 2e-6F,
-                 "wide SSM convolution output matches scalar reference");
+                 "wide SSM convolution output matches scalar reference at step="
+                     + std::to_string(step) + " channel=" + std::to_string(channel));
         }
         for (std::size_t i = 0; i < actual.values.size(); ++i) {
             near(actual.values[i], expected.values[i], 0.0F,
