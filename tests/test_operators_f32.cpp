@@ -105,6 +105,54 @@ void test_simd_normalization_accuracy_and_tails() {
 }
 
 void test_softmax(){std::array<float,3>x{1000,1001,999},y{};inference::softmax_f32(x,y);float d=1+std::exp(-1.F)+std::exp(-2.F);near(y[0],std::exp(-1.F)/d,1e-6F,"softmax 0");near(y[1],1/d,1e-6F,"softmax 1");std::array<float,3>masked{-INFINITY,-INFINITY,-INFINITY};inference::softmax_f32(masked,y);require(y==std::array<float,3>{0,0,0},"all masked row");}
+
+void test_softmax_long_simd_row_and_special_values() {
+    constexpr std::size_t count = 259;
+    std::array<float, count> input{};
+    std::array<float, count> output{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const int centered = static_cast<int>((i * 37U) % 191U) - 95;
+        input[i] = static_cast<float>(centered) / 17.0F;
+    }
+    input[0] = -std::numeric_limits<float>::infinity();
+    input[17] = -std::numeric_limits<float>::infinity();
+    input[258] = -std::numeric_limits<float>::infinity();
+
+    const float maximum = *std::max_element(input.begin(), input.end());
+    double denominator = 0.0;
+    for (float value : input) {
+        if (value != -std::numeric_limits<float>::infinity()) {
+            denominator += std::exp(static_cast<double>(value - maximum));
+        }
+    }
+    inference::softmax_f32(input, output);
+    double output_sum = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const double expected = input[i] == -std::numeric_limits<float>::infinity()
+            ? 0.0 : std::exp(static_cast<double>(input[i] - maximum)) / denominator;
+        require(std::abs(static_cast<double>(output[i]) - expected) < 2.0e-6,
+                "long-row SIMD softmax agrees with the double-precision reference");
+        output_sum += output[i];
+    }
+    require(std::abs(output_sum - 1.0) < 2.0e-6,
+            "long-row SIMD softmax probabilities sum to one");
+
+    std::array<float, 4> infinities{
+        std::numeric_limits<float>::infinity(), 1.0F,
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    std::array<float, 4> inf_output{};
+    inference::softmax_f32(infinities, inf_output);
+    require(inf_output == std::array<float, 4>{0.5F, 0.0F, 0.5F, 0.0F},
+            "softmax keeps the positive-infinity special case");
+
+    auto in_place = input;
+    inference::softmax_f32(in_place, in_place);
+    for (std::size_t i = 0; i < count; ++i) {
+        require(std::abs(in_place[i] - output[i]) < 2.0e-6F,
+                "SIMD softmax supports in-place execution");
+    }
+}
+
 void test_invalid(){bool fail=false;try{std::array<float,2>x{1,2};std::array<float,1>w{1};std::array<float,2>y{};inference::rms_norm_f32(x,w,1e-6F,y);}catch(const std::invalid_argument&){fail=true;}require(fail,"shape mismatch");}
 void test_norm_validation_preserves_output() {
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -140,4 +188,4 @@ void test_l2_validation_preserves_output() {
             "L2 normalization validates input before writing output");
 }
 }
-int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
