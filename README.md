@@ -50,7 +50,9 @@ The output directory contains an extracted `package-<platform>-<version>` folder
 On Windows, run the repeatable native build, test and package script from PowerShell:
 
 ```powershell
-.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.3
+.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.4
+
+The Windows package build also launches the frozen `inference_server.exe` with a compiled test daemon and verifies health, model inventory, and a chat completion. The combined Workspace release build then loads the selected real Qwen3.5 0.8B GGUF and generates a response before it creates the installer.
 ```
 
 It configures an x64 Release build with Vulkan disabled, builds the native runtime, runs CTest, creates an isolated PyInstaller environment, assembles the package, and validates both executable hashes against the manifest. It requires CMake 3.24+, Visual Studio C++ x64 build tools, and Python 3.10+. The AI Workspace repository provides a one-click launcher that runs this engine build and then builds the app installer.
