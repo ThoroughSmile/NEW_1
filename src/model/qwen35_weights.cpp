@@ -160,8 +160,15 @@ void Qwen35WeightStore::linear(
         const auto payload = model_.tensor_payload(*descriptor);
 
         if (batch_size == 1 && descriptor->ggml_type == 8) {
-#if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
+#if INFERENCE_HAS_AVX2_FMA_KERNEL
+            if (capabilities.fma == FeatureSupport::Supported) {
+                ggml_q8_0_matvec_f32_avx2_fma(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+#if INFERENCE_HAS_AVX2_KERNEL
             if (capabilities.avx2 == FeatureSupport::Supported) {
                 ggml_q8_0_matvec_f32_avx2(
                     payload, output_features, input_features, input, output);
@@ -174,8 +181,15 @@ void Qwen35WeightStore::linear(
         }
 
         if (batch_size == 1 && descriptor->ggml_type == 12) {
-#if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
+#if INFERENCE_HAS_AVX2_FMA_KERNEL
+            if (capabilities.fma == FeatureSupport::Supported) {
+                ggml_q4_k_matvec_f32_avx2_fma(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+#if INFERENCE_HAS_AVX2_KERNEL
             if (capabilities.avx2 == FeatureSupport::Supported) {
                 ggml_q4_k_matvec_f32_avx2(
                     payload, output_features, input_features, input, output);
@@ -188,8 +202,15 @@ void Qwen35WeightStore::linear(
         }
 
         if (batch_size == 1 && descriptor->ggml_type == 14) {
-#if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
+#if INFERENCE_HAS_AVX2_FMA_KERNEL
+            if (capabilities.fma == FeatureSupport::Supported) {
+                ggml_q6_k_matvec_f32_avx2_fma(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+#if INFERENCE_HAS_AVX2_KERNEL
             if (capabilities.avx2 == FeatureSupport::Supported) {
                 ggml_q6_k_matvec_f32_avx2(
                     payload, output_features, input_features, input, output);

@@ -77,7 +77,10 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
             src/cpu/matmul_f32_avx2_fma.cpp
             src/cpu/q4k_matvec_avx2.cpp
             src/cpu/q6k_matvec_avx2.cpp
-            src/cpu/q8_0_matvec_avx2.cpp)
+            src/cpu/q8_0_matvec_avx2.cpp
+            src/cpu/q4k_matvec_avx2_fma.cpp
+            src/cpu/q6k_matvec_avx2_fma.cpp
+            src/cpu/q8_0_matvec_avx2_fma.cpp)
         set(INFERENCE_HAS_AVX2_KERNEL 1)
         if(MSVC)
             set_source_files_properties(
@@ -86,6 +89,9 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 src/cpu/q4k_matvec_avx2.cpp
                 src/cpu/q6k_matvec_avx2.cpp
                 src/cpu/q8_0_matvec_avx2.cpp
+                src/cpu/q4k_matvec_avx2_fma.cpp
+                src/cpu/q6k_matvec_avx2_fma.cpp
+                src/cpu/q8_0_matvec_avx2_fma.cpp
                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         else()
             set_source_files_properties(
@@ -95,7 +101,12 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 src/cpu/q6k_matvec_avx2.cpp
                 src/cpu/q8_0_matvec_avx2.cpp
                 PROPERTIES COMPILE_OPTIONS "-mavx2")
-            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+            set_source_files_properties(
+                src/cpu/matmul_f32_avx2_fma.cpp
+                src/cpu/q4k_matvec_avx2_fma.cpp
+                src/cpu/q6k_matvec_avx2_fma.cpp
+                src/cpu/q8_0_matvec_avx2_fma.cpp
+                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         endif()
     endif()
 endif()
