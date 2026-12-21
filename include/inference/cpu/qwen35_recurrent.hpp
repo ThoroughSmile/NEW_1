@@ -14,6 +14,8 @@ struct Qwen35GatedDeltaState {
     // Reused per-token scratch, sized once with the recurrent state.
     std::vector<float> delta_scratch;
     std::vector<float> decay_scratch;
+    // Per-head reusable workspace for the Gated DeltaNet decayed key vector.
+    std::vector<float> scaled_key_scratch;
 
     Qwen35GatedDeltaState(std::size_t head_count, std::size_t head_dimension);
     void reset() noexcept;
