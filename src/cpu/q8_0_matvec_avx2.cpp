@@ -74,6 +74,32 @@ struct QuantizedQ8ActivationBlock {
     std::array<std::int8_t, 32> values{};
 };
 
+QuantizedQ8ActivationBlock quantize_q8_activation_block(
+    std::span<const float> source) {
+    constexpr std::size_t block_elements = 32U;
+    if (source.size() != block_elements) {
+        throw std::invalid_argument("Q8_0 activation block must contain exactly 32 values.");
+    }
+    QuantizedQ8ActivationBlock block;
+    float maximum = 0.0F;
+    for (const float value : source) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Q8_0 activation contains a non-finite value.");
+        }
+        maximum = std::max(maximum, std::abs(value));
+    }
+    if (maximum == 0.0F) return block;
+
+    const float inverse_scale = 127.0F / maximum;
+    block.scale = 1.0F / inverse_scale;
+    for (std::size_t i = 0; i < block_elements; ++i) {
+        const int quantized = std::clamp(
+            static_cast<int>(std::nearbyint(source[i] * inverse_scale)), -127, 127);
+        block.values[i] = static_cast<std::int8_t>(quantized);
+    }
+    return block;
+}
+
 std::vector<QuantizedQ8ActivationBlock> quantize_q8_activations(
     std::span<const float> input) {
     constexpr std::size_t block_elements = 32U;
@@ -84,17 +110,7 @@ std::vector<QuantizedQ8ActivationBlock> quantize_q8_activations(
     for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
         auto& block = blocks[block_index];
         const auto source = input.subspan(block_index * block_elements, block_elements);
-        float maximum = 0.0F;
-        for (const float value : source) maximum = std::max(maximum, std::abs(value));
-        if (maximum == 0.0F) continue;
-
-        const float inverse_scale = 127.0F / maximum;
-        block.scale = 1.0F / inverse_scale;
-        for (std::size_t i = 0; i < block_elements; ++i) {
-            const int quantized = std::clamp(
-                static_cast<int>(std::nearbyint(source[i] * inverse_scale)), -127, 127);
-            block.values[i] = static_cast<std::int8_t>(quantized);
-        }
+        block = quantize_q8_activation_block(source);
     }
     return blocks;
 }
@@ -184,8 +200,8 @@ std::vector<QuantizedQ8ActivationBlock> quantize_q8_activations_batched(
                 }
                 activation_block[i] = value;
             }
-            auto packed = quantize_q8_activations(activation_block);
-            activations[token * blocks_per_token + block] = packed.front();
+            activations[token * blocks_per_token + block] =
+                quantize_q8_activation_block(activation_block);
         }
     }
     return activations;
