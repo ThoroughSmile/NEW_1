@@ -144,6 +144,49 @@ void test_causal_depthwise_convolution_state() {
     state.reset();
     require(std::all_of(state.values.begin(),state.values.end(),[](float v){return v==0;}),"conv reset");
 }
+void test_wide_ssm_convolution_matches_scalar_reference() {
+    constexpr std::size_t channels = 19;
+    constexpr std::size_t kernel_size = 4;
+    inference::Qwen35ConvState actual(channels, kernel_size);
+    inference::Qwen35ConvState expected(channels, kernel_size);
+    std::vector<float> weights(channels * kernel_size);
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = static_cast<float>(static_cast<int>(i % 17U) - 8) * 0.013F;
+    }
+    std::vector<float> input(channels), actual_output(channels), expected_output(channels);
+    for (std::size_t step = 0; step < 7; ++step) {
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            input[channel] = static_cast<float>(
+                static_cast<int>((channel * 11U + step * 7U) % 29U) - 14) * 0.021F;
+        }
+
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            float sum = 0.0F;
+            for (std::size_t tap = 0; tap + 1U < kernel_size; ++tap) {
+                sum += expected.values[tap * channels + channel]
+                    * weights[channel * kernel_size + tap];
+            }
+            sum += input[channel]
+                * weights[channel * kernel_size + kernel_size - 1U];
+            expected_output[channel] = sum;
+        }
+        std::move(expected.values.begin() + static_cast<std::ptrdiff_t>(channels),
+                  expected.values.end(), expected.values.begin());
+        std::copy(input.begin(), input.end(),
+                  expected.values.begin() + static_cast<std::ptrdiff_t>((kernel_size - 2U) * channels));
+
+        inference::qwen35_ssm_conv_step_f32(input, weights, actual, actual_output);
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            near(actual_output[channel], expected_output[channel], 2e-6F,
+                 "wide SSM convolution output matches scalar reference");
+        }
+        for (std::size_t i = 0; i < actual.values.size(); ++i) {
+            near(actual.values[i], expected.values[i], 0.0F,
+                 "wide SSM convolution history matches scalar reference");
+        }
+    }
+}
+
 void test_invalid_shapes_are_rejected() {
     inference::Qwen35GatedDeltaState state(1,2);
     std::array<float,2> q{1,0},k{1,0},v{1,1},out{};
@@ -155,4 +198,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

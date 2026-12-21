@@ -24,6 +24,13 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     Qwen35GatedDeltaState& state,
     std::span<float> output);
 #endif
+#if INFERENCE_HAS_AVX2_KERNEL
+void qwen35_ssm_conv_step_f32_avx2_unchecked(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    Qwen35ConvState& state,
+    std::span<float> output);
+#endif
 
 namespace {
 
@@ -182,6 +189,19 @@ void qwen35_ssm_conv_step_f32(
     }
     require_finite(input, "SSM convolution input");
     require_finite(kernel_weights, "SSM convolution kernel");
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && state.channels >= 8U
+        && state.kernel_size <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
+        && state.channels <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
+            / state.kernel_size) {
+        qwen35_ssm_conv_step_f32_avx2_unchecked(
+            input, kernel_weights, state, output);
+        return;
+    }
+#endif
 
     for (std::size_t channel = 0; channel < state.channels; ++channel) {
         float sum = 0.0F;

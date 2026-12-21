@@ -1,7 +1,11 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <immintrin.h>
+#include <limits>
 
 namespace inference {
 namespace {
@@ -124,6 +128,63 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
                 state_column, q_head, dimension) * output_scale;
         }
     }
+}
+
+
+void qwen35_ssm_conv_step_f32_avx2_unchecked(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    Qwen35ConvState& state,
+    std::span<float> output) {
+    const std::size_t channels = state.channels;
+    const std::size_t kernel_size = state.kernel_size;
+    std::size_t channel = 0;
+
+    // History and input are channel-contiguous. GGUF convolution weights
+    // are channel-major with a short tap stride, so gather eight channels
+    // of each tap and accumulate taps in the same order as the scalar path.
+    const __m256i channel_offsets = _mm256_setr_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7);
+    for (; channel + 7U < channels; channel += 8U) {
+        const __m256i weight_offsets = _mm256_add_epi32(
+            _mm256_set1_epi32(static_cast<int>(channel * kernel_size)),
+            _mm256_mullo_epi32(
+                channel_offsets, _mm256_set1_epi32(static_cast<int>(kernel_size))));
+        __m256 sum = _mm256_setzero_ps();
+
+        for (std::size_t tap = 0; tap < kernel_size; ++tap) {
+            const float* activation = tap + 1U == kernel_size
+                ? input.data() + channel
+                : state.values.data() + tap * channels + channel;
+            const __m256 x = _mm256_loadu_ps(activation);
+            const __m256i offsets = _mm256_add_epi32(
+                weight_offsets, _mm256_set1_epi32(static_cast<int>(tap)));
+            const __m256 weights = _mm256_i32gather_ps(
+                kernel_weights.data(), offsets, static_cast<int>(sizeof(float)));
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(x, weights));
+        }
+        _mm256_storeu_ps(output.data() + channel, sum);
+    }
+
+    // Scalar tail for a channel count that is not a multiple of eight.
+    for (; channel < channels; ++channel) {
+        float sum = 0.0F;
+        for (std::size_t tap = 0; tap + 1U < kernel_size; ++tap) {
+            sum += state.values[tap * channels + channel]
+                * kernel_weights[channel * kernel_size + tap];
+        }
+        sum += input[channel]
+            * kernel_weights[channel * kernel_size + kernel_size - 1U];
+        output[channel] = sum;
+    }
+
+    if (kernel_size > 2U) {
+        std::move(state.values.begin() + static_cast<std::ptrdiff_t>(channels),
+                  state.values.end(), state.values.begin());
+    }
+    const auto last_offset = (kernel_size - 2U) * channels;
+    std::copy(input.begin(), input.end(),
+              state.values.begin() + static_cast<std::ptrdiff_t>(last_offset));
 }
 
 } // namespace inference

@@ -1,0 +1,67 @@
+name: Temporary CPU kernel acceptance
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native build, tests, and CPU benchmark (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Decode and prefill microbench
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./build/Release/inference_cpu_microbench.exe
+          else
+            ./build/inference_cpu_microbench
+          fi
+      - name: Download and verify Qwen3.5 0.8B Q4_K_M
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        shell: bash
+        run: |
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output Qwen3.5-0.8B-Q4_K_M.gguf \
+            https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          model = Path("Qwen3.5-0.8B-Q4_K_M.gguf")
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          digest = hashlib.sha256()
+          with model.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          if actual != expected:
+              raise SystemExit(f"Qwen GGUF SHA-256 mismatch: {actual}")
+          print(f"Verified model bytes={model.stat().st_size}, sha256={actual}")
+          PY
+      - name: Real Qwen3.5 model timing and per-kernel profiling
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+          else
+            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+          fi
