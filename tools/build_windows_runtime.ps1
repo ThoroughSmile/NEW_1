@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9._-]{1,80}$')]
-    [string]$Version = "0.1.0-preview.4",
+    [string]$Version = "0.1.0-preview.5",
     [string]$OutputDirectory = "",
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
@@ -65,9 +65,14 @@ if (-not (Test-Path $Python)) {
 }
 if (-not (Test-Path $Python)) { throw "The package Python environment could not be created." }
 
-& $Python -c "import PyInstaller"
+$PyInstallerCheck = & $Python -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Invoke-Checked $Python @("-m", "pip", "install", "PyInstaller==6.22.3") $RepositoryRoot
+    Write-Host "Installing the pinned PyInstaller package into the isolated build environment..." -ForegroundColor Yellow
+    Invoke-Checked $Python @("-m", "pip", "install", "--disable-pip-version-check", "PyInstaller==6.22.3") $RepositoryRoot
+}
+& $Python -c "import PyInstaller; print('PyInstaller', PyInstaller.__version__)"
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller is still unavailable after dependency installation."
 }
 
 Invoke-Checked "cmake" @(
