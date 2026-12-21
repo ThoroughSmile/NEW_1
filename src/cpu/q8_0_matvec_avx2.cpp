@@ -82,14 +82,29 @@ void q8_rows(
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
             const float scale = q8_half_to_float(q8_u16(packed, 0));
             const auto activation = block * block_elements;
-            __m256 sum = _mm256_setzero_ps();
-            for (std::size_t i = 0; i < block_elements; i += 8) {
-                const auto* quant_bytes = reinterpret_cast<const __m128i*>(packed.data() + 2 + i);
-                const __m128i quant = _mm_loadl_epi64(quant_bytes);
-                const __m256 quant_f32 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant));
-                const __m256 values = _mm256_loadu_ps(input.data() + activation + i);
-                sum = _mm256_add_ps(sum, _mm256_mul_ps(quant_f32, values));
-            }
+            const __m128i quant0 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(packed.data() + 2U));
+            const __m128i quant1 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(packed.data() + 10U));
+            const __m128i quant2 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(packed.data() + 18U));
+            const __m128i quant3 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(packed.data() + 26U));
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant0));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant1));
+            const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant2));
+            const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant3));
+            const __m256 x0 = _mm256_loadu_ps(input.data() + activation);
+            const __m256 x1 = _mm256_loadu_ps(input.data() + activation + 8U);
+            const __m256 x2 = _mm256_loadu_ps(input.data() + activation + 16U);
+            const __m256 x3 = _mm256_loadu_ps(input.data() + activation + 24U);
+            const __m256 product0 = _mm256_mul_ps(q0, x0);
+            const __m256 product1 = _mm256_mul_ps(q1, x1);
+            const __m256 product2 = _mm256_mul_ps(q2, x2);
+            const __m256 product3 = _mm256_mul_ps(q3, x3);
+            const __m256 sum = _mm256_add_ps(
+                _mm256_add_ps(product0, product1),
+                _mm256_add_ps(product2, product3));
             alignas(32) float lanes[8];
             _mm256_store_ps(lanes, sum);
             float block_sum = 0.0F;

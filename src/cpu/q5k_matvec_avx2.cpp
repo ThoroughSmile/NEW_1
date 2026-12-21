@@ -93,8 +93,10 @@ void q5k_rows(
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * row_bytes, row_bytes);
-        __m256 sum_low = _mm256_setzero_ps();
-        __m256 sum_high = _mm256_setzero_ps();
+        __m256 sum_low_even = _mm256_setzero_ps();
+        __m256 sum_low_odd = _mm256_setzero_ps();
+        __m256 sum_high_even = _mm256_setzero_ps();
+        __m256 sum_high_odd = _mm256_setzero_ps();
 
         for (std::size_t block = 0; block < columns / block_elements; ++block) {
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
@@ -109,6 +111,9 @@ void q5k_rows(
             std::uint8_t mask1 = 1;
             std::uint8_t mask2 = 2;
             for (std::size_t chunk = 0; chunk < block_elements; chunk += 64) {
+                const bool odd_chunk = ((chunk / 64U) & 1U) != 0U;
+                __m256& active_low = odd_chunk ? sum_low_odd : sum_low_even;
+                __m256& active_high = odd_chunk ? sum_high_odd : sum_high_even;
                 std::uint8_t scale = 0, minimum = 0;
                 q5_get_scale_min(scale_index, scales, scale, minimum);
                 const __m256 d1 = _mm256_set1_ps(d * static_cast<float>(scale));
@@ -146,8 +151,8 @@ void q5k_rows(
                         input.data() + activation_base + chunk + 32U + i);
                     const __m256 w1 = _mm256_sub_ps(_mm256_mul_ps(q1, d1), m1);
                     const __m256 w2 = _mm256_sub_ps(_mm256_mul_ps(q2, d2), m2);
-                    sum_low = _mm256_add_ps(sum_low, _mm256_mul_ps(w1, x1));
-                    sum_high = _mm256_add_ps(sum_high, _mm256_mul_ps(w2, x2));
+                    active_low = _mm256_add_ps(active_low, _mm256_mul_ps(w1, x1));
+                    active_high = _mm256_add_ps(active_high, _mm256_mul_ps(w2, x2));
                 }
                 scale_index += 2;
                 mask1 = static_cast<std::uint8_t>(mask1 << 2U);
@@ -155,6 +160,8 @@ void q5k_rows(
             }
         }
 
+        const __m256 sum_low = _mm256_add_ps(sum_low_even, sum_low_odd);
+        const __m256 sum_high = _mm256_add_ps(sum_high_even, sum_high_odd);
         alignas(32) float low_lanes[8];
         alignas(32) float high_lanes[8];
         _mm256_store_ps(low_lanes, sum_low);
