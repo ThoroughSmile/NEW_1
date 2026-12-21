@@ -82,36 +82,81 @@ int main(int argc, char** argv) {
             throw std::length_error("Prompt plus requested generation exceeds the 4096-token first-release context.");
         }
 
-        const auto prefill_started = Clock::now();
-        std::vector<float> logits = context.forward_tokens(prompt_tokens);
-        const auto prefill_finished = Clock::now();
-
-        std::size_t output_tokens = 0;
-        const auto decode_started = Clock::now();
-        for (std::size_t generated = 0; generated < max_new_tokens; ++generated) {
-            const auto next = greedy_token(logits);
-            if (model->tokenizer().is_end_of_turn(next)) break;
-
-            ++output_tokens;
-            const std::vector<std::uint32_t> piece{next};
-            const auto decoded = model->tokenizer().decode(piece, true);
-            std::cout.write(decoded.data(), static_cast<std::streamsize>(decoded.size()));
-            std::cout.flush();
-
-            if (generated + 1U < max_new_tokens) {
-                logits = context.forward_token(next);
-            }
-        }
-        const auto decode_finished = Clock::now();
-        std::cout << '\n';
-
+        struct GenerationSample {
+            double prefill_ms{};
+            double decode_ms{};
+            std::vector<std::uint32_t> output_tokens;
+        };
         const auto milliseconds = [](Clock::time_point begin, Clock::time_point end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
         };
-        const double decode_ms = milliseconds(decode_started, decode_finished);
+        const auto generate_once = [&]() {
+            context.reset();
+            GenerationSample sample;
+            const auto prefill_started = Clock::now();
+            auto logits = context.forward_tokens(prompt_tokens);
+            const auto prefill_finished = Clock::now();
+            sample.prefill_ms = milliseconds(prefill_started, prefill_finished);
+
+            const auto decode_started = Clock::now();
+            sample.output_tokens.reserve(max_new_tokens);
+            for (std::size_t generated = 0; generated < max_new_tokens; ++generated) {
+                const auto next = greedy_token(logits);
+                if (model->tokenizer().is_end_of_turn(next)) break;
+                sample.output_tokens.push_back(next);
+                if (generated + 1U < max_new_tokens) {
+                    logits = context.forward_token(next);
+                }
+            }
+            const auto decode_finished = Clock::now();
+            sample.decode_ms = milliseconds(decode_started, decode_finished);
+            return sample;
+        };
+
+        // One warmup primes persistent workers and one-time runtime paths.
+        (void)generate_once();
+        constexpr std::size_t benchmark_repetitions = 5;
+        std::vector<GenerationSample> samples;
+        samples.reserve(benchmark_repetitions);
+        for (std::size_t repetition = 0; repetition < benchmark_repetitions; ++repetition) {
+            samples.push_back(generate_once());
+        }
+
+        const auto& output_tokens = samples.front().output_tokens;
+        if (output_tokens.empty()) {
+            throw std::runtime_error("The benchmark prompt produced no output tokens.");
+        }
+        for (const auto& sample : samples) {
+            if (sample.output_tokens != output_tokens) {
+                throw std::runtime_error("Greedy model output changed between identical benchmark repetitions.");
+            }
+        }
+
+        const auto median = [](std::vector<double> values) {
+            std::sort(values.begin(), values.end());
+            return values[values.size() / 2U];
+        };
+        std::vector<double> prefill_samples;
+        std::vector<double> decode_samples;
+        prefill_samples.reserve(samples.size());
+        decode_samples.reserve(samples.size());
+        for (const auto& sample : samples) {
+            prefill_samples.push_back(sample.prefill_ms);
+            decode_samples.push_back(sample.decode_ms);
+        }
+        const double prefill_ms = median(std::move(prefill_samples));
+        const double decode_ms = median(std::move(decode_samples));
+        const auto output_token_count = output_tokens.size();
         const double tokens_per_second = decode_ms > 0.0
-            ? static_cast<double>(output_tokens) * 1000.0 / decode_ms
+            ? static_cast<double>(output_token_count) * 1000.0 / decode_ms
             : 0.0;
+
+        std::string response;
+        for (const auto token : output_tokens) {
+            const std::vector<std::uint32_t> piece{token};
+            response += model->tokenizer().decode(piece, true);
+        }
+        std::cout << response << '\n';
 
         std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> gguf_type_stats;
         for (const auto& tensor : model->gguf().file.tensors) {
@@ -128,8 +173,10 @@ int main(int argc, char** argv) {
                   << "MODEL_LOAD_MS=" << milliseconds(load_started, load_finished) << '\n'
                   << "CONTEXT_INIT_MS=" << milliseconds(context_started, context_finished) << '\n'
                   << "PROMPT_TOKENS=" << prompt_tokens.size() << '\n'
-                  << "PREFILL_MS=" << milliseconds(prefill_started, prefill_finished) << '\n'
-                  << "OUTPUT_TOKENS=" << output_tokens << '\n'
+                  << "BENCHMARK_WARMUP_RUNS=1" << '\n'
+                  << "BENCHMARK_REPETITIONS=" << benchmark_repetitions << '\n'
+                  << "PREFILL_MS=" << prefill_ms << '\n'
+                  << "OUTPUT_TOKENS=" << output_token_count << '\n'
                   << "DECODE_MS=" << decode_ms << '\n'
                   << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n'
                   << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
