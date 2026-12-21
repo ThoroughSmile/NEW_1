@@ -34,6 +34,19 @@ void ggml_q8_0_matvec_f32_avx2(
 
 // Fused Q4_K matrix-vector projection. Rows are contiguous GGUF output rows.
 // The AVX2 implementation is compiled only when an x86 AVX2 kernel is available.
+void ggml_q5_k_matvec_f32(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+void ggml_q5_k_matvec_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
 void ggml_q4_k_matvec_f32(
     std::span<const std::byte> encoded,
     std::size_t rows,

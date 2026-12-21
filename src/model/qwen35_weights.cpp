@@ -187,6 +187,21 @@ void Qwen35WeightStore::linear(
             return;
         }
 
+
+        if (batch_size == 1 && descriptor->ggml_type == 13) {
+#if INFERENCE_HAS_AVX2_KERNEL
+            static const CpuCapabilities capabilities = detect_cpu_capabilities();
+            if (capabilities.avx2 == FeatureSupport::Supported) {
+                ggml_q5_k_matvec_f32_avx2(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+            ggml_q5_k_matvec_f32(
+                payload, output_features, input_features, input, output);
+            return;
+        }
+
         if (batch_size == 1 && descriptor->ggml_type == 14) {
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();

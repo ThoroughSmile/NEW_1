@@ -232,6 +232,92 @@ void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
             "Q8_0 batched prefill uses bounded tiles without retaining full FP32 weights");
 }
 
+
+void append_q5k_row(std::vector<std::byte>& storage, std::uint8_t seed) {
+    std::vector<std::byte> block(176, std::byte{0});
+    put_u16(block, 0, 0x3c00U); // d = 1
+    put_u16(block, 2, 0x0000U); // dmin = 0
+    for (std::size_t i = 0; i < 4; ++i) block[4 + i] = std::byte{1};
+    for (std::size_t i = 0; i < 4; ++i) block[8 + i] = std::byte{0};
+    for (std::size_t i = 0; i < 4; ++i) block[12 + i] = std::byte{1};
+    for (std::size_t i = 0; i < 32; ++i) {
+        block[16 + i] = static_cast<std::byte>((i * 17U + seed * 13U) & 0xffU);
+    }
+    for (std::size_t i = 0; i < 128; ++i) {
+        block[48 + i] = static_cast<std::byte>((i * 29U + seed * 7U) & 0xffU);
+    }
+    storage.insert(storage.end(), block.begin(), block.end());
+}
+
+inference::GGUFLoadedModel make_q5k_model() {
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q5.weight";
+    weight.dimensions = {256, 2};
+    weight.element_count = 512;
+    weight.ggml_type = 13;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = 352;
+    model.file.tensors.push_back(weight);
+
+    append_q5k_row(model.tensor_storage, 3);
+    append_q5k_row(model.tensor_storage, 9);
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+    return model;
+}
+
+void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
+    const auto model = make_q5k_model();
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(256);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<float>(static_cast<int>(i % 23U) - 11) / 17.0F;
+    }
+
+    std::vector<float> output(2);
+    weights.linear("test.q5.weight", input, 1, output);
+    std::vector<float> scalar_output(2);
+    inference::ggml_q5_k_matvec_f32(
+        model.tensor_payload(model.file.tensors.front()), 2, 256, input, scalar_output);
+
+    std::vector<float> expected(2);
+    for (std::size_t row = 0; row < 2; ++row) {
+        std::vector<float> decoded(256);
+        const auto row_payload = model.tensor_payload(model.file.tensors.front())
+            .subspan(row * 176U, 176U);
+        inference::dequantize_ggml_to_f32(13, row_payload, decoded);
+        for (std::size_t i = 0; i < 256; ++i) expected[row] += decoded[i] * input[i];
+        require(std::abs(output[row] - expected[row]) < 2e-3F,
+                "Q5_K AVX2/direct matrix-vector projection matches reference decoder");
+        require(std::abs(scalar_output[row] - expected[row]) < 2e-3F,
+                "portable scalar Q5_K matrix-vector projection matches reference decoder");
+    }
+
+    std::vector<float> half_input = input;
+    for (float& value : half_input) value *= 0.5F;
+    std::vector<float> expected_half(2);
+    inference::ggml_q5_k_matvec_f32(
+        model.tensor_payload(model.file.tensors.front()), 2, 256, half_input, expected_half);
+    std::vector<float> batched_input(256 * 2);
+    for (std::size_t i = 0; i < 256; ++i) {
+        batched_input[i * 2] = input[i];
+        batched_input[i * 2 + 1] = half_input[i];
+    }
+    std::vector<float> batched_output(2 * 2);
+    weights.linear("test.q5.weight", batched_input, 2, batched_output);
+    for (std::size_t row = 0; row < 2; ++row) {
+        require(std::abs(batched_output[row * 2] - expected[row]) < 2e-3F
+                    && std::abs(batched_output[row * 2 + 1] - expected_half[row]) < 2e-3F,
+                "Q5_K tiled batched projection matches scalar reference");
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q5_K projection does not materialize a full FP32 tensor");
+}
+
 void test_q6k_direct_matvec_matches_decoder() {
     const auto model = make_q6k_model();
     inference::Qwen35WeightStore weights(model);
@@ -408,6 +494,7 @@ void test_rejects_bad_tensor_rank_and_batch_sizes() {
 int main() {
     try {
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
+        test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q5k_q6k_projections_use_bounded_scratch();

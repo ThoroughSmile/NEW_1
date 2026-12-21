@@ -427,4 +427,69 @@ void ggml_q8_0_matvec_f32(
     }
 }
 
+void ggml_q5_k_matvec_f32(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output) {
+    constexpr std::size_t block_elements = 256;
+    constexpr std::size_t block_bytes = 176;
+    if (rows == 0 || columns == 0 || columns % block_elements != 0
+        || input.size() != columns || output.size() != rows
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q5_K matrix-vector dimensions are invalid.");
+    }
+    const auto expected_bytes = ggml_storage_size_bytes(13, rows * columns);
+    const auto row_bytes = ggml_storage_size_bytes(13, columns);
+    if (!expected_bytes || !row_bytes || encoded.size() != *expected_bytes) {
+        throw std::invalid_argument("Q5_K matrix-vector payload size does not match its dimensions.");
+    }
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto row_data = encoded.subspan(row * *row_bytes, *row_bytes);
+        float total = 0.0F;
+        for (std::size_t block = 0; block < columns / block_elements; ++block) {
+            const auto packed = row_data.subspan(block * block_bytes, block_bytes);
+            const float d = half_to_float(u16(packed, 0));
+            const float dmin = half_to_float(u16(packed, 2));
+            const auto scales = packed.subspan(4, 12);
+            const auto high_bits = packed.subspan(16, 32);
+            const auto low_bits = packed.subspan(48, 128);
+            const auto activation_base = block * block_elements;
+
+            int scale_index = 0;
+            std::uint8_t mask1 = 1;
+            std::uint8_t mask2 = 2;
+            for (std::size_t chunk = 0; chunk < block_elements; chunk += 64) {
+                std::uint8_t scale = 0, minimum = 0;
+                get_scale_min_k4(scale_index, scales, scale, minimum);
+                const float d1 = d * static_cast<float>(scale);
+                const float m1 = dmin * static_cast<float>(minimum);
+                get_scale_min_k4(scale_index + 1, scales, scale, minimum);
+                const float d2 = d * static_cast<float>(scale);
+                const float m2 = dmin * static_cast<float>(minimum);
+
+                const auto quant_offset = chunk / 2;
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const auto low = u8(low_bits, quant_offset + i);
+                    const auto high = u8(high_bits, i);
+                    const auto q1 = static_cast<unsigned>(low & 0x0fU)
+                        + ((high & mask1) != 0U ? 16U : 0U);
+                    const auto q2 = static_cast<unsigned>(low >> 4U)
+                        + ((high & mask2) != 0U ? 16U : 0U);
+                    total += input[activation_base + chunk + i]
+                        * (d1 * static_cast<float>(q1) - m1);
+                    total += input[activation_base + chunk + 32U + i]
+                        * (d2 * static_cast<float>(q2) - m2);
+                }
+                scale_index += 2;
+                mask1 = static_cast<std::uint8_t>(mask1 << 2U);
+                mask2 = static_cast<std::uint8_t>(mask2 << 2U);
+            }
+        }
+        output[row] = total;
+    }
+}
+
 } // namespace inference
