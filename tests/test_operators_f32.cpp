@@ -1,4 +1,6 @@
 #include "inference/cpu/operators_f32.hpp"
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
