@@ -13,5 +13,38 @@ void test_l2(){std::array<float,3>x{3,4,0},y{};inference::l2_normalize_f32(x,1e-
 void test_activations(){std::array<float,3>x{-2,0,2},y{};inference::silu_f32(x,y);near(y[0],-2/(1+std::exp(2.F)),1e-6F,"SiLU");inference::sigmoid_f32(x,y);near(y[2],1/(1+std::exp(-2.F)),1e-6F,"sigmoid");inference::softplus_f32(x,y);near(y[2],2+std::log1p(std::exp(-2.F)),1e-6F,"softplus");std::array<float,3>u{1,2,3};inference::swiglu_f32(x,u,y);near(y[2],2/(1+std::exp(-2.F))*3,1e-6F,"SwiGLU");}
 void test_softmax(){std::array<float,3>x{1000,1001,999},y{};inference::softmax_f32(x,y);float d=1+std::exp(-1.F)+std::exp(-2.F);near(y[0],std::exp(-1.F)/d,1e-6F,"softmax 0");near(y[1],1/d,1e-6F,"softmax 1");std::array<float,3>masked{-INFINITY,-INFINITY,-INFINITY};inference::softmax_f32(masked,y);require(y==std::array<float,3>{0,0,0},"all masked row");}
 void test_invalid(){bool fail=false;try{std::array<float,2>x{1,2};std::array<float,1>w{1};std::array<float,2>y{};inference::rms_norm_f32(x,w,1e-6F,y);}catch(const std::invalid_argument&){fail=true;}require(fail,"shape mismatch");}
+void test_norm_validation_preserves_output() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    std::array<float, 3> input{1.0F, nan, 3.0F};
+    std::array<float, 3> weight{1.0F, 2.0F, 3.0F};
+    std::array<float, 3> output{41.0F, 42.0F, 43.0F};
+    bool failed = false;
+    try { inference::rms_norm_f32(input, weight, 1e-6F, output); }
+    catch (const std::invalid_argument&) { failed = true; }
+    require(failed, "RMSNorm rejects non-finite input");
+    require(output == std::array<float, 3>{41.0F, 42.0F, 43.0F},
+            "RMSNorm validates all input before writing output");
+
+    input = {1.0F, 2.0F, 3.0F};
+    weight = {1.0F, inf, 3.0F};
+    failed = false;
+    try { inference::rms_norm_f32(input, weight, 1e-6F, output); }
+    catch (const std::invalid_argument&) { failed = true; }
+    require(failed, "RMSNorm rejects non-finite weight");
+    require(output == std::array<float, 3>{41.0F, 42.0F, 43.0F},
+            "RMSNorm leaves output unchanged for invalid weights");
 }
-int main(){try{test_norm();test_l2();test_activations();test_softmax();test_invalid();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+
+void test_l2_validation_preserves_output() {
+    std::array<float, 3> input{1.0F, 2.0F, std::numeric_limits<float>::infinity()};
+    std::array<float, 3> output{51.0F, 52.0F, 53.0F};
+    bool failed = false;
+    try { inference::l2_normalize_f32(input, 1e-6F, output); }
+    catch (const std::invalid_argument&) { failed = true; }
+    require(failed, "L2 normalization rejects non-finite input");
+    require(output == std::array<float, 3>{51.0F, 52.0F, 53.0F},
+            "L2 normalization validates input before writing output");
+}
+}
+int main(){try{test_norm();test_l2();test_activations();test_softmax();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

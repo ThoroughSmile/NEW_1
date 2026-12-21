@@ -30,10 +30,17 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
     require_equal_sizes(input.size(), weight.size(), "RMSNorm weight");
     require_equal_sizes(input.size(), output.size(), "RMSNorm output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("RMSNorm epsilon must be a finite positive value.");
-    require_finite(input, "RMSNorm input"); require_finite(weight, "RMSNorm weight");
     if (input.empty()) return;
     double sum_squares = 0.0;
-    for (float value : input) sum_squares += static_cast<double>(value) * value;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (!std::isfinite(input[i])) {
+            throw std::invalid_argument("RMSNorm input contains a non-finite value.");
+        }
+        if (!std::isfinite(weight[i])) {
+            throw std::invalid_argument("RMSNorm weight contains a non-finite value.");
+        }
+        sum_squares += static_cast<double>(input[i]) * input[i];
+    }
     const double mean_square = sum_squares / static_cast<double>(input.size());
     const float scale = static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(epsilon)));
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * scale * weight[i];
@@ -49,9 +56,14 @@ void rms_norm_gated_f32(std::span<const float> input, std::span<const float> wei
 void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<float> output) {
     require_equal_sizes(input.size(), output.size(), "L2-normalization output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("L2-normalization epsilon must be finite and positive.");
-    require_finite(input, "L2-normalization input"); if (input.empty()) return;
+    if (input.empty()) return;
     double sum_squares = 0.0;
-    for (float value : input) sum_squares += static_cast<double>(value) * value;
+    for (float value : input) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("L2-normalization input contains a non-finite value.");
+        }
+        sum_squares += static_cast<double>(value) * value;
+    }
     const float inverse_norm = static_cast<float>(1.0 / std::sqrt(sum_squares + static_cast<double>(epsilon)));
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * inverse_norm;
 }
