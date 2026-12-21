@@ -47,8 +47,12 @@ class RuntimePackageBuilderTests(unittest.TestCase):
                 "--output-dir", str(output),
                 "--version", version,
             ]
+            host_system = platform.system()
+            host_machine = platform.machine()
             with (
                 patch.object(sys, "argv", argv),
+                patch.object(package_module.platform, "system", return_value=host_system),
+                patch.object(package_module.platform, "machine", return_value=host_machine),
                 patch.object(package_module.subprocess, "run", side_effect=fake_pyinstaller),
             ):
                 self.assertEqual(package_module.main(), 0)
@@ -109,8 +113,12 @@ class RuntimePackageBuilderTests(unittest.TestCase):
                 "--output-dir", str(output),
                 "--version", version,
             ]
+            host_system = platform.system()
+            host_machine = platform.machine()
             with (
                 patch.object(sys, "argv", argv),
+                patch.object(package_module.platform, "system", return_value=host_system),
+                patch.object(package_module.platform, "machine", return_value=host_machine),
                 patch.object(
                     package_module.subprocess,
                     "run",
