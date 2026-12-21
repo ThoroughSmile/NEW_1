@@ -20,6 +20,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore model and llama.cpp benchmark cache
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        uses: actions/cache@v4
+        with:
+          path: |
+            Qwen3.5-0.8B-Q4_K_M.gguf
+            llama-cpp-baseline
+          key: cpu-inference-${{ runner.os }}-qwen035-q4km-fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526-llama-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
       - name: Build
@@ -30,11 +38,11 @@ jobs:
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
         run: |
-          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
-            --output Qwen3.5-0.8B-Q4_K_M.gguf \
-            https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
-          python - <<'PY'
-          import hashlib
+          if [ ! -s Qwen3.5-0.8B-Q4_K_M.gguf ]; then
+            curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+              --output Qwen3.5-0.8B-Q4_K_M.gguf \
+              https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          fi
           from pathlib import Path
 
           model = Path("Qwen3.5-0.8B-Q4_K_M.gguf")
@@ -69,6 +77,10 @@ jobs:
               raise SystemExit("Custom engine did not emit prompt token IDs.")
           pathlib.Path("short_prompt_token_ids.txt").write_text(ids[-1] + "\n", encoding="utf-8")
           PY
+          REUSE_ARGS=()
+          if [ -d llama-cpp-baseline/llama.cpp/.git ] && [ -d llama-cpp-baseline/llama.cpp/build ]; then
+            REUSE_ARGS+=(--reuse-existing)
+          fi
           python tools/benchmark_llama_cpp.py \
             --model Qwen3.5-0.8B-Q4_K_M.gguf \
             --work-dir llama-cpp-baseline \
@@ -76,6 +88,7 @@ jobs:
             --threads 4 \
             --generation-tokens 9 \
             --repetitions 5
+            "${REUSE_ARGS[@]}"
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
