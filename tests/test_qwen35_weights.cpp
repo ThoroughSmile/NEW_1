@@ -469,18 +469,20 @@ void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
         model.tensor_payload(model.file.tensors.front()), 2, 256, input, scalar_output);
 
     std::vector<float> expected(2);
+    std::vector<float> absolute_dot_bounds(2);
+    std::vector<float> absolute_half_dot_bounds(2);
     for (std::size_t row = 0; row < 2; ++row) {
         std::vector<float> decoded(256);
         const auto row_payload = model.tensor_payload(model.file.tensors.front())
             .subspan(row * 176U, 176U);
         inference::dequantize_ggml_to_f32(13, row_payload, decoded);
         for (std::size_t i = 0; i < 256; ++i) expected[row] += decoded[i] * input[i];
-        float absolute_dot_bound = 0.0F;
         for (std::size_t i = 0; i < 256; ++i) {
-            absolute_dot_bound += std::abs(decoded[i] * input[i]);
+            absolute_dot_bounds[row] += std::abs(decoded[i] * input[i]);
+            absolute_half_dot_bounds[row] += std::abs(decoded[i] * half_input[i]);
         }
         require(std::abs(output[row] - expected[row])
-                    <= 0.012F * absolute_dot_bound + 0.01F,
+                    <= 0.012F * absolute_dot_bounds[row] + 0.01F,
                 "Q5_K Q8_K integer-dot projection stays within quantization error");
         require(std::abs(scalar_output[row] - expected[row]) < 2e-3F,
                 "portable scalar Q5_K matrix-vector projection matches reference decoder");
@@ -499,16 +501,10 @@ void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
     std::vector<float> batched_output(2 * 2);
     weights.linear("test.q5.weight", batched_input, 2, batched_output);
     for (std::size_t row = 0; row < 2; ++row) {
-        float absolute_dot_bound = 0.0F;
-        float absolute_half_dot_bound = 0.0F;
-        for (std::size_t i = 0; i < 256; ++i) {
-            absolute_dot_bound += std::abs(decoded[i] * input[i]);
-            absolute_half_dot_bound += std::abs(decoded[i] * half_input[i]);
-        }
         require(std::abs(batched_output[row * 2] - expected[row])
-                    <= 0.012F * absolute_dot_bound + 0.01F
+                    <= 0.012F * absolute_dot_bounds[row] + 0.01F
                     && std::abs(batched_output[row * 2 + 1] - expected_half[row])
-                    <= 0.012F * absolute_half_dot_bound + 0.01F,
+                    <= 0.012F * absolute_half_dot_bounds[row] + 0.01F,
                 "Q5_K batched Q8_K integer-dot projection matches the scalar reference within quantization error");
     }
     require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
