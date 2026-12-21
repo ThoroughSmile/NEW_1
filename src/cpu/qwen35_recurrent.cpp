@@ -108,6 +108,7 @@ void qwen35_gated_delta_step_f32(
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
         && state.dimension >= 8U && state.dimension % 8U == 0U) {
         qwen35_gated_delta_step_f32_avx2_unchecked(
             q, k, v, beta, state, output);
@@ -196,6 +197,7 @@ void qwen35_ssm_conv_step_f32(
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
         && state.channels >= 8U
         && state.kernel_size <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
         && state.channels <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
