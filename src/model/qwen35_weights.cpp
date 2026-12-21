@@ -235,29 +235,6 @@ void Qwen35WeightStore::linear(
         }
 
         if (descriptor->ggml_type == 12) {
-            // Larger prefill batches benefit from an F32 GEMM: AVX2 can
-            // process eight prompt tokens in parallel for each input feature.
-            // The decoded tensor is retained in the existing bounded weight
-            // cache, while single-token decode continues to use Q4_K kernels.
-            constexpr std::size_t f32_prefill_batch_threshold = 16U;
-            if (batch_size >= f32_prefill_batch_threshold) {
-                const auto cached_weight = tensors_.find(weight_name);
-                const auto remaining_decoded_bytes = max_decoded_bytes_ - decoded_bytes_;
-                const bool weight_already_decoded = cached_weight != tensors_.end();
-                const bool weight_fits_decoded_cache =
-                    descriptor->element_count <= remaining_decoded_bytes / sizeof(float);
-                if (weight_already_decoded || weight_fits_decoded_cache) {
-                    const auto& weight = tensor(weight_name);
-                    const ConstMatrixViewF32 lhs{
-                        weight.values.data(), output_features, input_features, input_features};
-                    const ConstMatrixViewF32 rhs{
-                        input.data(), input_features, batch_size, batch_size};
-                    const MatrixViewF32 result{
-                        output.data(), output_features, batch_size, batch_size};
-                    matmul_f32_optimized(lhs, rhs, result);
-                    return;
-                }
-            }
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
