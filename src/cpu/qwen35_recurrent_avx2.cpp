@@ -174,27 +174,19 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
     const std::size_t kernel_size = state.kernel_size;
     std::size_t channel = 0;
 
-    // History and input are channel-contiguous. GGUF convolution weights
-    // are channel-major with a short tap stride, so gather eight channels
-    // of each tap and accumulate taps in the same order as the scalar path.
-    const __m256i channel_offsets = _mm256_setr_epi32(
-        0, 1, 2, 3, 4, 5, 6, 7);
+    // History, input, and cached convolution weights are all tap-major
+    // / channel-contiguous. Each eight-channel tap is now a single vector
+    // load rather than a gather from the channel-major GGUF tensor.
     for (; channel + 7U < channels; channel += 8U) {
-        const __m256i weight_offsets = _mm256_add_epi32(
-            _mm256_set1_epi32(static_cast<int>(channel * kernel_size)),
-            _mm256_mullo_epi32(
-                channel_offsets, _mm256_set1_epi32(static_cast<int>(kernel_size))));
         __m256 sum = _mm256_setzero_ps();
 
         for (std::size_t tap = 0; tap < kernel_size; ++tap) {
             const float* activation = tap + 1U == kernel_size
                 ? input.data() + channel
                 : state.values.data() + tap * channels + channel;
+            const float* tap_weights = kernel_weights.data() + tap * channels + channel;
             const __m256 x = _mm256_loadu_ps(activation);
-            const __m256i offsets = _mm256_add_epi32(
-                weight_offsets, _mm256_set1_epi32(static_cast<int>(tap)));
-            const __m256 weights = _mm256_i32gather_ps(
-                kernel_weights.data(), offsets, static_cast<int>(sizeof(float)));
+            const __m256 weights = _mm256_loadu_ps(tap_weights);
             sum = _mm256_add_ps(sum, _mm256_mul_ps(x, weights));
         }
         _mm256_storeu_ps(output.data() + channel, sum);
@@ -205,10 +197,10 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
         float sum = 0.0F;
         for (std::size_t tap = 0; tap + 1U < kernel_size; ++tap) {
             sum += state.values[tap * channels + channel]
-                * kernel_weights[channel * kernel_size + tap];
+                * kernel_weights[tap * channels + channel];
         }
         sum += input[channel]
-            * kernel_weights[channel * kernel_size + kernel_size - 1U];
+            * kernel_weights[(kernel_size - 1U) * channels + channel];
         output[channel] = sum;
     }
 
