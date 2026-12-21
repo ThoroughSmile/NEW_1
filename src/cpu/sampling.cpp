@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -19,6 +20,33 @@ std::uint32_t sample_logits_f32(
     }
     if (!std::isfinite(config.top_p) || config.top_p <= 0.0F || config.top_p > 1.0F) {
         throw std::invalid_argument("Top-p must be in the interval (0, 1].");
+    }
+
+    // Greedy decoding only needs the maximum. Avoid constructing a
+    // vocabulary-sized candidate vector for every generated token.
+    if (config.temperature == 0.0F) {
+        bool found = false;
+        float best_logit = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_token = 0;
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            const float value = logits[i];
+            if (std::isnan(value) || value == std::numeric_limits<float>::infinity()) {
+                throw std::invalid_argument("Logit vector contains NaN or positive infinity.");
+            }
+            if (value == -std::numeric_limits<float>::infinity()) continue;
+            if (i > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("Vocabulary index exceeds the supported token ID range.");
+            }
+            // Iteration is ascending and strict comparison preserves the
+            // existing lower-token-ID tie break.
+            if (!found || value > best_logit) {
+                found = true;
+                best_logit = value;
+                best_token = static_cast<std::uint32_t>(i);
+            }
+        }
+        if (!found) throw std::invalid_argument("All logits are negative infinity.");
+        return best_token;
     }
 
     std::vector<std::pair<float, std::uint32_t>> candidates;
@@ -40,15 +68,16 @@ std::uint32_t sample_logits_f32(
         if (left.first != right.first) return left.first > right.first;
         return left.second < right.second;
     };
-    if (config.temperature == 0.0F) {
-        const auto best = std::max_element(candidates.begin(), candidates.end(),
-            [&descending](const auto& left, const auto& right) { return descending(right, left); });
-        return best->second;
-    }
-
-    std::sort(candidates.begin(), candidates.end(), descending);
     if (config.top_k != 0 && candidates.size() > config.top_k) {
+        // The chat server commonly asks for a small top-k (for example, 40)
+        // from a vocabulary with hundreds of thousands of tokens. Select and
+        // sort only the retained prefix instead of sorting the whole vocabulary.
+        const auto middle = candidates.begin()
+            + static_cast<std::ptrdiff_t>(config.top_k);
+        std::partial_sort(candidates.begin(), middle, candidates.end(), descending);
         candidates.resize(config.top_k);
+    } else {
+        std::sort(candidates.begin(), candidates.end(), descending);
     }
 
     const double maximum = static_cast<double>(candidates.front().first);
