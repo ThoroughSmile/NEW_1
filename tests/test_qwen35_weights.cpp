@@ -73,6 +73,44 @@ inference::GGUFLoadedModel make_q4k_model() {
     return model;
 }
 
+void append_q4k_superblock(std::vector<std::byte>& storage, std::uint8_t seed) {
+    std::vector<std::byte> block(144, std::byte{0});
+    put_u16(block, 0, 0x3c00U); // d = 1
+    put_u16(block, 2, 0x3800U); // dmin = 0.5
+    for (std::size_t i = 0; i < 4; ++i) {
+        block[4 + i] = std::byte{1};    // scale indices 0..3
+        block[8 + i] = std::byte{2};    // minimum indices 0..3
+        block[12 + i] = std::byte{0x21}; // packed scale/minimum indices 4..7
+    }
+    for (std::size_t i = 0; i < 128; ++i) {
+        block[16 + i] = static_cast<std::byte>((i * 37U + seed * 19U) & 0xffU);
+    }
+    storage.insert(storage.end(), block.begin(), block.end());
+}
+
+inference::GGUFLoadedModel make_q4k_multiblock_model() {
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q4.multiblock.weight";
+    weight.dimensions = {512, 2};
+    weight.element_count = 1024;
+    weight.ggml_type = 12;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = 576;
+    model.file.tensors.push_back(weight);
+
+    for (std::uint8_t row = 0; row < 2; ++row) {
+        append_q4k_superblock(model.tensor_storage, static_cast<std::uint8_t>(row + 3U));
+        append_q4k_superblock(model.tensor_storage, static_cast<std::uint8_t>(row + 9U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+    return model;
+}
+
 inference::GGUFLoadedModel make_model() {
     inference::GGUFLoadedModel model;
     model.file.tensor_ranges_validated = true;
@@ -348,6 +386,38 @@ void test_q6k_direct_matvec_matches_decoder() {
             "Q6_K projection does not materialize a full FP32 tensor");
 }
 
+void test_q4k_direct_matvec_matches_decoder_with_minimums() {
+    const auto model = make_q4k_multiblock_model();
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(512);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<float>(static_cast<int>(i % 31U) - 15) / 19.0F;
+    }
+
+    std::vector<float> output(2);
+    weights.linear("test.q4.multiblock.weight", input, 1, output);
+    std::vector<float> scalar_output(2);
+    inference::ggml_q4_k_matvec_f32(
+        model.tensor_payload(model.file.tensors.front()), 2, 512, input, scalar_output);
+
+    for (std::size_t row = 0; row < 2; ++row) {
+        std::vector<float> decoded(512);
+        const auto row_payload = model.tensor_payload(model.file.tensors.front())
+            .subspan(row * 288U, 288U);
+        inference::dequantize_ggml_to_f32(12, row_payload, decoded);
+        float expected = 0.0F;
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            expected += decoded[i] * input[i];
+        }
+        require(std::abs(output[row] - expected) < 2e-2F,
+                "Q4_K AVX2/direct matrix-vector projection matches decoder with nonzero minima");
+        require(std::abs(scalar_output[row] - expected) < 2e-2F,
+                "Q4_K portable scalar matrix-vector projection matches decoder with nonzero minima");
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q4_K multiblock projection does not retain a full FP32 weight matrix");
+}
+
 void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
     const auto model = make_q4k_model();
     inference::Qwen35WeightStore weights(model);
@@ -496,6 +566,7 @@ int main() {
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q4k_direct_matvec_matches_decoder_with_minimums();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();

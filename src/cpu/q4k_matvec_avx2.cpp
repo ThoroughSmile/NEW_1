@@ -121,6 +121,10 @@ void q4k_rows(
                 const __m256 m2 = _mm256_set1_ps(dmin * static_cast<float>(minimum));
 
                 const auto quant_offset = chunk / 2;
+                __m256 low_dot = _mm256_setzero_ps();
+                __m256 low_activation_sum = _mm256_setzero_ps();
+                __m256 high_dot = _mm256_setzero_ps();
+                __m256 high_activation_sum = _mm256_setzero_ps();
                 for (std::size_t i = 0; i < 32; i += 8) {
                     const auto* qptr = reinterpret_cast<const __m128i*>(
                         quants.data() + quant_offset + i);
@@ -133,11 +137,17 @@ void q4k_rows(
                         input.data() + activation_base + output_offset + i);
                     const __m256 xhigh = _mm256_loadu_ps(
                         input.data() + activation_base + output_offset + 32 + i);
-                    const __m256 wlow = _mm256_sub_ps(_mm256_mul_ps(qlow_f, d1), m1);
-                    const __m256 whigh = _mm256_sub_ps(_mm256_mul_ps(qhigh_f, d2), m2);
-                    active_low = _mm256_add_ps(active_low, _mm256_mul_ps(wlow, xlow));
-                    active_high = _mm256_add_ps(active_high, _mm256_mul_ps(whigh, xhigh));
+                    low_dot = _mm256_add_ps(low_dot, _mm256_mul_ps(qlow_f, xlow));
+                    low_activation_sum = _mm256_add_ps(low_activation_sum, xlow);
+                    high_dot = _mm256_add_ps(high_dot, _mm256_mul_ps(qhigh_f, xhigh));
+                    high_activation_sum = _mm256_add_ps(high_activation_sum, xhigh);
                 }
+                active_low = _mm256_add_ps(active_low, _mm256_sub_ps(
+                    _mm256_mul_ps(low_dot, d1),
+                    _mm256_mul_ps(low_activation_sum, m1)));
+                active_high = _mm256_add_ps(active_high, _mm256_sub_ps(
+                    _mm256_mul_ps(high_dot, d2),
+                    _mm256_mul_ps(high_activation_sum, m2)));
                 output_offset += 64;
                 scale_index += 2;
             }
