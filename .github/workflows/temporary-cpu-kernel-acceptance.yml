@@ -43,6 +43,8 @@ jobs:
               --output Qwen3.5-0.8B-Q4_K_M.gguf \
               https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
           fi
+          python - <<'PY'
+          import hashlib
           from pathlib import Path
 
           model = Path("Qwen3.5-0.8B-Q4_K_M.gguf")
@@ -87,7 +89,7 @@ jobs:
             --token-ids-file short_prompt_token_ids.txt \
             --threads 4 \
             --generation-tokens 9 \
-            --repetitions 5
+            --repetitions 5 \
             "${REUSE_ARGS[@]}"
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]')
