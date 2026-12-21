@@ -181,7 +181,7 @@ void ggml_q6_k_matvec_f32_avx2(
 
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     const auto available_threads = std::max<std::uint32_t>(1, capabilities.logical_processors);
-    const auto thread_count = rows * columns >= 16'000'000U
+    const auto thread_count = rows * columns >= 2'500'000U
         ? std::min<std::size_t>(8, std::min<std::size_t>(available_threads, rows))
         : 1U;
     const auto rows_per_thread = (rows + thread_count - 1U) / thread_count;

@@ -117,7 +117,9 @@ int main(int argc, char** argv) {
                   << "PREFILL_MS=" << milliseconds(prefill_started, prefill_finished) << '\n'
                   << "OUTPUT_TOKENS=" << output_tokens << '\n'
                   << "DECODE_MS=" << decode_ms << '\n'
-                  << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n';
+                  << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n'
+                  << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
+                  << "DECODED_F32_WEIGHT_TENSOR_COUNT=" << model->weights().cached_tensor_count() << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Inference failed: " << error.what() << '\n';
