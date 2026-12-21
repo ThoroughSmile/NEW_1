@@ -85,7 +85,10 @@ void q6k_rows(
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * row_bytes, row_bytes);
-        __m256 total_vector = _mm256_setzero_ps();
+        __m256 sum_q1 = _mm256_setzero_ps();
+        __m256 sum_q2 = _mm256_setzero_ps();
+        __m256 sum_q3 = _mm256_setzero_ps();
+        __m256 sum_q4 = _mm256_setzero_ps();
 
         for (std::size_t block = 0; block < columns / block_elements; ++block) {
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
@@ -153,14 +156,17 @@ void q6k_rows(
                     const __m256 w2 = _mm256_mul_ps(q2, d2);
                     const __m256 w3 = _mm256_mul_ps(q3, d3);
                     const __m256 w4 = _mm256_mul_ps(q4, d4);
-                    total_vector = _mm256_add_ps(total_vector, _mm256_mul_ps(w1, x1));
-                    total_vector = _mm256_add_ps(total_vector, _mm256_mul_ps(w2, x2));
-                    total_vector = _mm256_add_ps(total_vector, _mm256_mul_ps(w3, x3));
-                    total_vector = _mm256_add_ps(total_vector, _mm256_mul_ps(w4, x4));
+                    sum_q1 = _mm256_add_ps(sum_q1, _mm256_mul_ps(w1, x1));
+                    sum_q2 = _mm256_add_ps(sum_q2, _mm256_mul_ps(w2, x2));
+                    sum_q3 = _mm256_add_ps(sum_q3, _mm256_mul_ps(w3, x3));
+                    sum_q4 = _mm256_add_ps(sum_q4, _mm256_mul_ps(w4, x4));
                 }
             }
         }
 
+        const __m256 total_low = _mm256_add_ps(sum_q1, sum_q2);
+        const __m256 total_high = _mm256_add_ps(sum_q3, sum_q4);
+        const __m256 total_vector = _mm256_add_ps(total_low, total_high);
         alignas(32) float lanes[8];
         _mm256_store_ps(lanes, total_vector);
         float total = 0.0F;
