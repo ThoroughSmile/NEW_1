@@ -1,10 +1,11 @@
 #include "inference/model/dequantize.hpp"
 
-#include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <immintrin.h>
 #include <limits>
@@ -61,18 +62,85 @@ void validate_q8_matvec(
     if (!required || encoded.size() != *required) {
         throw std::invalid_argument("Q8_0 matrix-vector payload size does not match its dimensions.");
     }
+    for (const float value : input) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Q8_0 matrix-vector input contains a non-finite activation.");
+        }
+    }
+}
+
+struct QuantizedQ8ActivationBlock {
+    float scale{0.0F};
+    std::array<std::int8_t, 32> values{};
+};
+
+std::vector<QuantizedQ8ActivationBlock> quantize_q8_activations(
+    std::span<const float> input) {
+    constexpr std::size_t block_elements = 32U;
+    if (input.empty() || input.size() % block_elements != 0U) {
+        throw std::invalid_argument("Q8_0 activation input must contain complete 32-value blocks.");
+    }
+    std::vector<QuantizedQ8ActivationBlock> blocks(input.size() / block_elements);
+    for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        auto& block = blocks[block_index];
+        const auto source = input.subspan(block_index * block_elements, block_elements);
+        float maximum = 0.0F;
+        for (const float value : source) maximum = std::max(maximum, std::abs(value));
+        if (maximum == 0.0F) continue;
+
+        const float inverse_scale = 127.0F / maximum;
+        block.scale = 1.0F / inverse_scale;
+        for (std::size_t i = 0; i < block_elements; ++i) {
+            const int quantized = std::clamp(
+                static_cast<int>(std::nearbyint(source[i] * inverse_scale)), -127, 127);
+            block.values[i] = static_cast<std::int8_t>(quantized);
+        }
+    }
+    return blocks;
+}
+
+inline float horizontal_sum_8(__m256 values) noexcept {
+    __m128 sum = _mm_add_ps(
+        _mm256_castps256_ps128(values),
+        _mm256_extractf128_ps(values, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
+    return _mm_cvtss_f32(sum);
+}
+
+float q8_integer_dot_32(
+    std::span<const std::byte> weight_quantized,
+    const QuantizedQ8ActivationBlock& activation) noexcept {
+    const __m256i weight = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(weight_quantized.data()));
+    const __m256i input = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(activation.values.data()));
+
+    const __m128i weight_low_bytes = _mm256_castsi256_si128(weight);
+    const __m128i weight_high_bytes = _mm256_extracti128_si256(weight, 1);
+    const __m128i input_low_bytes = _mm256_castsi256_si128(input);
+    const __m128i input_high_bytes = _mm256_extracti128_si256(input, 1);
+
+    const __m256i weight_low = _mm256_cvtepi8_epi16(weight_low_bytes);
+    const __m256i weight_high = _mm256_cvtepi8_epi16(weight_high_bytes);
+    const __m256i input_low = _mm256_cvtepi8_epi16(input_low_bytes);
+    const __m256i input_high = _mm256_cvtepi8_epi16(input_high_bytes);
+
+    const __m256i dot_low = _mm256_madd_epi16(weight_low, input_low);
+    const __m256i dot_high = _mm256_madd_epi16(weight_high, input_high);
+    const __m256i dot = _mm256_add_epi32(dot_low, dot_high);
+    return horizontal_sum_8(_mm256_cvtepi32_ps(dot));
 }
 
 void q8_rows(
     std::span<const std::byte> encoded,
     std::size_t columns,
-    std::span<const float> input,
+    std::span<const QuantizedQ8ActivationBlock> activations,
     std::span<float> output,
     std::size_t row_begin,
     std::size_t row_end) {
-    // Q8_0 stores one FP16 scale followed by 32 signed 8-bit values per block.
-    constexpr std::size_t block_elements = 32;
-    constexpr std::size_t block_bytes = 34;
+    constexpr std::size_t block_elements = 32U;
+    constexpr std::size_t block_bytes = 34U;
     const auto row_bytes = *ggml_storage_size_bytes(8, columns);
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
@@ -80,36 +148,11 @@ void q8_rows(
         float total = 0.0F;
         for (std::size_t block = 0; block < columns / block_elements; ++block) {
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
-            const float scale = q8_half_to_float(q8_u16(packed, 0));
-            const auto activation = block * block_elements;
-            const __m128i quant0 = _mm_loadl_epi64(
-                reinterpret_cast<const __m128i*>(packed.data() + 2U));
-            const __m128i quant1 = _mm_loadl_epi64(
-                reinterpret_cast<const __m128i*>(packed.data() + 10U));
-            const __m128i quant2 = _mm_loadl_epi64(
-                reinterpret_cast<const __m128i*>(packed.data() + 18U));
-            const __m128i quant3 = _mm_loadl_epi64(
-                reinterpret_cast<const __m128i*>(packed.data() + 26U));
-            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant0));
-            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant1));
-            const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant2));
-            const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(quant3));
-            const __m256 x0 = _mm256_loadu_ps(input.data() + activation);
-            const __m256 x1 = _mm256_loadu_ps(input.data() + activation + 8U);
-            const __m256 x2 = _mm256_loadu_ps(input.data() + activation + 16U);
-            const __m256 x3 = _mm256_loadu_ps(input.data() + activation + 24U);
-            const __m256 product0 = _mm256_mul_ps(q0, x0);
-            const __m256 product1 = _mm256_mul_ps(q1, x1);
-            const __m256 product2 = _mm256_mul_ps(q2, x2);
-            const __m256 product3 = _mm256_mul_ps(q3, x3);
-            const __m256 sum = _mm256_add_ps(
-                _mm256_add_ps(product0, product1),
-                _mm256_add_ps(product2, product3));
-            alignas(32) float lanes[8];
-            _mm256_store_ps(lanes, sum);
-            float block_sum = 0.0F;
-            for (const float lane : lanes) block_sum += lane;
-            total += scale * block_sum;
+            const auto& activation = activations[block];
+            if (activation.scale == 0.0F) continue;
+            const float weight_scale = q8_half_to_float(q8_u16(packed, 0));
+            const float dot = q8_integer_dot_32(packed.subspan(2U, 32U), activation);
+            total += (weight_scale * activation.scale) * dot;
         }
         output[row] = total;
     }
@@ -124,6 +167,7 @@ void ggml_q8_0_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output) {
     validate_q8_matvec(encoded, rows, columns, input, output);
+    const auto activations = quantize_q8_activations(input);
 
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
@@ -132,12 +176,12 @@ void ggml_q8_0_matvec_f32_avx2(
         const auto grain = std::max<std::size_t>(
             8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
         pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
-            q8_rows(encoded, columns, input, output, begin, end);
+            q8_rows(encoded, columns, activations, output, begin, end);
         });
         return;
     }
 
-    q8_rows(encoded, columns, input, output, 0, rows);
+    q8_rows(encoded, columns, activations, output, 0, rows);
 }
 
 } // namespace inference
