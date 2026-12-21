@@ -91,3 +91,20 @@ Hosted GitHub Actions runners have four logical processors in these runs.
 Measurements vary between separate hosted jobs, so comparisons should use
 repeated runs and should not be treated as a prediction of local laptop
 throughput. The target of 20 generated tokens/second has not yet been met.
+
+The Gated DeltaNet recurrent step has a runtime-dispatched AVX2 path.
+It vectorizes state decay and key-scaled state updates, and evaluates the
+per-column key/query dot products using four independent SIMD accumulators.
+The portable scalar implementation remains the fallback. A repeated
+two-head, 128-dimensional reference test compares both outputs and updated
+state against an independent scalar implementation.
+
+
+The first full-model run with the AVX2 recurrent-state path completed on
+both Linux and Windows with all native tests passing and deterministic greedy
+output. On the Windows AMD AVX-512 hosted runner, decode measured 19.06
+tokens/second versus 17.45 in the preceding run with a similar CPU feature
+profile. Quantized projection timings were nearly unchanged, while the
+unattributed remainder of decode time dropped. Hosted runner allocation
+varies, so this is evidence of a useful improvement rather than a guaranteed
+local throughput figure.
