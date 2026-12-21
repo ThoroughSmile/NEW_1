@@ -126,7 +126,7 @@ void Qwen35WeightStore::linear(
     }
 
     const auto* descriptor = model_.find_tensor(weight_name);
-    if (batch_size == 1 && descriptor && descriptor->dimensions.size() == 2
+    if (descriptor && descriptor->dimensions.size() == 2
         && (descriptor->ggml_type == 12 || descriptor->ggml_type == 13
             || descriptor->ggml_type == 14)) {
         if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
@@ -136,11 +136,15 @@ void Qwen35WeightStore::linear(
         const auto input_features = static_cast<std::size_t>(descriptor->dimensions[0]);
         const auto output_features = static_cast<std::size_t>(descriptor->dimensions[1]);
         if (input_features == 0 || output_features == 0
-            || input.size() != input_features || output.size() != output_features) {
+            || batch_size > std::numeric_limits<std::size_t>::max() / input_features
+            || batch_size > std::numeric_limits<std::size_t>::max() / output_features
+            || input.size() != input_features * batch_size
+            || output.size() != output_features * batch_size) {
             throw std::invalid_argument("Quantized linear input/output spans do not match the weight dimensions.");
         }
+
         const auto payload = model_.tensor_payload(*descriptor);
-        if (descriptor->ggml_type == 12) {
+        if (batch_size == 1 && descriptor->ggml_type == 12) {
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported) {
@@ -154,9 +158,9 @@ void Qwen35WeightStore::linear(
             return;
         }
 
-        // Q5_K/Q6_K are decoded in small row tiles rather than retained as a
-        // full FP32 copy. This bounds scratch memory independently of vocab size.
-        constexpr std::size_t tile_rows = 32;
+        // Quantized matrices stay compressed. Decode only a bounded row tile,
+        // then multiply that tile against one or more activation columns.
+        constexpr std::size_t tile_rows = 16;
         const auto row_storage_bytes =
             ggml_storage_size_bytes(descriptor->ggml_type, input_features);
         if (!row_storage_bytes) {
@@ -165,12 +169,13 @@ void Qwen35WeightStore::linear(
         std::vector<float> decoded(tile_rows * input_features);
         for (std::size_t row_begin = 0; row_begin < output_features; row_begin += tile_rows) {
             const auto rows = std::min(tile_rows, output_features - row_begin);
-            if (rows > std::numeric_limits<std::size_t>::max() / input_features) {
+            if (rows > std::numeric_limits<std::size_t>::max() / input_features
+                || rows > std::numeric_limits<std::size_t>::max() / *row_storage_bytes) {
                 throw GGUFError("Quantized linear tile dimensions overflow size_t.");
             }
             const auto element_count = rows * input_features;
             const auto tile_bytes = ggml_storage_size_bytes(descriptor->ggml_type, element_count);
-            if (!tile_bytes || row_begin > std::numeric_limits<std::size_t>::max() / *row_storage_bytes) {
+            if (!tile_bytes) {
                 throw GGUFError("Quantized linear tile storage dimensions are invalid.");
             }
             const auto byte_offset = row_begin * *row_storage_bytes;
@@ -182,8 +187,8 @@ void Qwen35WeightStore::linear(
                 descriptor->ggml_type, payload.subspan(byte_offset, *tile_bytes), tile);
             matmul_f32_optimized(
                 {tile.data(), rows, input_features, input_features},
-                {input.data(), input_features, 1, 1},
-                {output.data() + row_begin, rows, 1, 1});
+                {input.data(), input_features, batch_size, batch_size},
+                {output.data() + row_begin * batch_size, rows, batch_size, batch_size});
         }
         return;
     }

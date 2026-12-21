@@ -114,6 +114,21 @@ void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
                 && std::abs(output[1] - 896.0F) < 1e-3F,
             "Q4_K direct matrix-vector projection");
 
+    std::vector<float> batched_input(256 * 2);
+    for (std::size_t i = 0; i < 256; ++i) {
+        batched_input[i * 2] = 1.0F;
+        batched_input[i * 2 + 1] = 2.0F;
+    }
+    std::vector<float> batched_output(2 * 2);
+    weights.linear("test.q4.weight", batched_input, 2, batched_output);
+    require(std::abs(batched_output[0] - 384.0F) < 1e-3F
+                && std::abs(batched_output[1] - 768.0F) < 1e-3F
+                && std::abs(batched_output[2] - 896.0F) < 1e-3F
+                && std::abs(batched_output[3] - 1792.0F) < 1e-3F,
+            "Q4_K tiled batched projection");
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q4_K batched projection does not materialize a full FP32 tensor");
+
     std::vector<float> scalar_output(2);
     const auto& q4_tensor = model.file.tensors.front();
     inference::ggml_q4_k_matvec_f32(
@@ -161,6 +176,11 @@ void test_q5k_q6k_projections_use_bounded_scratch() {
         weights.linear("test.quantized.weight", input, 1, output);
         require(output[0] == 0.0F && output[1] == 0.0F,
                 "zero-filled Q5_K/Q6_K projection");
+        const std::vector<float> batched_input(256 * 2, 0.5F);
+        std::vector<float> batched_output(2 * 2, 123.0F);
+        weights.linear("test.quantized.weight", batched_input, 2, batched_output);
+        require(batched_output == std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F},
+                "zero-filled Q5_K/Q6_K batched projection");
         require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
                 "Q5_K/Q6_K projection does not retain a full decoded tensor");
     }
