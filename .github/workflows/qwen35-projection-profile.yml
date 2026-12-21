@@ -78,33 +78,47 @@ jobs:
           import pathlib
           import re
 
-          text = pathlib.Path("prefill_projection_profile.log").read_text(
+          log = pathlib.Path("prefill_projection_profile.log").read_text(
               encoding="utf-8", errors="replace"
           )
-          total = re.findall(r"^PREFILL_MS=([0-9.]+)$", text, flags=re.MULTILINE)
-          if not total:
-              raise SystemExit("Profile run did not report PREFILL_MS.")
-          entries = re.findall(
-              r"^KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\S+) "
-              r"CALLS_PER_RUN=(\d+) AVG_US_PER_RUN=([0-9.]+) "
-              r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)$",
-              text,
-              flags=re.MULTILINE,
+          prefill = re.findall(r"^PREFILL_MS=([0-9.]+)$", log, flags=re.MULTILINE)
+          enabled = re.findall(r"^KERNEL_PROFILE_ENABLED=(\\d+)$", log, flags=re.MULTILINE)
+          if not prefill or not enabled or enabled[-1] != "1":
+              raise SystemExit("Profile run did not emit enabled projection timings.")
+
+          entries = []
+          phase = None
+          pattern = re.compile(
+              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\\S+) "
+              r"CALLS_PER_RUN=(\\d+) AVG_US_PER_RUN=([0-9.]+) "
+              r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)"
           )
+          for line in log.splitlines():
+              if line.startswith("KERNEL_PROFILE_PHASE="):
+                  phase = line.split("=", 1)[1]
+              elif phase == "PREFILL" and line.startswith("KERNEL_PROFILE_TENSOR="):
+                  match = pattern.fullmatch(line)
+                  if not match:
+                      raise SystemExit("A prefill profile line had an unexpected format.")
+                  entries.append(match.groups())
           if not entries:
-              raise SystemExit("No projection profiles were emitted; profiling may be disabled.")
+              raise SystemExit("No prefill projection timings were emitted.")
+
           by_type = collections.defaultdict(float)
           for name, tensor_type, calls, elapsed_us, encoded_mib in entries:
               by_type[tensor_type] += float(elapsed_us)
           projection_ms = sum(by_type.values()) / 1000.0
-          prefill_ms = float(total[-1])
+          prefill_ms = float(prefill[-1])
+          print(f"PROFILE_PHASE=PREFILL")
           print(f"PROFILED_PREFILL_MS={prefill_ms:.3f}")
-          print(f"PROJECTION_TIME_SUM_MS={projection_ms:.3f}")
-          print(f"PROJECTION_SHARE_OF_PREFILL={projection_ms / prefill_ms * 100.0:.2f}%")
-          print("PROJECTION_TIME_BY_TYPE:")
-          for tensor_type, elapsed_us in sorted(by_type.items(), key=lambda item: item[1], reverse=True):
+          print(f"PREFILL_PROJECTION_TIME_SUM_MS={projection_ms:.3f}")
+          print(f"PREFILL_PROJECTION_SHARE={projection_ms / prefill_ms * 100.0:.2f}%")
+          print("PREFILL_PROJECTION_TIME_BY_TYPE:")
+          for tensor_type, elapsed_us in sorted(
+              by_type.items(), key=lambda item: item[1], reverse=True
+          ):
               print(f"  {tensor_type}: {elapsed_us / 1000.0:.3f} ms")
-          print("TOP_20_TENSORS:")
+          print("TOP_20_PREFILL_TENSORS:")
           for name, tensor_type, calls, elapsed_us, encoded_mib in sorted(
               entries, key=lambda item: float(item[3]), reverse=True
           )[:20]:
