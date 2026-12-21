@@ -520,31 +520,25 @@ void q4k_rows_q8k_batched_token_tiles(
             const auto scales = packed.subspan(4U, 12U);
             const auto quants = packed.subspan(16U, 128U);
 
+            std::array<__m256i, 8> quantized_groups{};
             std::array<int, 8> group_scales{};
             std::array<int, 8> group_minimums{};
-            q4k_unpack_scale_min(scales, group_scales, group_minimums);
+            q4k_prepare_groups(
+                quants, scales, quantized_groups, group_scales, group_minimums);
 
-            // Q4_K stores 32 low-nibble values followed by 32 high-nibble
-            // values in each 32-byte pair. Read four packed bytes directly and
-            // form one four-value pattern per token chunk. This avoids
-            // expanding eight full YMM groups and copying them to temporary
-            // byte arrays before the dot products.
-            constexpr std::uint32_t low_nibble_mask = 0x0f0f0f0fU;
+            // Convert each unpacked 32-byte Q4 group into eight packed four-value
+            // patterns. A pattern is broadcast across eight tokens at once.
+            alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q4_bytes{};
             std::array<std::array<std::uint32_t, 8>, 8> q4_patterns{};
-            for (std::size_t pair = 0; pair < 4U; ++pair) {
-                const auto* packed_pair = quants.data() + pair * 32U;
-                const std::size_t low_group = pair * 2U;
-                const std::size_t high_group = low_group + 1U;
+            for (std::size_t group = 0; group < 8U; ++group) {
+                _mm256_storeu_si256(
+                    reinterpret_cast<__m256i*>(q4_bytes[group].data()),
+                    quantized_groups[group]);
                 for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
-                    std::uint32_t packed_quants = 0;
                     std::memcpy(
-                        &packed_quants,
-                        packed_pair + chunk * sizeof(std::uint32_t),
-                        sizeof(packed_quants));
-                    q4_patterns[low_group][chunk] =
-                        packed_quants & low_nibble_mask;
-                    q4_patterns[high_group][chunk] =
-                        (packed_quants >> 4U) & low_nibble_mask;
+                        &q4_patterns[group][chunk],
+                        q4_bytes[group].data() + chunk * 4U,
+                        sizeof(std::uint32_t));
                 }
             }
 
