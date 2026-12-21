@@ -6,7 +6,7 @@ This document is the authoritative checklist for the first usable engine release
 
 - One supported model family and size: Qwen3.5 0.8B text generation.
 - Model format: GGUF, with the quantization types actually supported by the current decoder.
-- Execution: CPU only for model inference. The Vulkan F32 backend remains diagnostic and is not connected to the Qwen graph.
+- Execution: CPU only for model inference, with a four-thread maximum for the first-release low-power laptop target. The Vulkan F32 backend remains diagnostic and is not connected to the Qwen graph.
 - Context ceiling: 4096 tokens.
 - Interface: local loopback OpenAI-compatible `/v1/chat/completions`, with streaming.
 - Target package: Windows x64 first; Linux CPU build remains a CI target.
