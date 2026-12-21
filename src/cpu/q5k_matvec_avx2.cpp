@@ -179,6 +179,15 @@ struct QuantizedQ8KActivationBlock {
     std::array<std::int16_t, 16> sums{};
 };
 
+// Eight-token Q5_K prefill tile. Each weight group is consumed across eight
+// independent tokens, with four contiguous features per token lane.
+struct alignas(32) Q5KActivationTile {
+    std::array<float, 8> scales{};
+    std::array<std::int8_t, 2048> values{};
+    // [16-value Q8_K subblock][token lane].
+    std::array<std::int16_t, 128> sums{};
+};
+
 QuantizedQ8KActivationBlock quantize_q8k_activation_block(
     std::span<const float> source) {
     constexpr std::size_t block_elements = 256U;
@@ -406,6 +415,192 @@ void q5k_rows_q8k_batched(
     }
 }
 
+
+std::vector<Q5KActivationTile> q5k_make_activation_tiles(
+    std::span<const QuantizedQ8KActivationBlock> activations,
+    std::size_t batch_size,
+    std::size_t blocks_per_row) {
+    constexpr std::size_t tokens_per_tile = 8U;
+    if (batch_size == 0
+        || batch_size > std::numeric_limits<std::size_t>::max() - (tokens_per_tile - 1U)
+        || blocks_per_row > std::numeric_limits<std::size_t>::max() / batch_size
+        || activations.size() != batch_size * blocks_per_row) {
+        throw std::invalid_argument("Q5_K activation tile dimensions are invalid.");
+    }
+
+    const std::size_t token_tiles =
+        (batch_size + tokens_per_tile - 1U) / tokens_per_tile;
+    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / token_tiles) {
+        throw std::invalid_argument("Q5_K activation tile count overflows size_t.");
+    }
+
+    std::vector<Q5KActivationTile> tiles(blocks_per_row * token_tiles);
+    for (std::size_t block = 0; block < blocks_per_row; ++block) {
+        for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
+            auto& tile = tiles[block * token_tiles + tile_index];
+            for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
+                const std::size_t token = tile_index * tokens_per_tile + lane;
+                if (token >= batch_size) continue;
+                const auto& activation = activations[token * blocks_per_row + block];
+                tile.scales[lane] = activation.scale;
+                for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+                    tile.sums[subblock * tokens_per_tile + lane] =
+                        activation.sums[subblock];
+                }
+                for (std::size_t feature = 0; feature < 256U; ++feature) {
+                    const std::size_t chunk = feature / 4U;
+                    const std::size_t within_chunk = feature % 4U;
+                    tile.values[chunk * 32U + lane * 4U + within_chunk] =
+                        activation.values[feature];
+                }
+            }
+        }
+    }
+    return tiles;
+}
+
+void q5k_rows_q8k_batched_token_tiles(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const Q5KActivationTile> activations,
+    std::size_t token_tiles,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    constexpr std::size_t block_elements = 256U;
+    constexpr std::size_t block_bytes = 176U;
+    const auto weight_row_bytes = *ggml_storage_size_bytes(13, columns);
+    const auto blocks_per_row = columns / block_elements;
+    if (token_tiles == 0
+        || blocks_per_row > std::numeric_limits<std::size_t>::max() / token_tiles
+        || activations.size() != blocks_per_row * token_tiles
+        || batch_size == 0 || batch_size > token_tiles * 8U) {
+        throw std::invalid_argument("Q5_K tiled activation dimensions are invalid.");
+    }
+
+    const __m256i ones = _mm256_set1_epi16(1);
+    std::vector<std::array<float, 8>> dot_accumulators(token_tiles);
+    std::vector<std::array<float, 8>> minimum_accumulators(token_tiles);
+
+    for (std::size_t row = row_begin; row < row_end; ++row) {
+        const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
+        for (auto& lanes : dot_accumulators) lanes.fill(0.0F);
+        for (auto& lanes : minimum_accumulators) lanes.fill(0.0F);
+
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
+            const auto [d, dmin] = q5_half_pair_to_float(packed);
+            const auto scales = packed.subspan(4U, 12U);
+            const auto high_bits = packed.subspan(16U, 32U);
+            const auto low_bits = packed.subspan(48U, 128U);
+
+            std::array<__m256i, 8> quantized_groups{};
+            std::array<int, 8> group_scales{};
+            std::array<int, 8> group_minimums{};
+            q5k_prepare_groups(
+                low_bits, high_bits, scales,
+                quantized_groups, group_scales, group_minimums);
+
+            // Repack each 32-value Q5 group into eight four-value patterns.
+            // A broadcast pattern then dots against the corresponding four
+            // activations from all eight tokens in one AVX2 operation.
+            alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q5_bytes{};
+            std::array<std::array<std::uint32_t, 8>, 8> q5_patterns{};
+            for (std::size_t group = 0; group < 8U; ++group) {
+                _mm256_storeu_si256(
+                    reinterpret_cast<__m256i*>(q5_bytes[group].data()),
+                    quantized_groups[group]);
+                for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                    std::memcpy(
+                        &q5_patterns[group][chunk],
+                        q5_bytes[group].data() + chunk * 4U,
+                        sizeof(std::uint32_t));
+                }
+            }
+
+            for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
+                const auto& activation =
+                    activations[block_index * token_tiles + tile_index];
+                __m256i scaled_dot_lanes = _mm256_setzero_si256();
+                __m256i minimum_correction = _mm256_setzero_si256();
+
+                for (std::size_t group = 0; group < 8U; ++group) {
+                    __m256i group_dot = _mm256_setzero_si256();
+                    for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                        const __m256i weight_pattern = _mm256_set1_epi32(
+                            static_cast<int>(q5_patterns[group][chunk]));
+                        const __m256i input_values = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(
+                                activation.values.data() + (group * 8U + chunk) * 32U));
+                        const __m256i paired_products =
+                            _mm256_maddubs_epi16(weight_pattern, input_values);
+                        const __m256i dot = _mm256_madd_epi16(paired_products, ones);
+                        group_dot = _mm256_add_epi32(group_dot, dot);
+                    }
+                    scaled_dot_lanes = _mm256_add_epi32(
+                        scaled_dot_lanes,
+                        _mm256_mullo_epi32(
+                            group_dot, _mm256_set1_epi32(group_scales[group])));
+
+                    // Q5_K minimum correction sums two adjacent 16-value
+                    // Q8_K subblocks independently for each token lane.
+                    const auto sum_offset = group * 2U * 8U;
+                    const __m128i sum0_16 = _mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(
+                            activation.sums.data() + sum_offset));
+                    const __m128i sum1_16 = _mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(
+                            activation.sums.data() + sum_offset + 8U));
+                    const __m256i sum0 = _mm256_cvtepi16_epi32(sum0_16);
+                    const __m256i sum1 = _mm256_cvtepi16_epi32(sum1_16);
+                    const __m256i group_sum = _mm256_add_epi32(sum0, sum1);
+                    minimum_correction = _mm256_add_epi32(
+                        minimum_correction,
+                        _mm256_mullo_epi32(
+                            group_sum, _mm256_set1_epi32(group_minimums[group])));
+                }
+
+                const __m256 activation_scale = _mm256_mul_ps(
+                    _mm256_loadu_ps(activation.scales.data()),
+                    _mm256_set1_ps(d));
+                __m256 accumulated = _mm256_loadu_ps(
+                    dot_accumulators[tile_index].data());
+                accumulated = _mm256_fmadd_ps(
+                    activation_scale, _mm256_cvtepi32_ps(scaled_dot_lanes),
+                    accumulated);
+                _mm256_storeu_ps(
+                    dot_accumulators[tile_index].data(), accumulated);
+
+                const __m256 minimum_scale = _mm256_mul_ps(
+                    _mm256_loadu_ps(activation.scales.data()),
+                    _mm256_set1_ps(dmin));
+                __m256 minimum = _mm256_loadu_ps(
+                    minimum_accumulators[tile_index].data());
+                minimum = _mm256_fmadd_ps(
+                    minimum_scale, _mm256_cvtepi32_ps(minimum_correction),
+                    minimum);
+                _mm256_storeu_ps(
+                    minimum_accumulators[tile_index].data(), minimum);
+            }
+        }
+
+        for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
+            const __m256 dot = _mm256_loadu_ps(dot_accumulators[tile_index].data());
+            const __m256 minimum =
+                _mm256_loadu_ps(minimum_accumulators[tile_index].data());
+            alignas(32) float result[8];
+            _mm256_store_ps(result, _mm256_sub_ps(dot, minimum));
+            for (std::size_t lane = 0; lane < 8U; ++lane) {
+                const std::size_t token = tile_index * 8U + lane;
+                if (token < batch_size) {
+                    output[row * batch_size + token] = result[lane];
+                }
+            }
+        }
+    }
+}
+
 void q5k_rows_q8k_single(
     std::span<const std::byte> encoded,
     std::size_t columns,
@@ -573,6 +768,26 @@ void ggml_q5_k_matmul_f32_avx2(
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
     const auto operations = rows * columns;
+    if (batch_size >= 8U) {
+        const std::size_t token_tiles = (batch_size + 7U) / 8U;
+        auto tiled_activations = q5k_make_activation_tiles(
+            activations, batch_size, blocks_per_row);
+        if (operations >= 750'000U && rows >= available_threads * 2U) {
+            const auto grain = std::max<std::size_t>(
+                8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+            pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+                q5k_rows_q8k_batched_token_tiles(
+                    encoded, columns, tiled_activations, token_tiles,
+                    batch_size, output, begin, end);
+            });
+            return;
+        }
+        q5k_rows_q8k_batched_token_tiles(
+            encoded, columns, tiled_activations, token_tiles,
+            batch_size, output, 0, rows);
+        return;
+    }
+
     if (operations >= 750'000U && rows >= available_threads * 2U) {
         const auto grain = std::max<std::size_t>(
             8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
