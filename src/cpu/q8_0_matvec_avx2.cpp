@@ -168,10 +168,9 @@ void q8_rows(
             const float weight_scale = q8_half_to_float(q8_u16(packed, 0));
             const __m256i dot_lanes =
                 q8_integer_dot_lanes_32(packed.subspan(2U, 32U), activation);
-            const __m256 scaled_dot = _mm256_mul_ps(
-                _mm256_cvtepi32_ps(dot_lanes),
-                _mm256_set1_ps(weight_scale * activation.scale));
-            accumulated_lanes = _mm256_add_ps(accumulated_lanes, scaled_dot);
+            accumulated_lanes = _mm256_fmadd_ps(
+                _mm256_set1_ps(weight_scale * activation.scale),
+                _mm256_cvtepi32_ps(dot_lanes), accumulated_lanes);
         }
         output[row] = horizontal_sum_8(accumulated_lanes);
     }
