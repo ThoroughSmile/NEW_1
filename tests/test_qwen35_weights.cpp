@@ -392,6 +392,48 @@ void test_q6k_direct_matvec_matches_decoder() {
             "Q6_K projection does not materialize a full FP32 tensor");
 }
 
+
+void test_q6k_batched_q8_activation_projection_matches_reference() {
+    constexpr std::size_t batch_size = 3;
+    const auto model = make_q6k_model();
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(256U * batch_size);
+    std::uint32_t random = 0x91e10da5U;
+    for (std::size_t feature = 0; feature < 256U; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            random = random * 1664525U + 1013904223U;
+            const auto signed_value =
+                static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+            input[feature * batch_size + token] =
+                static_cast<float>(signed_value) / 32768.0F;
+        }
+    }
+
+    std::vector<float> output(2U * batch_size);
+    weights.linear("test.q6.weight", input, batch_size, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(256U);
+    for (std::size_t row = 0; row < 2U; ++row) {
+        inference::dequantize_ggml_to_f32(
+            14U, payload.subspan(row * 210U, 210U), decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                const float product = decoded[feature]
+                    * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+            require(std::abs(output[row * batch_size + token] - expected) <= allowed_error,
+                    "Q6_K batched Q8_K projection matches the decoded reference within quantization error");
+        }
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q6_K batched prefill retains compressed weights only");
+}
+
 void test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows() {
     constexpr std::size_t columns = 1024;
     constexpr std::size_t rows = 64;
@@ -635,6 +677,7 @@ int main() {
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
         test_q4k_direct_matvec_matches_decoder_with_minimums();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
