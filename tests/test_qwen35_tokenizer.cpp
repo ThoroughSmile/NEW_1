@@ -134,7 +134,7 @@ void test_special_tokens_and_bos_metadata() {
 void test_chat_template_uses_real_newline_separators() {
     const auto tokenizer = inference::Qwen35Tokenizer::from_gguf(make_tokenizer_fixture());
     const std::string expected =
-        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n";
+        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     require(tokenizer.format_user_prompt("hello") == expected,
             "Qwen chat template uses newline characters, not literal backslash-n text");
 }
