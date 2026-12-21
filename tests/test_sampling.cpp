@@ -20,6 +20,9 @@ void test_greedy_and_tie_breaking(){
 void test_temperature_top_k_top_p(){
  std::mt19937_64 rng(42);const std::array<float,4> logits{10,9,0,-1};
  for(int i=0;i<100;++i)require(inference::sample_logits_f32(logits,{1,1,2},rng)<2,"top-k excludes lower ranked candidates");
+ const std::array<float,4> tied_logits{5,5,5,4};
+ std::mt19937_64 tie_rng(2026);
+ for(int i=0;i<100;++i)require(inference::sample_logits_f32(tied_logits,{1,1,2},tie_rng)<2,"top-k ties retain lower token IDs consistently");
  std::mt19937_64 rng2(42);
  for(int i=0;i<100;++i)require(inference::sample_logits_f32(logits,{1,.01F,0},rng2)==0,"top-p retains the leading candidate");
 }
