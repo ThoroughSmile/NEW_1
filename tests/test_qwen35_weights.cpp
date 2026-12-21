@@ -1,4 +1,5 @@
 #include "inference/model/qwen35_weights.hpp"
+#include "inference/model/dequantize.hpp"
 
 #include <bit>
 #include <cstddef>
