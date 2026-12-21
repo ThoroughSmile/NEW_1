@@ -23,6 +23,12 @@ both recurrent and full-attention layers.
 A process-wide CPU worker pool reuses a bounded set of worker threads across
 large projections. The calling thread participates in each dispatch.
 
+RMSNorm and L2 normalization now combine finite-value validation with the
+existing double-precision sum-of-squares pass, removing redundant full-vector
+reads while preserving validation-before-output behavior. Regression tests
+verify that non-finite inputs or weights are rejected without partially
+modifying the output buffer.
+
 The AVX2 Q4_K and Q5_K dot products now use separate accumulators for
 alternating 64-value chunks, reducing the dependency depth of each partial
 sum. Q8_0 processes its four 8-value groups independently before combining
