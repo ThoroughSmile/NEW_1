@@ -629,6 +629,7 @@ int main() {
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
         test_q4k_direct_matvec_matches_decoder_with_minimums();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q5k_q6k_projections_use_bounded_scratch();
