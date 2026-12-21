@@ -376,9 +376,15 @@ void test_q6k_direct_matvec_matches_decoder() {
             .subspan(row * 210U, 210U);
         inference::dequantize_ggml_to_f32(14, payload, decoded);
         float expected = 0.0F;
-        for (std::size_t i = 0; i < 256; ++i) expected += decoded[i] * input[i];
-        require(std::abs(output[row] - expected) < 2e-2F,
-                "Q6_K AVX2/direct matrix-vector projection matches block decoder");
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t i = 0; i < 256; ++i) {
+            const float product = decoded[i] * input[i];
+            expected += product;
+            absolute_dot_bound += std::abs(product);
+        }
+        const float q8_allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+        require(std::abs(output[row] - expected) <= q8_allowed_error,
+                "Q6_K Q8_K activation projection stays within its quantization error bound");
         require(std::abs(scalar_output[row] - expected) < 2e-2F,
                 "portable scalar Q6_K matrix-vector projection matches block decoder");
     }
