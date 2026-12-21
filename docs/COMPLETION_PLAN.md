@@ -46,9 +46,11 @@ The integration code has passed the Workspace backend suite and frontend build o
 - [ ] Compare deterministic greedy and seeded-sampling generations on fixed prompts. Record mismatches rather than treating plausible-looking text as proof.
 
 ### Gate 3 — Daemon and HTTP contract
-- [ ] Verify one model load, multiple sequential greedy and sampled requests, stream and non-stream responses, cancellation/connection loss behavior, and graceful shutdown.
+- [x] Verify one model load, sequential greedy and sampled non-streaming HTTP requests, and a sampled SSE response using the real Qwen model on Windows and Linux.
+- [ ] Verify cancellation/connection-loss behavior, daemon crash/restart, graceful shutdown, and stream disconnection recovery.
 - [ ] Verify Workspace request fields and generation options are either honored or explicitly reported unsupported.
-- [ ] Verify prompt/completion token counts and measured first-token/decode timings are correct for both CLI and HTTP server paths.
+- [x] Record prompt/completion token counts, CLI decode speed, and real-model SSE time-to-first-token plus end-to-end request time.
+- [ ] Add an independent steady-state decode measurement for the HTTP path and compare request timing against the CLI reference.
 - [ ] Test invalid input, oversized bodies, malformed protocol frames, daemon crash/restart, and port conflicts.
 
 ### Gate 4 — Portable Windows package
