@@ -316,7 +316,7 @@ void q6k_rows_q8k_batched(
             const float weight_scale = q6_half_to_float(q6_u16(packed, 208U));
 
             for (std::size_t token = 0; token < batch_size; ++token) {
-                const auto& activation = activations[token * blocks_per_row + block_index];
+                const auto& activation = activations[block_index * batch_size + token];
                 if (activation.scale == 0.0F) continue;
 
                 __m256i integer_sum = _mm256_setzero_si256();
@@ -413,8 +413,12 @@ void ggml_q6_k_matmul_f32_avx2(
             activation_column[feature] = value;
         }
         const auto packed = quantize_q8k(activation_column);
-        std::copy(packed.begin(), packed.end(),
-                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
+        // The batched Q6_K kernel walks weight blocks first, then prompt
+        // tokens. Store activations in that same order for contiguous reads
+        // across tokens inside each weight block.
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            activations[block * batch_size + token] = packed[block];
+        }
     }
 
     auto& pool = CpuThreadPool::instance();
