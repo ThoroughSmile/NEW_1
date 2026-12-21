@@ -294,7 +294,6 @@ void qwen35_full_attention_block_step_f32(
     constexpr std::size_t head_dimension = 256;
     constexpr std::size_t query_and_gate_size = query_heads * head_dimension * 2U;
     constexpr std::size_t kv_size = kv_heads * head_dimension;
-    constexpr std::size_t qkv_size = query_and_gate_size + 2U * kv_size;
     constexpr std::size_t embedding = 1024;
 
     if (hidden.size() != embedding || output.size() != embedding) {
