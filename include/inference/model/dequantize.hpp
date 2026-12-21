@@ -46,6 +46,15 @@ void ggml_q5_k_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+// Q5_K weights × a feature-major batch of Q8_K-quantized activation columns.
+void ggml_q5_k_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output);
+
 // Fused Q4_K matrix-vector projection over contiguous GGUF output rows.
 void ggml_q4_k_matvec_f32(
     std::span<const std::byte> encoded,
