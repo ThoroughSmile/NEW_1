@@ -46,6 +46,9 @@ private:
     std::uint64_t max_decoded_bytes_{0};
     std::uint64_t decoded_bytes_{0};
     std::map<std::string, DecodedF32Tensor, std::less<>> tensors_;
+    // Scratch storage for a single quantized embedding row. The returned span
+    // remains valid until the next embedding lookup on this weight store.
+    std::vector<float> embedding_scratch_;
 };
 
 } // namespace inference

@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,53 @@ void append_f32(std::vector<std::byte>& bytes, float value) {
     for (std::size_t i = 0; i < 4; ++i) {
         bytes.push_back(static_cast<std::byte>((bits >> (i * 8U)) & 0xffU));
     }
+}
+
+void put_u16(std::vector<std::byte>& bytes, std::size_t offset, std::uint16_t value) {
+    bytes[offset] = static_cast<std::byte>(value & 0xffU);
+    bytes[offset + 1] = static_cast<std::byte>((value >> 8U) & 0xffU);
+}
+
+void append_q4k_row(std::vector<std::byte>& storage, std::uint8_t packed_quant) {
+    std::vector<std::byte> block(144, std::byte{0});
+    put_u16(block, 0, 0x3c00U); // d = 1
+    for (std::size_t i = 0; i < 4; ++i) block[4 + i] = std::byte{1};
+    for (std::size_t i = 0; i < 4; ++i) block[8 + i] = std::byte{1};
+    for (std::size_t i = 0; i < 128; ++i) block[16 + i] = static_cast<std::byte>(packed_quant);
+    storage.insert(storage.end(), block.begin(), block.end());
+}
+
+inference::GGUFLoadedModel make_q4k_model() {
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo linear;
+    linear.name = "test.q4.weight";
+    linear.dimensions = {256, 2};
+    linear.element_count = 512;
+    linear.ggml_type = 12;
+    linear.offset = 0;
+    linear.absolute_file_offset = 64;
+    linear.byte_size = 288;
+    model.file.tensors.push_back(linear);
+
+    inference::GGUFTensorInfo embedding;
+    embedding.name = "token_embd.weight";
+    embedding.dimensions = {256, 2};
+    embedding.element_count = 512;
+    embedding.ggml_type = 12;
+    embedding.offset = 288;
+    embedding.absolute_file_offset = 352;
+    embedding.byte_size = 288;
+    model.file.tensors.push_back(embedding);
+
+    append_q4k_row(model.tensor_storage, 0x21);
+    append_q4k_row(model.tensor_storage, 0x43);
+    append_q4k_row(model.tensor_storage, 0x21);
+    append_q4k_row(model.tensor_storage, 0x43);
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+    return model;
 }
 
 inference::GGUFLoadedModel make_model() {
@@ -54,6 +102,68 @@ inference::GGUFLoadedModel make_model() {
         append_f32(model.tensor_storage, value);
     }
     return model;
+}
+
+void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
+    const auto model = make_q4k_model();
+    inference::Qwen35WeightStore weights(model);
+    const std::vector<float> input(256, 1.0F);
+    std::vector<float> output(2);
+    weights.linear("test.q4.weight", input, 1, output);
+    require(std::abs(output[0] - 384.0F) < 1e-3F
+                && std::abs(output[1] - 896.0F) < 1e-3F,
+            "Q4_K direct matrix-vector projection");
+
+    std::vector<float> scalar_output(2);
+    const auto& q4_tensor = model.file.tensors.front();
+    inference::ggml_q4_k_matvec_f32(
+        model.tensor_payload(q4_tensor), 2, 256, input, scalar_output);
+    require(std::abs(scalar_output[0] - 384.0F) < 1e-3F
+                && std::abs(scalar_output[1] - 896.0F) < 1e-3F,
+            "portable scalar Q4_K matrix-vector projection");
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q4_K projection does not materialize a full FP32 tensor");
+
+    const auto embedding_row = weights.embedding_row(1);
+    require(embedding_row.size() == 256
+                && embedding_row[0] == 3.0F
+                && embedding_row[31] == 3.0F
+                && embedding_row[32] == 4.0F
+                && embedding_row[63] == 4.0F,
+            "Q4_K embedding lookup decodes only the requested row");
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q4_K embedding lookup does not materialize the full vocabulary matrix");
+}
+
+
+void test_q5k_q6k_projections_use_bounded_scratch() {
+    for (const std::uint32_t type : {13U, 14U}) {
+        inference::GGUFLoadedModel model;
+        model.file.tensor_ranges_validated = true;
+        model.file.tensor_data_offset = 64;
+
+        inference::GGUFTensorInfo weight;
+        weight.name = "test.quantized.weight";
+        weight.dimensions = {256, 2};
+        weight.element_count = 512;
+        weight.ggml_type = type;
+        weight.offset = 0;
+        weight.absolute_file_offset = 64;
+        weight.byte_size = inference::ggml_storage_size_bytes(type, 512);
+        require(weight.byte_size.has_value(), "Q5_K/Q6_K fixture storage size");
+        model.tensor_storage.resize(static_cast<std::size_t>(*weight.byte_size), std::byte{0});
+        model.file.tensors.push_back(weight);
+        model.file.file_size = 64 + model.tensor_storage.size();
+
+        inference::Qwen35WeightStore weights(model);
+        const std::vector<float> input(256, 1.0F);
+        std::vector<float> output(2, 123.0F);
+        weights.linear("test.quantized.weight", input, 1, output);
+        require(output[0] == 0.0F && output[1] == 0.0F,
+                "zero-filled Q5_K/Q6_K projection");
+        require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+                "Q5_K/Q6_K projection does not retain a full decoded tensor");
+    }
 }
 
 void test_linear_projection_uses_gguf_weight_layout() {
@@ -119,6 +229,8 @@ void test_rejects_bad_tensor_rank_and_batch_sizes() {
 
 int main() {
     try {
+        test_q4k_projection_and_embedding_avoid_fp32_model_cache();
+        test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();
         test_embedding_lookup_and_memory_limit();

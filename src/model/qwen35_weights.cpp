@@ -1,9 +1,11 @@
 #include "inference/model/qwen35_weights.hpp"
 
 #include "inference/cpu/matmul_f32.hpp"
+#include "inference/cpu/cpu_features.hpp"
 #include "inference/model/dequantize.hpp"
 
 #include <limits>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -62,6 +64,37 @@ const DecodedF32Tensor& Qwen35WeightStore::tensor(std::string_view name) {
 }
 
 std::span<const float> Qwen35WeightStore::embedding_row(std::uint32_t token_id) {
+    const auto* descriptor = model_.find_tensor("token_embd.weight");
+    if (descriptor && descriptor->dimensions.size() == 2
+        && (descriptor->ggml_type == 12 || descriptor->ggml_type == 13
+            || descriptor->ggml_type == 14)) {
+        const auto embedding_length_u64 = descriptor->dimensions[0];
+        const auto vocabulary_size_u64 = descriptor->dimensions[1];
+        if (embedding_length_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+            || vocabulary_size_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            throw GGUFError("Embedding dimensions exceed this process's address space.");
+        }
+        const auto embedding_length = static_cast<std::size_t>(embedding_length_u64);
+        const auto vocabulary_size = static_cast<std::size_t>(vocabulary_size_u64);
+        if (token_id >= vocabulary_size) {
+            throw std::out_of_range("Token ID is outside the model vocabulary.");
+        }
+        const auto row_bytes = ggml_storage_size_bytes(descriptor->ggml_type, embedding_length);
+        if (!row_bytes || *row_bytes == 0
+            || static_cast<std::uint64_t>(token_id) > std::numeric_limits<std::size_t>::max() / *row_bytes) {
+            throw GGUFError("Quantized embedding row has an invalid storage size.");
+        }
+        const auto offset = static_cast<std::size_t>(token_id) * *row_bytes;
+        const auto payload = model_.tensor_payload(*descriptor);
+        if (offset > payload.size() || *row_bytes > payload.size() - offset) {
+            throw GGUFError("Quantized embedding row falls outside the tensor payload.");
+        }
+        embedding_scratch_.resize(embedding_length);
+        dequantize_ggml_to_f32(
+            descriptor->ggml_type, payload.subspan(offset, *row_bytes), embedding_scratch_);
+        return embedding_scratch_;
+    }
+
     const auto& embedding = tensor("token_embd.weight");
     if (embedding.dimensions.size() != 2) {
         throw GGUFError("token_embd.weight must be a rank-two tensor.");
@@ -88,6 +121,69 @@ void Qwen35WeightStore::linear(
     if (batch_size == 0) {
         if (!input.empty() || !output.empty()) {
             throw std::invalid_argument("A zero-sized linear batch must have empty input and output spans.");
+        }
+        return;
+    }
+
+    const auto* descriptor = model_.find_tensor(weight_name);
+    if (batch_size == 1 && descriptor && descriptor->dimensions.size() == 2
+        && (descriptor->ggml_type == 12 || descriptor->ggml_type == 13
+            || descriptor->ggml_type == 14)) {
+        if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+            || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            throw GGUFError("Quantized linear dimensions exceed this process's address space.");
+        }
+        const auto input_features = static_cast<std::size_t>(descriptor->dimensions[0]);
+        const auto output_features = static_cast<std::size_t>(descriptor->dimensions[1]);
+        if (input_features == 0 || output_features == 0
+            || input.size() != input_features || output.size() != output_features) {
+            throw std::invalid_argument("Quantized linear input/output spans do not match the weight dimensions.");
+        }
+        const auto payload = model_.tensor_payload(*descriptor);
+        if (descriptor->ggml_type == 12) {
+#if INFERENCE_HAS_AVX2_KERNEL
+            static const CpuCapabilities capabilities = detect_cpu_capabilities();
+            if (capabilities.avx2 == FeatureSupport::Supported) {
+                ggml_q4_k_matvec_f32_avx2(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+            ggml_q4_k_matvec_f32(
+                payload, output_features, input_features, input, output);
+            return;
+        }
+
+        // Q5_K/Q6_K are decoded in small row tiles rather than retained as a
+        // full FP32 copy. This bounds scratch memory independently of vocab size.
+        constexpr std::size_t tile_rows = 32;
+        const auto row_storage_bytes =
+            ggml_storage_size_bytes(descriptor->ggml_type, input_features);
+        if (!row_storage_bytes) {
+            throw GGUFError("Quantized linear row dimensions are not aligned to the GGML block size.");
+        }
+        std::vector<float> decoded(tile_rows * input_features);
+        for (std::size_t row_begin = 0; row_begin < output_features; row_begin += tile_rows) {
+            const auto rows = std::min(tile_rows, output_features - row_begin);
+            if (rows > std::numeric_limits<std::size_t>::max() / input_features) {
+                throw GGUFError("Quantized linear tile dimensions overflow size_t.");
+            }
+            const auto element_count = rows * input_features;
+            const auto tile_bytes = ggml_storage_size_bytes(descriptor->ggml_type, element_count);
+            if (!tile_bytes || row_begin > std::numeric_limits<std::size_t>::max() / *row_storage_bytes) {
+                throw GGUFError("Quantized linear tile storage dimensions are invalid.");
+            }
+            const auto byte_offset = row_begin * *row_storage_bytes;
+            if (byte_offset > payload.size() || *tile_bytes > payload.size() - byte_offset) {
+                throw GGUFError("Quantized linear tile falls outside the tensor payload.");
+            }
+            auto tile = std::span<float>(decoded).first(element_count);
+            dequantize_ggml_to_f32(
+                descriptor->ggml_type, payload.subspan(byte_offset, *tile_bytes), tile);
+            matmul_f32_optimized(
+                {tile.data(), rows, input_features, input_features},
+                {input.data(), input_features, 1, 1},
+                {output.data() + row_begin, rows, 1, 1});
         }
         return;
     }
