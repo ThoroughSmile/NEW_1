@@ -215,7 +215,8 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
-                && capabilities.fma == FeatureSupport::Supported) {
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
                 if (batch_size == 1) {
                     ggml_q8_0_matvec_f32_avx2(
                         payload, output_features, input_features, input, output);
@@ -237,7 +238,8 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
-                && capabilities.fma == FeatureSupport::Supported) {
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
                 ggml_q4_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
@@ -255,7 +257,8 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
-                && capabilities.fma == FeatureSupport::Supported) {
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
                 ggml_q5_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
@@ -272,7 +275,8 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
-                && capabilities.fma == FeatureSupport::Supported) {
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
                 ggml_q6_k_matvec_f32_avx2(
                     payload, output_features, input_features, input, output);
                 return;
@@ -287,7 +291,8 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported
-                && capabilities.fma == FeatureSupport::Supported) {
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
                 ggml_q6_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
