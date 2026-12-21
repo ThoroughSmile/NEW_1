@@ -63,6 +63,20 @@ const DecodedF32Tensor& Qwen35WeightStore::tensor(std::string_view name) {
     return inserted->second;
 }
 
+
+std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
+Qwen35WeightStore::decoded_cache_by_ggml_type() const {
+    std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> result;
+    for (const auto& [name, tensor] : tensors_) {
+        const auto* descriptor = model_.find_tensor(name);
+        if (!descriptor) continue;
+        auto& totals = result[descriptor->ggml_type];
+        ++totals.first;
+        totals.second += static_cast<std::uint64_t>(tensor.values.size()) * sizeof(float);
+    }
+    return result;
+}
+
 std::span<const float> Qwen35WeightStore::embedding_row(std::uint32_t token_id) {
     const auto* descriptor = model_.find_tensor("token_embd.weight");
     if (descriptor && descriptor->dimensions.size() == 2

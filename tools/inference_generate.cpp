@@ -120,8 +120,8 @@ int main(int argc, char** argv) {
         }
         for (const auto& [type, stats] : gguf_type_stats) {
             std::cerr << "GGUF_TYPE_" << type << "_" << inference::get_ggml_type_name(type)
-                      << "_TENSORS=" << stats.first << '\\n'
-                      << "GGUF_TYPE_" << type << "_ENCODED_BYTES=" << stats.second << '\\n';
+                      << "_TENSORS=" << stats.first << '\n'
+                      << "GGUF_TYPE_" << type << "_ENCODED_BYTES=" << stats.second << '\n';
         }
         std::cerr << std::fixed << std::setprecision(3)
                   << "MODEL_LOAD_MS=" << milliseconds(load_started, load_finished) << '\n'
@@ -133,6 +133,12 @@ int main(int argc, char** argv) {
                   << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n'
                   << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
                   << "DECODED_F32_WEIGHT_TENSOR_COUNT=" << model->weights().cached_tensor_count() << '\n';
+        for (const auto& [type, totals] : model->weights().decoded_cache_by_ggml_type()) {
+            std::cerr << "DECODED_CACHE_TYPE_" << type << "_" << inference::get_ggml_type_name(type)
+                      << "_TENSORS=" << totals.first << '\n'
+                      << "DECODED_CACHE_TYPE_" << type << "_BYTES=" << totals.second << '\n';
+        }
+
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Inference failed: " << error.what() << '\n';

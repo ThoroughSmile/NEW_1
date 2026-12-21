@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace inference {
@@ -39,6 +40,8 @@ public:
         std::span<float> output);
 
     [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
+    [[nodiscard]] std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
+        decoded_cache_by_ggml_type() const;
     [[nodiscard]] std::size_t cached_tensor_count() const noexcept { return tensors_.size(); }
 
 private:
