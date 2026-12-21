@@ -1,4 +1,18 @@
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_features.hpp"
+
+#ifndef INFERENCE_HAS_AVX2_KERNEL
+#define INFERENCE_HAS_AVX2_KERNEL 0
+#endif
+
+#if INFERENCE_HAS_AVX2_KERNEL
+namespace inference {
+void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
+void sigmoid_f32_avx2_fma(std::span<const float>, std::span<float>);
+void swiglu_f32_avx2_fma(
+    std::span<const float>, std::span<const float>, std::span<float>);
+}
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -68,11 +82,29 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * inverse_norm;
 }
 void silu_f32(std::span<const float> input, std::span<float> output) {
-    require_equal_sizes(input.size(), output.size(), "SiLU output"); require_finite(input, "SiLU input");
+    require_equal_sizes(input.size(), output.size(), "SiLU output");
+    require_finite(input, "SiLU input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        silu_f32_avx2_fma(input, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * sigmoid_value(input[i]);
 }
 void sigmoid_f32(std::span<const float> input, std::span<float> output) {
-    require_equal_sizes(input.size(), output.size(), "sigmoid output"); require_finite(input, "sigmoid input");
+    require_equal_sizes(input.size(), output.size(), "sigmoid output");
+    require_finite(input, "sigmoid input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        sigmoid_f32_avx2_fma(input, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = sigmoid_value(input[i]);
 }
 void softplus_f32(std::span<const float> input, std::span<float> output) {
@@ -80,8 +112,18 @@ void softplus_f32(std::span<const float> input, std::span<float> output) {
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = softplus_value(input[i]);
 }
 void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::span<float> output) {
-    require_equal_sizes(gate.size(), up.size(), "SwiGLU up"); require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
-    require_finite(gate, "SwiGLU gate"); require_finite(up, "SwiGLU up");
+    require_equal_sizes(gate.size(), up.size(), "SwiGLU up");
+    require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
+    require_finite(gate, "SwiGLU gate");
+    require_finite(up, "SwiGLU up");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        swiglu_f32_avx2_fma(gate, up, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < gate.size(); ++i) output[i] = (gate[i] * sigmoid_value(gate[i])) * up[i];
 }
 void softmax_f32(std::span<const float> input, std::span<float> output) {
