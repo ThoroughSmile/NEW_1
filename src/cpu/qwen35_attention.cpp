@@ -39,28 +39,59 @@ void add_residual(std::span<const float> residual,
     }
 }
 
-void apply_text_rope(
-    std::span<float> vector,
+void prepare_text_rope(
+    Qwen35FullAttentionLayerState& state,
     std::size_t rotary_dimensions,
     std::size_t position,
     double frequency_base) {
-    if (rotary_dimensions > vector.size() || (rotary_dimensions % 2U) != 0U
+    if (rotary_dimensions == 0 || (rotary_dimensions % 2U) != 0U
         || !(frequency_base > 0.0) || !std::isfinite(frequency_base)) {
         throw std::invalid_argument("RoPE dimensions or frequency base are invalid.");
     }
-    if (rotary_dimensions == 0) {
-        throw std::invalid_argument("RoPE requires at least one rotary dimension.");
+    const auto pair_count = rotary_dimensions / 2U;
+    if (state.rope_frequencies.size() != pair_count
+        || state.rope_cosine.size() != pair_count
+        || state.rope_sine.size() != pair_count) {
+        state.rope_frequencies.resize(pair_count);
+        state.rope_cosine.resize(pair_count);
+        state.rope_sine.resize(pair_count);
+        state.rope_frequency_base = 0.0;
     }
-    for (std::size_t pair = 0; pair < rotary_dimensions / 2U; ++pair) {
-        const double frequency = std::pow(
-            frequency_base, -static_cast<double>(2U * pair) / static_cast<double>(rotary_dimensions));
-        const double angle = static_cast<double>(position) * frequency;
-        const float cosine = static_cast<float>(std::cos(angle));
-        const float sine = static_cast<float>(std::sin(angle));
+    if (state.rope_frequency_base != frequency_base) {
+        for (std::size_t pair = 0; pair < pair_count; ++pair) {
+            state.rope_frequencies[pair] = std::pow(
+                frequency_base,
+                -static_cast<double>(2U * pair) / static_cast<double>(rotary_dimensions));
+        }
+        state.rope_frequency_base = frequency_base;
+    }
+
+    const double position_value = static_cast<double>(position);
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
+        const double angle = position_value * state.rope_frequencies[pair];
+        state.rope_cosine[pair] = static_cast<float>(std::cos(angle));
+        state.rope_sine[pair] = static_cast<float>(std::sin(angle));
+    }
+}
+
+void apply_text_rope(
+    std::span<float> vector,
+    std::size_t rotary_dimensions,
+    std::span<const float> cosine,
+    std::span<const float> sine) {
+    const auto pair_count = rotary_dimensions / 2U;
+    if (rotary_dimensions == 0 || rotary_dimensions > vector.size()
+        || (rotary_dimensions % 2U) != 0U
+        || cosine.size() != pair_count || sine.size() != pair_count) {
+        throw std::invalid_argument("RoPE vector and angle-table dimensions are invalid.");
+    }
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
         const float even = vector[pair * 2U];
         const float odd = vector[pair * 2U + 1U];
-        vector[pair * 2U] = even * cosine - odd * sine;
-        vector[pair * 2U + 1U] = even * sine + odd * cosine;
+        const float cos_value = cosine[pair];
+        const float sin_value = sine[pair];
+        vector[pair * 2U] = even * cos_value - odd * sin_value;
+        vector[pair * 2U + 1U] = even * sin_value + odd * cos_value;
     }
 }
 
@@ -139,7 +170,8 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
                              dimension, "KV cache"), 0.0F),
       normalized(1024), qkv(5120), queries(2048), gates(2048), attended(2048),
       scores(context_limit), probabilities(context_limit), gated(2048),
-      projected(1024), after_attention(1024) {
+      projected(1024), after_attention(1024), rope_frequencies(32),
+      rope_cosine(32), rope_sine(32) {
     if (max_context == 0 || kv_heads == 0 || head_dimension == 0) {
         throw std::invalid_argument("KV cache dimensions must be non-zero.");
     }
@@ -255,17 +287,17 @@ void qwen35_full_attention_block_step_f32(
     }
 
     const auto position = state.position;
+    const auto rotary_dimensions = static_cast<std::size_t>(config.rope_dimension_count);
+    prepare_text_rope(state, rotary_dimensions, position, config.rope_frequency_base);
     for (std::size_t head = 0; head < query_heads; ++head) {
         auto query = std::span<float>(queries).subspan(head * head_dimension, head_dimension);
         rms_norm_f32(query, q_norm_weight, 1.0e-6F, query);
-        apply_text_rope(query, static_cast<std::size_t>(config.rope_dimension_count),
-                        position, config.rope_frequency_base);
+        apply_text_rope(query, rotary_dimensions, state.rope_cosine, state.rope_sine);
     }
     for (std::size_t head = 0; head < kv_heads; ++head) {
         auto key = std::span<float>(keys).subspan(head * head_dimension, head_dimension);
         rms_norm_f32(key, k_norm_weight, 1.0e-6F, key);
-        apply_text_rope(key, static_cast<std::size_t>(config.rope_dimension_count),
-                        position, config.rope_frequency_base);
+        apply_text_rope(key, rotary_dimensions, state.rope_cosine, state.rope_sine);
     }
 
     const auto cache_base = position * kv_heads * head_dimension;
@@ -419,17 +451,17 @@ void qwen35_full_attention_block_prefill_f32(
         std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
 
         const auto position = state.position;
+        const auto rotary_dimensions = static_cast<std::size_t>(config.rope_dimension_count);
+        prepare_text_rope(state, rotary_dimensions, position, config.rope_frequency_base);
         for (std::size_t head = 0; head < query_heads; ++head) {
             auto query = std::span<float>(queries).subspan(head * head_dimension, head_dimension);
             rms_norm_f32(query, q_norm_weight, 1.0e-6F, query);
-            apply_text_rope(query, static_cast<std::size_t>(config.rope_dimension_count),
-                            position, config.rope_frequency_base);
+            apply_text_rope(query, rotary_dimensions, state.rope_cosine, state.rope_sine);
         }
         for (std::size_t head = 0; head < kv_heads; ++head) {
             auto key = std::span<float>(keys).subspan(head * head_dimension, head_dimension);
             rms_norm_f32(key, k_norm_weight, 1.0e-6F, key);
-            apply_text_rope(key, static_cast<std::size_t>(config.rope_dimension_count),
-                            position, config.rope_frequency_base);
+            apply_text_rope(key, rotary_dimensions, state.rope_cosine, state.rope_sine);
         }
 
         const auto cache_base = position * kv_heads * head_dimension;
