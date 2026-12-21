@@ -570,27 +570,50 @@ void ggml_q4_k_matmul_f32_avx2(
         return;
     }
 
-    // Store blocks in block-major, then token-major order. The projection
-    // consumes one weight block across all prompt tokens, so this makes its
-    // activation reads a forward stream instead of a stride of the full
-    // input width between adjacent tokens.
-    std::vector<float> activation_column(columns);
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < columns; ++feature) {
-            const float value = input[feature * batch_size + token];
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Q4_K batched input contains a non-finite activation.");
-            }
-            activation_column[feature] = value;
-        }
-        const auto packed = quantize_q8k_activations(activation_column);
-        for (std::size_t block = 0; block < blocks_per_row; ++block) {
-            activations[block * batch_size + token] = packed[block];
-        }
-    }
-
+    // Store blocks in block-major, then token-major order. This stage used
+    // to run serially before the four-thread matrix kernel, leaving workers
+    // idle while each prompt column was gathered and quantized. Tokens are
+    // independent, so prepare them in parallel for larger prefill batches.
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
+    if (batch_size >= 16U && available_threads > 1U) {
+        const auto grain = std::max<std::size_t>(
+            1U, (batch_size + available_threads * 2U - 1U)
+                / (available_threads * 2U));
+        pool.parallel_for(batch_size, grain, [&](std::size_t begin, std::size_t end) {
+            std::vector<float> activation_column(columns);
+            std::vector<QuantizedQ8KActivationBlock> packed(blocks_per_row);
+            for (std::size_t token = begin; token < end; ++token) {
+                for (std::size_t feature = 0; feature < columns; ++feature) {
+                    activation_column[feature] = input[feature * batch_size + token];
+                }
+                for (std::size_t block = 0; block < blocks_per_row; ++block) {
+                    packed[block] = quantize_q8k_activation_block(
+                        std::span<const float>(activation_column).subspan(
+                            block * 256U, 256U));
+                }
+                for (std::size_t block = 0; block < blocks_per_row; ++block) {
+                    activations[block * batch_size + token] = packed[block];
+                }
+            }
+        });
+    } else {
+        std::vector<float> activation_column(columns);
+        std::vector<QuantizedQ8KActivationBlock> packed(blocks_per_row);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                activation_column[feature] = input[feature * batch_size + token];
+            }
+            for (std::size_t block = 0; block < blocks_per_row; ++block) {
+                packed[block] = quantize_q8k_activation_block(
+                    std::span<const float>(activation_column).subspan(
+                        block * 256U, 256U));
+            }
+            for (std::size_t block = 0; block < blocks_per_row; ++block) {
+                activations[block * batch_size + token] = packed[block];
+            }
+        }
+    }
     const auto operations = rows * columns;
     if (operations >= 750'000U && rows >= available_threads * 2U) {
         const auto grain = std::max<std::size_t>(
