@@ -104,11 +104,21 @@ std::vector<QuantizedQ8KBlock> quantize_q8k(std::span<const float> input) {
 // ggml-org/llama.cpp (MIT license). Each shuffled scale pair is expanded to
 // sixteen 16-bit lanes, matching the two 16-value Q6_K scale groups.
 inline __m128i q6_scale_shuffle(const __m128i scales, int pair_index) noexcept {
-    const auto first = static_cast<char>(pair_index * 2);
-    const auto second = static_cast<char>(pair_index * 2 + 1);
-    const __m128i mask = _mm_setr_epi8(
-        first, first, first, first, first, first, first, first,
-        second, second, second, second, second, second, second, second);
+    // Match llama.cpp's Q6_K AVX2 scale selection: use precomputed byte-shuffle
+    // masks rather than rebuilding a mask for each scale pair and row.
+    static constexpr std::uint8_t k_shuffle[128] = {
+         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+         6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10,10,10,10,10,10,10,10,11,11,11,11,11,11,11,11,
+        12,12,12,12,12,12,12,12,13,13,13,13,13,13,13,13,
+        14,14,14,14,14,14,14,14,15,15,15,15,15,15,15,15
+    };
+    const auto offset = static_cast<std::size_t>(pair_index) * 16U;
+    const __m128i mask = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(k_shuffle + offset));
     return _mm_shuffle_epi8(scales, mask);
 }
 
