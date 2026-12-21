@@ -139,53 +139,81 @@ def main() -> int:
         ])
 
     benchmark = find_benchmark(build_dir)
-    command = [
+    common = [
         str(benchmark), "-m", str(model),
-        "-p", str(args.prompt_tokens),
-        "-n", str(args.generation_tokens),
-        "-d", str(args.prompt_tokens),
         "-t", str(args.threads),
         "-r", str(args.repetitions),
         "-ngl", "0",
         "-o", "csv",
     ]
-    output = run_checked(command, cwd=source_dir)
-    rows = parse_csv(output)
+
+    # Match the engine's two separate phases:
+    # 1) prefill from an empty context, then
+    # 2) generation with exactly prompt_tokens already present in the KV cache.
+    prefill_output = run_checked(
+        common + [
+            "-p", str(args.prompt_tokens),
+            "-n", "0",
+            "-d", "0",
+        ],
+        cwd=source_dir,
+    )
+    decode_output = run_checked(
+        common + [
+            "-p", "0",
+            "-n", str(args.generation_tokens),
+            "-d", str(args.prompt_tokens),
+        ],
+        cwd=source_dir,
+    )
+    prefill_rows = parse_csv(prefill_output)
+    decode_rows = parse_csv(decode_output)
 
     print(f"LLAMA_CPP_COMMIT={LLAMA_CPP_COMMIT}", flush=True)
     print(f"LLAMA_CPP_CPU_THREADS={args.threads}", flush=True)
-    print(f"LLAMA_CPP_AVX2=1", flush=True)
-    print(f"LLAMA_CPP_AVX512=0", flush=True)
+    print("LLAMA_CPP_AVX2=1", flush=True)
+    print("LLAMA_CPP_AVX512=0", flush=True)
     print(f"LLAMA_CPP_MODEL={model.name}", flush=True)
     print(f"LLAMA_CPP_REPETITIONS={args.repetitions}", flush=True)
 
-    found_decode = False
-    found_prefill = False
-    for row in rows:
-        prompt = int(row.get("n_prompt", "0") or 0)
-        generation = int(row.get("n_gen", "0") or 0)
-        depth = int(row.get("n_depth", "0") or 0)
-        average = float(row.get("avg_ts", "0") or 0)
-        deviation = float(row.get("stddev_ts", "0") or 0)
-        if generation == args.generation_tokens:
-            print(
-                f"LLAMA_CPP_DECODE_TOKENS_PER_SECOND={average:.3f}; "
-                f"STDEV={deviation:.3f}; "
-                f"PROMPT_TOKENS={prompt}; CONTEXT_DEPTH={depth}",
-                flush=True,
-            )
-            found_decode = True
-        if prompt == args.prompt_tokens and generation == 0:
-            print(
-                f"LLAMA_CPP_PREFILL_TOKENS_PER_SECOND={average:.3f}; "
-                f"STDEV={deviation:.3f}; CONTEXT_DEPTH={depth}",
-                flush=True,
-            )
-            found_prefill = True
-    if not found_decode:
-        raise RuntimeError("llama-bench did not report the requested generation test.")
-    if not found_prefill:
-        print("LLAMA_CPP_PREFILL_RESULT=not-reported", flush=True)
+    prefill_row = next(
+        (
+            row for row in prefill_rows
+            if int(row.get("n_prompt", "0") or 0) == args.prompt_tokens
+            and int(row.get("n_gen", "0") or 0) == 0
+            and int(row.get("n_depth", "0") or 0) == 0
+        ),
+        None,
+    )
+    decode_row = next(
+        (
+            row for row in decode_rows
+            if int(row.get("n_prompt", "0") or 0) == 0
+            and int(row.get("n_gen", "0") or 0) == args.generation_tokens
+            and int(row.get("n_depth", "0") or 0) == args.prompt_tokens
+        ),
+        None,
+    )
+    if prefill_row is None:
+        raise RuntimeError("llama-bench did not report the requested empty-context prefill test.")
+    if decode_row is None:
+        raise RuntimeError("llama-bench did not report the requested generation test at the matched context depth.")
+
+    prefill_average = float(prefill_row.get("avg_ts", "0") or 0)
+    prefill_deviation = float(prefill_row.get("stddev_ts", "0") or 0)
+    decode_average = float(decode_row.get("avg_ts", "0") or 0)
+    decode_deviation = float(decode_row.get("stddev_ts", "0") or 0)
+    print(
+        f"LLAMA_CPP_PREFILL_TOKENS_PER_SECOND={prefill_average:.3f}; "
+        f"STDEV={prefill_deviation:.3f}; CONTEXT_DEPTH=0",
+        flush=True,
+    )
+    print(
+        f"LLAMA_CPP_DECODE_TOKENS_PER_SECOND={decode_average:.3f}; "
+        f"STDEV={decode_deviation:.3f}; PROMPT_TOKENS=0; "
+        f"CONTEXT_DEPTH={args.prompt_tokens}; FORWARD_STEPS={args.generation_tokens}",
+        flush=True,
+    )
     return 0
 
 

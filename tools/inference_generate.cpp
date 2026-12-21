@@ -50,8 +50,8 @@ std::uint32_t greedy_token(const std::vector<float>& logits) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3 || argc > 5) {
-        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64] [prompt_repetitions=1]\n";
+    if (argc < 3 || argc > 6) {
+        std::cerr << "Usage: inference_generate <model.gguf> <prompt> [max_new_tokens=64] [prompt_repetitions=1] [benchmark_forward_steps=0]\n";
         return 2;
     }
 
@@ -61,11 +61,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::size_t prompt_repetitions = 1;
-    if (argc == 5
+    if (argc >= 5
         && (!parse_count(argv[4], prompt_repetitions) || prompt_repetitions > 1024U)) {
         std::cerr << "prompt_repetitions must be between 1 and 1024.\n";
         return 2;
     }
+    std::size_t benchmark_forward_steps = 0;
+    if (argc == 6 && !parse_count(argv[5], benchmark_forward_steps)) {
+        std::cerr << "benchmark_forward_steps must be a positive integer when supplied.\n";
+        return 2;
+    }
+    const auto decode_steps = benchmark_forward_steps > 0
+        ? benchmark_forward_steps
+        : max_new_tokens;
 
     try {
         using Clock = std::chrono::steady_clock;
@@ -98,14 +106,16 @@ int main(int argc, char** argv) {
         if (prompt_tokens.empty()) {
             throw std::runtime_error("Prompt tokenization returned no input tokens.");
         }
-        if (max_new_tokens > first_release_context
-            || prompt_tokens.size() > first_release_context - max_new_tokens) {
+        if (decode_steps > first_release_context
+            || prompt_tokens.size() > first_release_context - decode_steps) {
             throw std::length_error("Prompt plus requested generation exceeds the 4096-token first-release context.");
         }
 
         struct GenerationSample {
             double prefill_ms{};
             double decode_ms{};
+            double model_decode_ms{};
+            std::size_t decode_forward_steps{};
             std::vector<std::uint32_t> output_tokens;
             inference::LinearKernelProfileMap prefill_profile;
             inference::LinearKernelProfileMap decode_profile;
@@ -125,13 +135,27 @@ int main(int argc, char** argv) {
 
             model->weights().reset_kernel_profile();
             const auto decode_started = Clock::now();
-            sample.output_tokens.reserve(max_new_tokens);
-            for (std::size_t generated = 0; generated < max_new_tokens; ++generated) {
+            sample.output_tokens.reserve(decode_steps);
+            for (std::size_t generated = 0; generated < decode_steps; ++generated) {
                 const auto next = greedy_token(logits);
-                if (model->tokenizer().is_end_of_turn(next)) break;
+                if (benchmark_forward_steps == 0
+                    && model->tokenizer().is_end_of_turn(next)) {
+                    break;
+                }
                 sample.output_tokens.push_back(next);
-                if (generated + 1U < max_new_tokens) {
+
+                // llama-bench's TG test measures one model-forward call per
+                // generated step and excludes sampling. In benchmark mode,
+                // include the final forward call and time model execution
+                // separately from greedy selection to match that definition.
+                const bool run_forward = benchmark_forward_steps > 0
+                    || generated + 1U < decode_steps;
+                if (run_forward) {
+                    const auto forward_started = Clock::now();
                     logits = context.forward_token(next);
+                    const auto forward_finished = Clock::now();
+                    sample.model_decode_ms += milliseconds(forward_started, forward_finished);
+                    ++sample.decode_forward_steps;
                 }
             }
             const auto decode_finished = Clock::now();
@@ -165,11 +189,14 @@ int main(int argc, char** argv) {
         };
         std::vector<double> prefill_samples;
         std::vector<double> decode_samples;
+        std::vector<double> model_decode_samples;
         prefill_samples.reserve(samples.size());
         decode_samples.reserve(samples.size());
+        model_decode_samples.reserve(samples.size());
         for (const auto& sample : samples) {
             prefill_samples.push_back(sample.prefill_ms);
             decode_samples.push_back(sample.decode_ms);
+            model_decode_samples.push_back(sample.model_decode_ms);
         }
         const auto prefill_bounds = std::minmax_element(prefill_samples.begin(), prefill_samples.end());
         const auto decode_bounds = std::minmax_element(decode_samples.begin(), decode_samples.end());
@@ -179,9 +206,19 @@ int main(int argc, char** argv) {
         const double decode_max_ms = *decode_bounds.second;
         const double prefill_ms = median(std::move(prefill_samples));
         const double decode_ms = median(std::move(decode_samples));
+        const double model_decode_ms = median(std::move(model_decode_samples));
         const auto output_token_count = output_tokens.size();
+        const auto decode_forward_steps = samples.front().decode_forward_steps;
+        for (const auto& sample : samples) {
+            if (sample.decode_forward_steps != decode_forward_steps) {
+                throw std::runtime_error("Decode forward-step count changed between benchmark repetitions.");
+            }
+        }
         const double tokens_per_second = decode_ms > 0.0
             ? static_cast<double>(output_token_count) * 1000.0 / decode_ms
+            : 0.0;
+        const double model_tokens_per_second = model_decode_ms > 0.0
+            ? static_cast<double>(decode_forward_steps) * 1000.0 / model_decode_ms
             : 0.0;
 
         std::string response;
@@ -217,6 +254,9 @@ int main(int argc, char** argv) {
                   << "DECODE_MS_MIN=" << decode_min_ms << '\n'
                   << "DECODE_MS_MAX=" << decode_max_ms << '\n'
                   << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n'
+                  << "DECODE_FORWARD_STEPS=" << decode_forward_steps << '\n'
+                  << "MODEL_DECODE_MS=" << model_decode_ms << '\n'
+                  << "MODEL_DECODE_TOKENS_PER_SECOND=" << model_tokens_per_second << '\n'
                   << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
                   << "DECODED_F32_WEIGHT_TENSOR_COUNT=" << model->weights().cached_tensor_count() << '\n'
                   << "CPU_WORKER_POOL_SIZE=" << inference::CpuThreadPool::instance().concurrency() << '\n';

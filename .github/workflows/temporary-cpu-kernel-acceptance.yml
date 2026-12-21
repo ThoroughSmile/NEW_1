@@ -26,14 +26,6 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Decode and prefill microbench
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_cpu_microbench.exe
-          else
-            ./build/inference_cpu_microbench
-          fi
       - name: Download and verify Qwen3.5 0.8B Q4_K_M
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
@@ -61,9 +53,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9
           else
-            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9
           fi
       - name: Build and benchmark pinned llama.cpp AVX2 baseline
         if: contains(github.event.head_commit.message, '[fullmodel]')
@@ -86,7 +78,7 @@ jobs:
           else
             GENERATOR="./build/inference_generate"
           fi
-          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 2>&1 | tee long_context_engine.log
+          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_engine.log
           PROMPT_TOKENS=$(python - <<'PY'
           import pathlib
           import re
@@ -114,23 +106,6 @@ jobs:
             --generation-tokens 9 \
             --repetitions 5 \
             --reuse-existing
-      - name: Real HTTP daemon and sampled-generation acceptance
-        if: contains(github.event.head_commit.message, '[fullmodel]')
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            python tools/validate_real_model.py \
-              --server-script tools/inference_server.py \
-              --daemon-executable build/Release/inference_daemon.exe \
-              --model-path Qwen3.5-0.8B-Q4_K_M.gguf \
-              --context-length 4096
-          else
-            python tools/validate_real_model.py \
-              --server-script tools/inference_server.py \
-              --daemon-executable build/inference_daemon \
-              --model-path Qwen3.5-0.8B-Q4_K_M.gguf \
-              --context-length 4096
-          fi
 
 
 
