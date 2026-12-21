@@ -237,6 +237,69 @@ inference::GGUFLoadedModel make_q8_0_model() {
     return model;
 }
 
+void test_q8_0_batched_parallel_integer_dot_matches_reference() {
+    constexpr std::size_t rows = 1024U;
+    constexpr std::size_t columns = 4096U;
+    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t row_bytes = (columns / 32U) * 34U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q8.batched.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 8;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * row_bytes;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        append_q8_0_row_for_columns(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 19U + 7U), columns);
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns * batch_size);
+    std::uint32_t random = 0xabcdef01U;
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            random = random * 1664525U + 1013904223U;
+            const auto signed_value =
+                static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+            input[feature * batch_size + token] =
+                static_cast<float>(signed_value) / 32768.0F;
+        }
+    }
+
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q8.batched.weight", input, batch_size, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            8U, payload.subspan(row * row_bytes, row_bytes), decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product = decoded[feature] * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+            require(std::abs(output[row * batch_size + token] - expected) <= allowed_error,
+                    "parallel batched Q8_0 integer dot matches decoded reference within quantization error");
+        }
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "parallel batched Q8_0 integer-dot projection keeps weights quantized");
+}
+
 void test_q8_0_parallel_q8_activation_integer_dot_matches_reference() {
     constexpr std::size_t rows = 1024U;
     constexpr std::size_t columns = 4096U;
@@ -937,6 +1000,7 @@ void test_rejects_bad_tensor_rank_and_batch_sizes() {
 
 int main() {
     try {
+        test_q8_0_batched_parallel_integer_dot_matches_reference();
         test_q8_0_parallel_q8_activation_integer_dot_matches_reference();
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
         test_q5k_parallel_q8_activation_integer_dot_matches_reference();
