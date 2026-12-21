@@ -69,25 +69,25 @@ void run_feed_forward(
     std::size_t layer_index,
     const Qwen35Config& config,
     std::span<const float> residual,
-    std::span<float> output) {
+    std::span<float> output,
+    Qwen35FeedForwardScratch& scratch) {
     const auto name = [&](const char* base, const char* suffix = nullptr) {
         return tensor_name(layer_index, base, suffix);
     };
-    const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
-    std::vector<float> normalized(static_cast<std::size_t>(config.embedding_length));
-    rms_norm_f32(residual, norm_weight, 1.0e-6F, normalized);
-
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
-    std::vector<float> gate(ffn), up(ffn), activated(ffn);
-    weights.linear(name("ffn_gate", "weight"), normalized, 1, gate);
-    weights.linear(name("ffn_up", "weight"), normalized, 1, up);
-    swiglu_f32(gate, up, activated);
-
-    std::vector<float> down(static_cast<std::size_t>(config.embedding_length));
-    weights.linear(name("ffn_down", "weight"), activated, 1, down);
-    add_residual(residual, down, output);
+    if (residual.size() != embedding || output.size() != embedding) {
+        throw std::invalid_argument("Feed-forward residual/output dimensions are invalid.");
+    }
+    scratch.resize(embedding, ffn);
+    const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
+    rms_norm_f32(residual, norm_weight, 1.0e-6F, scratch.normalized);
+    weights.linear(name("ffn_gate", "weight"), scratch.normalized, 1, scratch.gate);
+    weights.linear(name("ffn_up", "weight"), scratch.normalized, 1, scratch.up);
+    swiglu_f32(scratch.gate, scratch.up, scratch.activated);
+    weights.linear(name("ffn_down", "weight"), scratch.activated, 1, scratch.down);
+    add_residual(residual, scratch.down, output);
 }
-
 
 void run_feed_forward_batch(
     Qwen35WeightStore& weights,
@@ -136,7 +136,10 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
       keys(checked_product(checked_product(context_limit, key_value_heads, "KV cache"),
                            dimension, "KV cache"), 0.0F),
       values(checked_product(checked_product(context_limit, key_value_heads, "KV cache"),
-                             dimension, "KV cache"), 0.0F) {
+                             dimension, "KV cache"), 0.0F),
+      normalized(1024), qkv(5120), queries(2048), gates(2048), attended(2048),
+      scores(context_limit), probabilities(context_limit), gated(2048),
+      projected(1024), after_attention(1024) {
     if (max_context == 0 || kv_heads == 0 || head_dimension == 0) {
         throw std::invalid_argument("KV cache dimensions must be non-zero.");
     }
@@ -222,30 +225,28 @@ void qwen35_full_attention_block_step_f32(
         return tensor_name(layer_index, base, suffix);
     };
     const auto& norm_weight = weights.tensor(name("attn_norm", "weight")).values;
-    std::vector<float> normalized(embedding);
+    auto& normalized = state.normalized;
     rms_norm_f32(hidden, norm_weight, 1.0e-6F, normalized);
 
-    std::vector<float> qkv(qkv_size);
+    auto& qkv = state.qkv;
     if (weights.has_tensor(name("attn_qkv", "weight"))) {
         weights.linear(name("attn_qkv", "weight"), normalized, 1, qkv);
     } else {
-        std::vector<float> query_and_gate(query_and_gate_size);
-        std::vector<float> key(kv_size), value(kv_size);
+        auto query_and_gate = std::span<float>(qkv).first(query_and_gate_size);
+        auto key = std::span<float>(qkv).subspan(query_and_gate_size, kv_size);
+        auto value = std::span<float>(qkv).subspan(query_and_gate_size + kv_size, kv_size);
         weights.linear(name("attn_q", "weight"), normalized, 1, query_and_gate);
         weights.linear(name("attn_k", "weight"), normalized, 1, key);
         weights.linear(name("attn_v", "weight"), normalized, 1, value);
-        std::copy(query_and_gate.begin(), query_and_gate.end(), qkv.begin());
-        std::copy(key.begin(), key.end(), qkv.begin() + query_and_gate_size);
-        std::copy(value.begin(), value.end(), qkv.begin() + query_and_gate_size + kv_size);
     }
 
-    std::vector<float> queries(query_heads * head_dimension);
-    std::vector<float> gates(query_heads * head_dimension);
-    std::vector<float> keys(kv_size), values(kv_size);
+    auto& queries = state.queries;
+    auto& gates = state.gates;
+    auto keys = std::span<float>(qkv).subspan(query_and_gate_size, kv_size);
+    auto values = std::span<float>(qkv).subspan(query_and_gate_size + kv_size, kv_size);
     qwen35_split_query_gate_f32(std::span<const float>(qkv).first(query_and_gate_size),
                                   query_heads, head_dimension, queries, gates);
-    std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
-    std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
+
 
     const auto& q_norm_weight = weights.tensor(name("attn_q_norm", "weight")).values;
     const auto& k_norm_weight = weights.tensor(name("attn_k_norm", "weight")).values;
@@ -271,8 +272,10 @@ void qwen35_full_attention_block_step_f32(
     std::copy(keys.begin(), keys.end(), state.keys.begin() + static_cast<std::ptrdiff_t>(cache_base));
     std::copy(values.begin(), values.end(), state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
 
-    std::vector<float> attended(query_heads * head_dimension);
-    std::vector<float> scores(position + 1U), probabilities(position + 1U);
+    auto& attended = state.attended;
+    std::fill(attended.begin(), attended.end(), 0.0F);
+    auto scores = std::span<float>(state.scores).first(position + 1U);
+    auto probabilities = std::span<float>(state.probabilities).first(position + 1U);
     const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
     constexpr std::size_t queries_per_kv_head = query_heads / kv_heads;
 
@@ -298,15 +301,15 @@ void qwen35_full_attention_block_step_f32(
         }
     }
 
-    std::vector<float> gated(attended.size());
+    auto& gated = state.gated;
     sigmoid_f32(gates, gated);
     for (std::size_t i = 0; i < gated.size(); ++i) gated[i] *= attended[i];
 
-    std::vector<float> projected(embedding);
+    auto& projected = state.projected;
     weights.linear(name("attn_output", "weight"), gated, 1, projected);
-    std::vector<float> after_attention(embedding);
+    auto& after_attention = state.after_attention;
     add_residual(hidden, projected, after_attention);
-    run_feed_forward(weights, layer_index, config, after_attention, output);
+    run_feed_forward(weights, layer_index, config, after_attention, output, state.feed_forward);
     state.position += 1U;
 }
 
