@@ -340,6 +340,14 @@ __m256i q4k_pack_minimum_pairs(
 
 int q4k_minimum_correction(
     __m256i paired_minimums,
+    __m256i activation_subblock_sums) noexcept {
+    const __m256i products =
+        _mm256_madd_epi16(paired_minimums, activation_subblock_sums);
+    return horizontal_sum_i32_8(products);
+}
+
+int q4k_minimum_correction(
+    __m256i paired_minimums,
     const std::array<std::int16_t, 16>& activation_subblock_sums) noexcept {
     // Each Q4_K minimum covers 32 values, i.e. two consecutive Q8_K-style
     // 16-value sums. PMADDWD combines each pair and multiplies once by the
@@ -629,60 +637,139 @@ void q4k_rows_q8k_single(
     std::size_t row_end) {
     constexpr std::size_t block_elements = 256U;
     constexpr std::size_t block_bytes = 144U;
+    constexpr std::size_t rows_per_group = 2U;
     const auto weight_row_bytes = *ggml_storage_size_bytes(12, columns);
     const auto blocks_per_row = columns / block_elements;
 
-    for (std::size_t row = row_begin; row < row_end; ++row) {
-        const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
-        __m256 accumulated_lanes = _mm256_setzero_ps();
-        float minimum_total = 0.0F;
-        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+    for (std::size_t row_base = row_begin; row_base < row_end;
+         row_base += rows_per_group) {
+        const std::size_t active_rows =
+            std::min(rows_per_group, row_end - row_base);
+        const auto row0 =
+            encoded.subspan(row_base * weight_row_bytes, weight_row_bytes);
+        const auto row1 = active_rows == 2U
+            ? encoded.subspan((row_base + 1U) * weight_row_bytes, weight_row_bytes)
+            : std::span<const std::byte>{};
+        __m256 accumulated0 = _mm256_setzero_ps();
+        __m256 accumulated1 = _mm256_setzero_ps();
+        float minimum_total0 = 0.0F;
+        float minimum_total1 = 0.0F;
+
+        // Load the eight Q8 activation chunks once per row pair, then reuse
+        // each chunk for both Q4_K weight rows.
+        for (std::size_t block_index = 0; block_index < blocks_per_row;
+             ++block_index) {
             const auto& activation = activations[block_index];
             if (activation.scale == 0.0F) continue;
-            const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
-            const auto [d, dmin] = q4_half_pair_to_float(packed);
-            const auto scales = packed.subspan(4U, 12U);
-            std::array<int, 8> group_scales{};
-            std::array<int, 8> group_minimums{};
-            q4k_unpack_scale_min(scales, group_scales, group_minimums);
-            const __m256i paired_minimums = q4k_pack_minimum_pairs(group_minimums);
-            const auto quants = packed.subspan(16U, 128U);
 
-            // Unpack each low/high nibble pair and consume both groups
-            // immediately, avoiding an eight-vector stack scratch array.
-            __m256i scaled_dot_lanes = _mm256_setzero_si256();
-            for (std::size_t pair = 0; pair < 4U; ++pair) {
-                __m256i low_group;
-                __m256i high_group;
-                q4k_unpack_pair_32(
-                    quants.subspan(pair * 32U, 32U), low_group, high_group);
-                const std::size_t low_index = pair * 2U;
-                const std::size_t high_index = low_index + 1U;
-                const int low_scale = group_scales[low_index];
-                const int high_scale = group_scales[high_index];
+            const __m256i activation_sums = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(activation.subblock_sums.data()));
+            const auto packed0 =
+                row0.subspan(block_index * block_bytes, block_bytes);
+            const auto [d0, dmin0] = q4_half_pair_to_float(packed0);
+            const auto scales0 = packed0.subspan(4U, 12U);
+            std::array<int, 8> group_scales0{};
+            std::array<int, 8> group_minimums0{};
+            q4k_unpack_scale_min(scales0, group_scales0, group_minimums0);
+            const __m256i paired_minimums0 =
+                q4k_pack_minimum_pairs(group_minimums0);
+            const auto quants0 = packed0.subspan(16U, 128U);
 
-                const auto low_dot = q4k_q8k_scaled_dot_lanes_32(
-                    low_group, activation, low_index * 32U, static_cast<int>(low_scale));
-                const auto high_dot = q4k_q8k_scaled_dot_lanes_32(
-                    high_group, activation, high_index * 32U, static_cast<int>(high_scale));
-                scaled_dot_lanes = _mm256_add_epi32(
-                    scaled_dot_lanes, _mm256_add_epi32(low_dot, high_dot));
-
-
+            std::span<const std::byte> packed1;
+            std::array<int, 8> group_scales1{};
+            std::array<int, 8> group_minimums1{};
+            __m256i paired_minimums1 = _mm256_setzero_si256();
+            std::span<const std::byte> quants1;
+            float d1 = 0.0F;
+            float dmin1 = 0.0F;
+            if (active_rows == 2U) {
+                packed1 = row1.subspan(block_index * block_bytes, block_bytes);
+                const auto half_pair1 = q4_half_pair_to_float(packed1);
+                d1 = half_pair1.first;
+                dmin1 = half_pair1.second;
+                q4k_unpack_scale_min(
+                    packed1.subspan(4U, 12U), group_scales1, group_minimums1);
+                paired_minimums1 = q4k_pack_minimum_pairs(group_minimums1);
+                quants1 = packed1.subspan(16U, 128U);
             }
 
-            const std::int32_t minimum_correction =
-                q4k_minimum_correction(paired_minimums, activation.subblock_sums);
-            accumulated_lanes = _mm256_fmadd_ps(
-                _mm256_set1_ps(activation.scale * d),
-                _mm256_cvtepi32_ps(scaled_dot_lanes), accumulated_lanes);
-            minimum_total +=
-                activation.scale * dmin * static_cast<float>(minimum_correction);
+            __m256i scaled_dot0 = _mm256_setzero_si256();
+            __m256i scaled_dot1 = _mm256_setzero_si256();
+            for (std::size_t pair = 0; pair < 4U; ++pair) {
+                const std::size_t low_index = pair * 2U;
+                const std::size_t high_index = low_index + 1U;
+                const __m256i q8_low = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(
+                        activation.values.data() + low_index * 32U));
+                const __m256i q8_high = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(
+                        activation.values.data() + high_index * 32U));
+
+                __m256i low_group0;
+                __m256i high_group0;
+                q4k_unpack_pair_32(
+                    quants0.subspan(pair * 32U, 32U),
+                    low_group0, high_group0);
+                const __m256i low_products0 =
+                    _mm256_maddubs_epi16(low_group0, q8_low);
+                const __m256i high_products0 =
+                    _mm256_maddubs_epi16(high_group0, q8_high);
+                const __m256i low_scaled0 = _mm256_madd_epi16(
+                    low_products0,
+                    _mm256_set1_epi16(static_cast<short>(group_scales0[low_index])));
+                const __m256i high_scaled0 = _mm256_madd_epi16(
+                    high_products0,
+                    _mm256_set1_epi16(static_cast<short>(group_scales0[high_index])));
+                scaled_dot0 = _mm256_add_epi32(
+                    scaled_dot0, _mm256_add_epi32(low_scaled0, high_scaled0));
+
+                if (active_rows == 2U) {
+                    __m256i low_group1;
+                    __m256i high_group1;
+                    q4k_unpack_pair_32(
+                        quants1.subspan(pair * 32U, 32U),
+                        low_group1, high_group1);
+                    const __m256i low_products1 =
+                        _mm256_maddubs_epi16(low_group1, q8_low);
+                    const __m256i high_products1 =
+                        _mm256_maddubs_epi16(high_group1, q8_high);
+                    const __m256i low_scaled1 = _mm256_madd_epi16(
+                        low_products1,
+                        _mm256_set1_epi16(static_cast<short>(group_scales1[low_index])));
+                    const __m256i high_scaled1 = _mm256_madd_epi16(
+                        high_products1,
+                        _mm256_set1_epi16(static_cast<short>(group_scales1[high_index])));
+                    scaled_dot1 = _mm256_add_epi32(
+                        scaled_dot1, _mm256_add_epi32(low_scaled1, high_scaled1));
+                }
+            }
+
+            const std::int32_t minimum_correction0 =
+                q4k_minimum_correction(paired_minimums0, activation_sums);
+            accumulated0 = _mm256_fmadd_ps(
+                _mm256_set1_ps(activation.scale * d0),
+                _mm256_cvtepi32_ps(scaled_dot0), accumulated0);
+            minimum_total0 += activation.scale * dmin0
+                * static_cast<float>(minimum_correction0);
+
+            if (active_rows == 2U) {
+                const std::int32_t minimum_correction1 =
+                    q4k_minimum_correction(paired_minimums1, activation_sums);
+                accumulated1 = _mm256_fmadd_ps(
+                    _mm256_set1_ps(activation.scale * d1),
+                    _mm256_cvtepi32_ps(scaled_dot1), accumulated1);
+                minimum_total1 += activation.scale * dmin1
+                    * static_cast<float>(minimum_correction1);
+            }
         }
-        output[row] = horizontal_sum_8(accumulated_lanes) - minimum_total;
+
+        output[row_base] = horizontal_sum_8(accumulated0) - minimum_total0;
+        if (active_rows == 2U) {
+            output[row_base + 1U] =
+                horizontal_sum_8(accumulated1) - minimum_total1;
+        }
     }
 }
-
 
 
 } // namespace
