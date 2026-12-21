@@ -108,6 +108,34 @@ void Qwen35FullAttentionLayerState::reset() noexcept {
     position = 0;
 }
 
+void qwen35_split_query_gate_f32(
+    std::span<const float> interleaved,
+    std::size_t head_count,
+    std::size_t head_dimension,
+    std::span<float> queries,
+    std::span<float> gates) {
+    if (head_count == 0 || head_dimension == 0) {
+        throw std::invalid_argument("Qwen3.5 query/gate dimensions must be non-zero.");
+    }
+    const auto head_size = checked_product(head_count, head_dimension, "Q/G heads");
+    if (head_size > std::numeric_limits<std::size_t>::max() / 2U
+        || interleaved.size() != head_size * 2U
+        || queries.size() != head_size || gates.size() != head_size) {
+        throw std::invalid_argument("Interleaved Qwen3.5 query/gate spans have incompatible dimensions.");
+    }
+
+    for (std::size_t head = 0; head < head_count; ++head) {
+        const auto source = head * head_dimension * 2U;
+        const auto destination = head * head_dimension;
+        std::copy_n(interleaved.begin() + static_cast<std::ptrdiff_t>(source),
+                    head_dimension,
+                    queries.begin() + static_cast<std::ptrdiff_t>(destination));
+        std::copy_n(interleaved.begin() + static_cast<std::ptrdiff_t>(source + head_dimension),
+                    head_dimension,
+                    gates.begin() + static_cast<std::ptrdiff_t>(destination));
+    }
+}
+
 void qwen35_full_attention_block_step_f32(
     Qwen35WeightStore& weights,
     const Qwen35Config& config,
@@ -174,9 +202,8 @@ void qwen35_full_attention_block_step_f32(
     std::vector<float> queries(query_heads * head_dimension);
     std::vector<float> gates(query_heads * head_dimension);
     std::vector<float> keys(kv_size), values(kv_size);
-    std::copy_n(qkv.begin(), queries.size(), queries.begin());
-    std::copy_n(qkv.begin() + static_cast<std::ptrdiff_t>(queries.size()),
-                gates.size(), gates.begin());
+    qwen35_split_query_gate_f32(qkv.first(query_and_gate_size),
+                                  query_heads, head_dimension, queries, gates);
     std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
     std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
 
