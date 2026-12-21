@@ -238,9 +238,10 @@ inference::GGUFLoadedModel make_q8_0_model() {
 }
 
 void test_q8_0_batched_parallel_integer_dot_matches_reference() {
-    constexpr std::size_t rows = 1024U;
+    constexpr std::size_t rows = 192U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 3U;
+    // Exercise eight-token Q8_0 prefill tiles and the three-token tail.
+    constexpr std::size_t batch_size = 19U;
     constexpr std::size_t row_bytes = (columns / 32U) * 34U;
 
     inference::GGUFLoadedModel model;
