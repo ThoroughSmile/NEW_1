@@ -215,10 +215,10 @@ void q6k_rows_q8k(
                 dot2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale2), dot2);
                 dot3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale3), dot3);
 
-                integer_sum = _mm256_add_epi32(integer_sum, dot0);
-                integer_sum = _mm256_add_epi32(integer_sum, dot1);
-                integer_sum = _mm256_add_epi32(integer_sum, dot2);
-                integer_sum = _mm256_add_epi32(integer_sum, dot3);
+                const __m256i pair01 = _mm256_add_epi32(dot0, dot1);
+                const __m256i pair23 = _mm256_add_epi32(dot2, dot3);
+                integer_sum = _mm256_add_epi32(
+                    integer_sum, _mm256_add_epi32(pair01, pair23));
             }
 
             integer_sum = _mm256_sub_epi32(integer_sum, offset_correction);
