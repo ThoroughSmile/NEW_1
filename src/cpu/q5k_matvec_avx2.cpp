@@ -10,6 +10,7 @@
 #include <immintrin.h>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace inference {
 namespace {
