@@ -35,6 +35,10 @@ struct Qwen35ConvState {
     std::size_t kernel_size{0};
     // Chronological history: [kernel_size - 1, channels].
     std::vector<float> values;
+    // Immutable channel-major GGUF kernel weights are transposed once into
+    // tap-major order for contiguous AVX2 loads.
+    std::vector<float> packed_kernel_weights;
+    bool kernel_weights_cached{false};
 
     Qwen35ConvState(std::size_t channel_count, std::size_t kernel);
     void reset() noexcept;
