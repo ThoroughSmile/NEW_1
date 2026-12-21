@@ -116,19 +116,15 @@ __m256i q8_integer_dot_lanes_32(
     const __m256i input = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(activation.values.data()));
 
-    const __m128i weight_low_bytes = _mm256_castsi256_si128(weight);
-    const __m128i weight_high_bytes = _mm256_extracti128_si256(weight, 1);
-    const __m128i input_low_bytes = _mm256_castsi256_si128(input);
-    const __m128i input_high_bytes = _mm256_extracti128_si256(input, 1);
-
-    const __m256i weight_low = _mm256_cvtepi8_epi16(weight_low_bytes);
-    const __m256i weight_high = _mm256_cvtepi8_epi16(weight_high_bytes);
-    const __m256i input_low = _mm256_cvtepi8_epi16(input_low_bytes);
-    const __m256i input_high = _mm256_cvtepi8_epi16(input_high_bytes);
-
-    const __m256i dot_low = _mm256_madd_epi16(weight_low, input_low);
-    const __m256i dot_high = _mm256_madd_epi16(weight_high, input_high);
-    return _mm256_add_epi32(dot_low, dot_high);
+    // Q8_0 quantization uses the symmetric [-127, 127] range. Taking the
+    // absolute weight and applying its sign to the activation lets AVX2 use
+    // unsigned-by-signed byte multiply-add directly, without widening both
+    // input vectors to 16-bit first. Two worst-case products sum to 32258,
+    // which fits in the signed 16-bit result of maddubs without saturation.
+    const __m256i absolute_weight = _mm256_abs_epi8(weight);
+    const __m256i signed_input = _mm256_sign_epi8(input, weight);
+    const __m256i pair_sums = _mm256_maddubs_epi16(absolute_weight, signed_input);
+    return _mm256_madd_epi16(pair_sums, _mm256_set1_epi16(1));
 }
 
 void q8_rows(
