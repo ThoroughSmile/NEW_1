@@ -231,25 +231,49 @@ inline int horizontal_sum_i32_8(__m256i values) noexcept {
     return _mm_cvtsi128_si32(sum);
 }
 
-__m256i q4k_unpack_32(
+void q4k_unpack_pair_32(
     std::span<const std::byte> packed_quants,
-    bool high_nibble) noexcept {
+    __m256i& low_nibble,
+    __m256i& high_nibble) noexcept {
     const __m256i packed = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(packed_quants.data()));
     const __m256i mask = _mm256_set1_epi8(0x0f);
-    return high_nibble
-        ? _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask)
-        : _mm256_and_si256(packed, mask);
+    low_nibble = _mm256_and_si256(packed, mask);
+    high_nibble = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask);
 }
 
-__m256i q4k_q8k_dot_lanes_32(
+void q4k_prepare_groups(
+    std::span<const std::byte> quants,
+    std::span<const std::byte> scales,
+    std::array<__m256i, 8>& quantized_groups,
+    std::array<int, 8>& group_scales,
+    std::array<int, 8>& group_minimums) noexcept {
+    for (std::size_t pair = 0; pair < 4U; ++pair) {
+        q4k_unpack_pair_32(
+            quants.subspan(pair * 32U, 32U),
+            quantized_groups[pair * 2U],
+            quantized_groups[pair * 2U + 1U]);
+    }
+    for (int group = 0; group < 8; ++group) {
+        std::uint8_t scale = 0;
+        std::uint8_t minimum = 0;
+        q4_get_scale_min(group, scales, scale, minimum);
+        const auto index = static_cast<std::size_t>(group);
+        group_scales[index] = static_cast<int>(scale);
+        group_minimums[index] = static_cast<int>(minimum);
+    }
+}
+
+__m256i q4k_q8k_scaled_dot_lanes_32(
     __m256i quantized,
     const QuantizedQ8KActivationBlock& activation,
-    std::size_t activation_offset) noexcept {
+    std::size_t activation_offset,
+    int group_scale) noexcept {
     const __m256i input = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(activation.values.data() + activation_offset));
     const __m256i paired_products = _mm256_maddubs_epi16(quantized, input);
-    return _mm256_madd_epi16(paired_products, _mm256_set1_epi16(1));
+    return _mm256_madd_epi16(
+        paired_products, _mm256_set1_epi16(static_cast<short>(group_scale)));
 }
 
 void q4k_rows_q8k_batched(
@@ -283,17 +307,8 @@ void q4k_rows_q8k_batched(
             std::array<__m256i, 8> quantized_groups{};
             std::array<int, 8> group_scales{};
             std::array<int, 8> group_minimums{};
-            for (int group = 0; group < 8; ++group) {
-                std::uint8_t scale = 0;
-                std::uint8_t minimum = 0;
-                q4_get_scale_min(group, scales, scale, minimum);
-                const std::size_t quant_offset =
-                    static_cast<std::size_t>(group / 2) * 32U;
-                quantized_groups[static_cast<std::size_t>(group)] = q4k_unpack_32(
-                    quants.subspan(quant_offset, 32U), (group & 1) != 0);
-                group_scales[static_cast<std::size_t>(group)] = static_cast<int>(scale);
-                group_minimums[static_cast<std::size_t>(group)] = static_cast<int>(minimum);
-            }
+            q4k_prepare_groups(
+                quants, scales, quantized_groups, group_scales, group_minimums);
 
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation =
@@ -306,12 +321,10 @@ void q4k_rows_q8k_batched(
                     const auto group_index = static_cast<std::size_t>(group);
                     const std::size_t activation_offset = group_index * 32U;
                     const std::size_t sum_offset = group_index * 2U;
-                    const __m256i dot_lanes = q4k_q8k_dot_lanes_32(
-                        quantized_groups[group_index], activation, activation_offset);
-                    scaled_dot_lanes = _mm256_add_epi32(
-                        scaled_dot_lanes,
-                        _mm256_mullo_epi32(
-                            dot_lanes, _mm256_set1_epi32(group_scales[group_index])));
+                    const __m256i dot_lanes = q4k_q8k_scaled_dot_lanes_32(
+                        quantized_groups[group_index], activation, activation_offset,
+                        group_scales[group_index]);
+                    scaled_dot_lanes = _mm256_add_epi32(scaled_dot_lanes, dot_lanes);
                     const int activation_sum =
                         static_cast<int>(activation.sums[sum_offset])
                         + static_cast<int>(activation.sums[sum_offset + 1U]);
@@ -360,30 +373,18 @@ void q4k_rows_q8k_single(
             std::array<__m256i, 8> quantized_groups{};
             std::array<int, 8> group_scales{};
             std::array<int, 8> group_minimums{};
-            for (int group = 0; group < 8; ++group) {
-                std::uint8_t scale = 0;
-                std::uint8_t minimum = 0;
-                q4_get_scale_min(group, scales, scale, minimum);
-                const std::size_t quant_offset =
-                    static_cast<std::size_t>(group / 2) * 32U;
-                const auto index = static_cast<std::size_t>(group);
-                quantized_groups[index] = q4k_unpack_32(
-                    quants.subspan(quant_offset, 32U), (group & 1) != 0);
-                group_scales[index] = static_cast<int>(scale);
-                group_minimums[index] = static_cast<int>(minimum);
-            }
+            q4k_prepare_groups(
+                quants, scales, quantized_groups, group_scales, group_minimums);
 
             __m256i scaled_dot_lanes = _mm256_setzero_si256();
             std::int32_t minimum_correction = 0;
             for (std::size_t group = 0; group < 8U; ++group) {
                 const std::size_t activation_offset = group * 32U;
                 const std::size_t sum_offset = group * 2U;
-                const __m256i dot_lanes = q4k_q8k_dot_lanes_32(
-                    quantized_groups[group], activation, activation_offset);
-                scaled_dot_lanes = _mm256_add_epi32(
-                    scaled_dot_lanes,
-                    _mm256_mullo_epi32(
-                        dot_lanes, _mm256_set1_epi32(group_scales[group])));
+                const __m256i dot_lanes = q4k_q8k_scaled_dot_lanes_32(
+                    quantized_groups[group], activation, activation_offset,
+                    group_scales[group]);
+                scaled_dot_lanes = _mm256_add_epi32(scaled_dot_lanes, dot_lanes);
                 const int activation_sum =
                     static_cast<int>(activation.sums[sum_offset])
                     + static_cast<int>(activation.sums[sum_offset + 1U]);
