@@ -70,8 +70,8 @@ The implementation is in the application source and its backend/frontend CI test
 - [ ] Pass the existing Workspace chat, cancellation, and basic settings tests with each live runtime.
 
 ### Gate 6 — Matched performance evaluation
-- [ ] Benchmark the same GGUF, prompt, context, output limit, quantization, and hardware against llama.cpp CPU.
-- [ ] Record model load time, prompt processing rate, time to first token, steady decode tokens/sec, end-to-end latency, memory use, and variance.
+- [ ] Benchmark the same GGUF, prompt/context depth, output count, quantization, four-thread AVX2 build, and hardware against the pinned llama.cpp CPU baseline.
+- [ ] Record model load time, prompt processing rate, time to first token, steady decode tokens/sec, end-to-end latency, memory use, and variance for both runtimes.
 - [ ] Keep the native engine selectable as experimental until correctness is established; performance improvements are not assumed.
 - [ ] Only implement optimizations that address a measured bottleneck and preserve correctness.
 
