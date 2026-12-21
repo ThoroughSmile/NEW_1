@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <iomanip>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -57,9 +59,15 @@ int main(int argc, char** argv) {
     }
 
     try {
+        using Clock = std::chrono::steady_clock;
+        const auto load_started = Clock::now();
         auto model = inference::Qwen35Model::load(argv[1]);
+        const auto load_finished = Clock::now();
+
         constexpr std::size_t first_release_context = 4096;
+        const auto context_started = Clock::now();
         inference::Qwen35ExecutionContext context(*model, first_release_context);
+        const auto context_finished = Clock::now();
 
         const auto formatted = model->tokenizer().format_user_prompt(argv[2]);
         const auto prompt_tokens = model->tokenizer().encode(
@@ -72,15 +80,17 @@ int main(int argc, char** argv) {
             throw std::length_error("Prompt plus requested generation exceeds the 4096-token first-release context.");
         }
 
-        std::vector<float> logits;
-        for (const auto token : prompt_tokens) {
-            logits = context.forward_token(token);
-        }
+        const auto prefill_started = Clock::now();
+        std::vector<float> logits = context.forward_tokens(prompt_tokens);
+        const auto prefill_finished = Clock::now();
 
+        std::size_t output_tokens = 0;
+        const auto decode_started = Clock::now();
         for (std::size_t generated = 0; generated < max_new_tokens; ++generated) {
             const auto next = greedy_token(logits);
             if (model->tokenizer().is_end_of_turn(next)) break;
 
+            ++output_tokens;
             const std::vector<std::uint32_t> piece{next};
             const auto decoded = model->tokenizer().decode(piece, true);
             std::cout.write(decoded.data(), static_cast<std::streamsize>(decoded.size()));
@@ -90,7 +100,24 @@ int main(int argc, char** argv) {
                 logits = context.forward_token(next);
             }
         }
+        const auto decode_finished = Clock::now();
         std::cout << '\n';
+
+        const auto milliseconds = [](Clock::time_point begin, Clock::time_point end) {
+            return std::chrono::duration<double, std::milli>(end - begin).count();
+        };
+        const double decode_ms = milliseconds(decode_started, decode_finished);
+        const double tokens_per_second = decode_ms > 0.0
+            ? static_cast<double>(output_tokens) * 1000.0 / decode_ms
+            : 0.0;
+        std::cerr << std::fixed << std::setprecision(3)
+                  << "MODEL_LOAD_MS=" << milliseconds(load_started, load_finished) << '\n'
+                  << "CONTEXT_INIT_MS=" << milliseconds(context_started, context_finished) << '\n'
+                  << "PROMPT_TOKENS=" << prompt_tokens.size() << '\n'
+                  << "PREFILL_MS=" << milliseconds(prefill_started, prefill_finished) << '\n'
+                  << "OUTPUT_TOKENS=" << output_tokens << '\n'
+                  << "DECODE_MS=" << decode_ms << '\n'
+                  << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Inference failed: " << error.what() << '\n';
