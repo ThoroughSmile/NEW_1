@@ -147,13 +147,6 @@ __m256i q8_integer_dot_lanes_32(
     return _mm256_add_epi32(dot_low, dot_high);
 }
 
-float q8_integer_dot_32(
-    std::span<const std::byte> weight_quantized,
-    const QuantizedQ8ActivationBlock& activation) noexcept {
-    return horizontal_sum_8(_mm256_cvtepi32_ps(
-        q8_integer_dot_lanes_32(weight_quantized, activation)));
-}
-
 void q8_rows(
     std::span<const std::byte> encoded,
     std::size_t columns,
