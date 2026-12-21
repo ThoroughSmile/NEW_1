@@ -169,7 +169,8 @@ void q4k_rows(
 struct QuantizedQ8KActivationBlock {
     float scale{0.0F};
     std::array<std::int8_t, 256> values{};
-    std::array<std::int16_t, 8> group_sums{};
+    // Q8_K-style 16-value sums: Q4_K minima cover two consecutive sums.
+    std::array<std::int16_t, 16> subblock_sums{};
 };
 
 QuantizedQ8KActivationBlock quantize_q8k_activation_block(
@@ -233,9 +234,9 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
         for (std::size_t lane = 0; lane < 8U; ++lane) {
             const auto value = static_cast<int>(quantized_lanes[lane]);
             block.values[i + lane] = static_cast<std::int8_t>(value);
-            const auto group_index = (i + lane) / 32U;
-            block.group_sums[group_index] = static_cast<std::int16_t>(
-                static_cast<int>(block.group_sums[group_index]) + value);
+            const auto subblock_index = (i + lane) / 16U;
+            block.subblock_sums[subblock_index] = static_cast<std::int16_t>(
+                static_cast<int>(block.subblock_sums[subblock_index]) + value);
         }
     }
     return block;
@@ -317,20 +318,27 @@ void q4k_prepare_groups(
     q4k_unpack_scale_min(scales, group_scales, group_minimums);
 }
 
+__m256i q4k_pack_minimum_pairs(
+    const std::array<int, 8>& group_minimums) noexcept {
+    alignas(32) std::int16_t paired_minimums[16];
+    for (std::size_t group = 0; group < 8U; ++group) {
+        const auto minimum = static_cast<std::int16_t>(group_minimums[group]);
+        paired_minimums[group * 2U] = minimum;
+        paired_minimums[group * 2U + 1U] = minimum;
+    }
+    return _mm256_load_si256(reinterpret_cast<const __m256i*>(paired_minimums));
+}
+
 int q4k_minimum_correction(
-    const std::array<int, 8>& group_minimums,
-    const std::array<std::int16_t, 8>& activation_group_sums) noexcept {
-    const __m256i minimums = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(group_minimums.data()));
-    const __m128i sums_16 = _mm_loadu_si128(
-        reinterpret_cast<const __m128i*>(activation_group_sums.data()));
-    const __m256i sums_32 = _mm256_cvtepi16_epi32(sums_16);
-    const __m256i products = _mm256_mullo_epi32(minimums, sums_32);
-    __m128i total = _mm_add_epi32(
-        _mm256_castsi256_si128(products), _mm256_extracti128_si256(products, 1));
-    total = _mm_hadd_epi32(total, total);
-    total = _mm_hadd_epi32(total, total);
-    return _mm_cvtsi128_si32(total);
+    __m256i paired_minimums,
+    const std::array<std::int16_t, 16>& activation_subblock_sums) noexcept {
+    // Each Q4_K minimum covers 32 values, i.e. two consecutive Q8_K-style
+    // 16-value sums. PMADDWD combines each pair and multiplies once by the
+    // duplicated minimum, matching llama.cpp's AVX2 correction strategy.
+    const __m256i sums = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(activation_subblock_sums.data()));
+    const __m256i products = _mm256_madd_epi16(paired_minimums, sums);
+    return horizontal_sum_i32_8(products);
 }
 
 __m256i q4k_q8k_scaled_dot_lanes_32(
@@ -387,6 +395,8 @@ void q4k_rows_q8k_batched(
             std::array<int, 8> group_minimums{};
             q4k_prepare_groups(
                 quants, scales, quantized_groups, group_scales, group_minimums);
+            const __m256i paired_minimums =
+                q4k_pack_minimum_pairs(group_minimums);
 
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation =
@@ -395,7 +405,7 @@ void q4k_rows_q8k_batched(
 
                 __m256i scaled_dot_lanes = _mm256_setzero_si256();
                 const std::int32_t minimum_correction =
-                    q4k_minimum_correction(group_minimums, activation.group_sums);
+                    q4k_minimum_correction(paired_minimums, activation.subblock_sums);
                 for (int group = 0; group < 8; ++group) {
                     const auto group_index = static_cast<std::size_t>(group);
                     const std::size_t activation_offset = group_index * 32U;
@@ -448,12 +458,12 @@ void q4k_rows_q8k_single(
             std::array<int, 8> group_scales{};
             std::array<int, 8> group_minimums{};
             q4k_unpack_scale_min(scales, group_scales, group_minimums);
+            const __m256i paired_minimums = q4k_pack_minimum_pairs(group_minimums);
             const auto quants = packed.subspan(16U, 128U);
 
             // Unpack each low/high nibble pair and consume both groups
             // immediately, avoiding an eight-vector stack scratch array.
             __m256i scaled_dot_lanes = _mm256_setzero_si256();
-            std::int32_t minimum_correction = 0;
             for (std::size_t pair = 0; pair < 4U; ++pair) {
                 __m256i low_group;
                 __m256i high_group;
@@ -473,13 +483,11 @@ void q4k_rows_q8k_single(
                 scaled_dot_lanes = _mm256_add_epi32(
                     scaled_dot_lanes, _mm256_add_epi32(low_dot, high_dot));
 
-                const int low_sum = activation.group_sums[low_index];
-                const int high_sum = activation.group_sums[high_index];
-                minimum_correction +=
-                    static_cast<int>(low_minimum) * low_sum
-                    + static_cast<int>(high_minimum) * high_sum;
+
             }
 
+            const std::int32_t minimum_correction =
+                q4k_minimum_correction(paired_minimums, activation.subblock_sums);
             accumulated_lanes = _mm256_fmadd_ps(
                 _mm256_set1_ps(activation.scale * d),
                 _mm256_cvtepi32_ps(scaled_dot_lanes), accumulated_lanes);
