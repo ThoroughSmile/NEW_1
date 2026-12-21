@@ -373,7 +373,7 @@ void ggml_q6_k_matvec_f32_avx2(
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
     const auto operations = rows * columns;
-    if (operations >= 2'500'000U && rows >= available_threads * 2U) {
+    if (operations >= 750'000U && rows >= available_threads * 2U) {
         const auto grain = std::max<std::size_t>(
             8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
         pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
@@ -427,7 +427,7 @@ void ggml_q6_k_matmul_f32_avx2(
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
     const auto operations = rows * columns;
-    if (operations >= 2'500'000U && rows >= available_threads * 2U) {
+    if (operations >= 750'000U && rows >= available_threads * 2U) {
         const auto grain = std::max<std::size_t>(
             8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
         pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
