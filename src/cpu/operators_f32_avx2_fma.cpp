@@ -1,0 +1,130 @@
+#include "inference/cpu/operators_f32.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <immintrin.h>
+#include <stdexcept>
+
+namespace inference {
+namespace {
+
+inline __m256 exp_approx_ps(__m256 x) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256 half = _mm256_set1_ps(0.5F);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341F);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375F);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4F);
+
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.3762626647949F));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949F));
+
+    __m256 fx = _mm256_fmadd_ps(x, log2e, half);
+    const __m256i exponent_integer = _mm256_cvttps_epi32(fx);
+    const __m256 rounded = _mm256_cvtepi32_ps(exponent_integer);
+    const __m256 adjust = _mm256_and_ps(
+        _mm256_cmp_ps(rounded, fx, _CMP_GT_OQ), one);
+    fx = _mm256_sub_ps(rounded, adjust);
+
+    x = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    x = _mm256_fnmadd_ps(fx, ln2_lo, x);
+    const __m256 square = _mm256_mul_ps(x, x);
+
+    __m256 polynomial = _mm256_set1_ps(1.9875691500e-4F);
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(1.3981999507e-3F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(8.3334519073e-3F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(4.1665795894e-2F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(1.6666665459e-1F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(5.0000001201e-1F));
+    polynomial = _mm256_fmadd_ps(polynomial, square, x);
+    polynomial = _mm256_add_ps(polynomial, one);
+
+    __m256i exponent = _mm256_add_epi32(
+        _mm256_cvttps_epi32(fx), _mm256_set1_epi32(127));
+    exponent = _mm256_slli_epi32(exponent, 23);
+    const __m256 power_of_two = _mm256_castsi256_ps(exponent);
+    return _mm256_mul_ps(polynomial, power_of_two);
+}
+
+inline __m256 sigmoid_approx_ps(__m256 x) noexcept {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256 two = _mm256_set1_ps(2.0F);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    const __m256 absolute = _mm256_andnot_ps(sign_mask, x);
+    const __m256 exponential = exp_approx_ps(_mm256_sub_ps(zero, absolute));
+    const __m256 denominator = _mm256_add_ps(one, exponential);
+
+    __m256 inverse = _mm256_rcp_ps(denominator);
+    const __m256 correction = _mm256_fnmadd_ps(denominator, inverse, two);
+    inverse = _mm256_mul_ps(inverse, correction);
+    const __m256 negative_result = _mm256_mul_ps(exponential, inverse);
+    const __m256 positive = _mm256_cmp_ps(x, zero, _CMP_GE_OQ);
+    return _mm256_blendv_ps(negative_result, inverse, positive);
+}
+
+inline float sigmoid_scalar(float value) noexcept {
+    if (value >= 0.0F) {
+        const float exponential = std::exp(-value);
+        return 1.0F / (1.0F + exponential);
+    }
+    const float exponential = std::exp(value);
+    return exponential / (1.0F + exponential);
+}
+
+} // namespace
+
+void silu_f32_avx2_fma(
+    std::span<const float> input,
+    std::span<float> output) {
+    if (input.size() != output.size()) {
+        throw std::invalid_argument("SiLU AVX2 input/output dimensions differ.");
+    }
+    std::size_t index = 0;
+    for (; index + 7U < input.size(); index += 8U) {
+        const __m256 values = _mm256_loadu_ps(input.data() + index);
+        const __m256 activated = _mm256_mul_ps(values, sigmoid_approx_ps(values));
+        _mm256_storeu_ps(output.data() + index, activated);
+    }
+    for (; index < input.size(); ++index) {
+        output[index] = input[index] * sigmoid_scalar(input[index]);
+    }
+}
+
+void sigmoid_f32_avx2_fma(
+    std::span<const float> input,
+    std::span<float> output) {
+    if (input.size() != output.size()) {
+        throw std::invalid_argument("Sigmoid AVX2 input/output dimensions differ.");
+    }
+    std::size_t index = 0;
+    for (; index + 7U < input.size(); index += 8U) {
+        const __m256 values = _mm256_loadu_ps(input.data() + index);
+        _mm256_storeu_ps(output.data() + index, sigmoid_approx_ps(values));
+    }
+    for (; index < input.size(); ++index) {
+        output[index] = sigmoid_scalar(input[index]);
+    }
+}
+
+void swiglu_f32_avx2_fma(
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::span<float> output) {
+    if (gate.size() != up.size() || gate.size() != output.size()) {
+        throw std::invalid_argument("SwiGLU AVX2 input/output dimensions differ.");
+    }
+    std::size_t index = 0;
+    for (; index + 7U < gate.size(); index += 8U) {
+        const __m256 gate_values = _mm256_loadu_ps(gate.data() + index);
+        const __m256 up_values = _mm256_loadu_ps(up.data() + index);
+        const __m256 activated = _mm256_mul_ps(
+            _mm256_mul_ps(gate_values, sigmoid_approx_ps(gate_values)), up_values);
+        _mm256_storeu_ps(output.data() + index, activated);
+    }
+    for (; index < gate.size(); ++index) {
+        output[index] = (gate[index] * sigmoid_scalar(gate[index])) * up[index];
+    }
+}
+
+} // namespace inference
