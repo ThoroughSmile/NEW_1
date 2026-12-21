@@ -32,6 +32,7 @@ void detect_x86(CpuCapabilities& capabilities) {
     const bool osxsave = (registers[2] & (1 << 27)) != 0;
     const bool avx_cpu = (registers[2] & (1 << 28)) != 0;
     const bool fma_cpu = (registers[2] & (1 << 12)) != 0;
+    const bool f16c_cpu = (registers[2] & (1 << 29)) != 0;
     const bool ymm_state_enabled = osxsave && avx_cpu && ((_xgetbv(0) & 0x6) == 0x6);
 
     __cpuidex(registers, 7, 0);
@@ -42,6 +43,8 @@ void detect_x86(CpuCapabilities& capabilities) {
     capabilities.avx2 = avx2_cpu && ymm_state_enabled
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
     capabilities.fma = fma_cpu && ymm_state_enabled
+        ? FeatureSupport::Supported : FeatureSupport::Unsupported;
+    capabilities.f16c = f16c_cpu && ymm_state_enabled
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
     capabilities.avx512f = avx512_cpu && zmm_state_enabled
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
@@ -63,6 +66,8 @@ void detect_x86(CpuCapabilities& capabilities) {
     capabilities.avx2 = __builtin_cpu_supports("avx2")
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
     capabilities.fma = __builtin_cpu_supports("fma")
+        ? FeatureSupport::Supported : FeatureSupport::Unsupported;
+    capabilities.f16c = __builtin_cpu_supports("f16c")
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
     capabilities.avx512f = __builtin_cpu_supports("avx512f")
         ? FeatureSupport::Supported : FeatureSupport::Unsupported;
