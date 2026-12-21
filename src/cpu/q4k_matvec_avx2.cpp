@@ -169,7 +169,7 @@ void q4k_rows(
 struct QuantizedQ8KActivationBlock {
     float scale{0.0F};
     std::array<std::int8_t, 256> values{};
-    std::array<std::int16_t, 16> sums{};
+    std::array<std::int16_t, 8> group_sums{};
 };
 
 QuantizedQ8KActivationBlock quantize_q8k_activation_block(
@@ -233,9 +233,9 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
         for (std::size_t lane = 0; lane < 8U; ++lane) {
             const auto value = static_cast<int>(quantized_lanes[lane]);
             block.values[i + lane] = static_cast<std::int8_t>(value);
-            const auto sum_index = (i + lane) / 16U;
-            block.sums[sum_index] = static_cast<std::int16_t>(
-                static_cast<int>(block.sums[sum_index]) + value);
+            const auto group_index = (i + lane) / 32U;
+            block.group_sums[group_index] = static_cast<std::int16_t>(
+                static_cast<int>(block.group_sums[group_index]) + value);
         }
     }
     return block;
@@ -317,6 +317,22 @@ void q4k_prepare_groups(
     q4k_unpack_scale_min(scales, group_scales, group_minimums);
 }
 
+int q4k_minimum_correction(
+    const std::array<int, 8>& group_minimums,
+    const std::array<std::int16_t, 8>& activation_group_sums) noexcept {
+    const __m256i minimums = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(group_minimums.data()));
+    const __m128i sums_16 = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(activation_group_sums.data()));
+    const __m256i sums_32 = _mm256_cvtepi16_epi32(sums_16);
+    const __m256i products = _mm256_mullo_epi32(minimums, sums_32);
+    __m128i total = _mm_add_epi32(
+        _mm256_castsi256_si128(products), _mm256_extracti128_si256(products, 1));
+    total = _mm_hadd_epi32(total, total);
+    total = _mm_hadd_epi32(total, total);
+    return _mm_cvtsi128_si32(total);
+}
+
 __m256i q4k_q8k_scaled_dot_lanes_32(
     __m256i quantized,
     const QuantizedQ8KActivationBlock& activation,
@@ -378,20 +394,15 @@ void q4k_rows_q8k_batched(
                 if (activation.scale == 0.0F) continue;
 
                 __m256i scaled_dot_lanes = _mm256_setzero_si256();
-                std::int32_t minimum_correction = 0;
+                const std::int32_t minimum_correction =
+                    q4k_minimum_correction(group_minimums, activation.group_sums);
                 for (int group = 0; group < 8; ++group) {
                     const auto group_index = static_cast<std::size_t>(group);
                     const std::size_t activation_offset = group_index * 32U;
-                    const std::size_t sum_offset = group_index * 2U;
                     const __m256i dot_lanes = q4k_q8k_scaled_dot_lanes_32(
                         quantized_groups[group_index], activation, activation_offset,
                         group_scales[group_index]);
                     scaled_dot_lanes = _mm256_add_epi32(scaled_dot_lanes, dot_lanes);
-                    const int activation_sum =
-                        static_cast<int>(activation.sums[sum_offset])
-                        + static_cast<int>(activation.sums[sum_offset + 1U]);
-                    minimum_correction +=
-                        group_minimums[group_index] * activation_sum;
                 }
 
                 __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
@@ -462,14 +473,8 @@ void q4k_rows_q8k_single(
                 scaled_dot_lanes = _mm256_add_epi32(
                     scaled_dot_lanes, _mm256_add_epi32(low_dot, high_dot));
 
-                const std::size_t low_sum_offset = low_index * 2U;
-                const std::size_t high_sum_offset = high_index * 2U;
-                const int low_sum =
-                    static_cast<int>(activation.sums[low_sum_offset])
-                    + static_cast<int>(activation.sums[low_sum_offset + 1U]);
-                const int high_sum =
-                    static_cast<int>(activation.sums[high_sum_offset])
-                    + static_cast<int>(activation.sums[high_sum_offset + 1U]);
+                const int low_sum = activation.group_sums[low_index];
+                const int high_sum = activation.group_sums[high_index];
                 minimum_correction +=
                     static_cast<int>(low_minimum) * low_sum
                     + static_cast<int>(high_minimum) * high_sum;
