@@ -136,8 +136,8 @@ def run() -> int:
                 generation_started = time.monotonic()
                 status, result = request(port, "POST", "/v1/chat/completions", {
                     "model": "qwen3.5-0.8b-acceptance",
-                    "messages": [{"role": "user", "content": "Say hello in one short sentence."}],
-                    "max_tokens": 16, "temperature": 0.2, "top_p": 1.0, "top_k": 10, "seed": 123,
+                    "messages": [{"role": "user", "content": "Reply with exactly the single word HELLO."}],
+                    "max_tokens": 8, "temperature": 0.0, "top_p": 1.0, "top_k": 10, "seed": 123,
                 }, timeout=args.generation_timeout)
                 generation_seconds = time.monotonic() - generation_started
                 if status != 200:
@@ -147,6 +147,11 @@ def run() -> int:
                 usage = result.get("usage", {})
                 if not isinstance(content, str) or not content.strip():
                     raise RuntimeError(f"Real model returned empty text: {result}")
+                if "hello" not in content.casefold():
+                    raise RuntimeError(
+                        "Real model loaded but failed the basic response-quality check. "
+                        f"Expected HELLO in the response, received: {content!r}"
+                    )
                 if not isinstance(usage.get("prompt_tokens"), int) or usage["prompt_tokens"] < 1:
                     raise RuntimeError(f"Missing valid prompt-token usage: {usage}")
                 if not isinstance(usage.get("completion_tokens"), int) or usage["completion_tokens"] < 1:
