@@ -34,6 +34,47 @@ inference::GGUFLoadedModel make_weights(){
  return m;
 }
 inference::Qwen35Config config(){inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;c.attention_head_count=8;c.attention_head_count_kv=2;c.attention_key_length=256;c.attention_value_length=256;c.rope_dimension_count=64;c.rope_frequency_base=1.0e7;c.recurrent_layers.assign(24,true);c.recurrent_layers[3]=false;return c;}
+
+void test_attention_simd_primitives_accuracy_and_tails() {
+    constexpr std::size_t count = 259;
+    std::vector<float> query(count), key(count), value(count), output(count), expected(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        query[i] = static_cast<float>(static_cast<int>((i * 17U) % 101U) - 50) / 71.0F;
+        key[i] = static_cast<float>(static_cast<int>((i * 29U) % 97U) - 48) / 83.0F;
+        value[i] = static_cast<float>(static_cast<int>((i * 11U) % 73U) - 36) / 59.0F;
+        output[i] = static_cast<float>(static_cast<int>((i * 7U) % 31U) - 15) / 17.0F;
+    }
+
+    double expected_dot = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        expected_dot += static_cast<double>(query[i]) * key[i];
+    }
+    const float actual_dot = inference::qwen35_attention_dot_f32(query, key);
+    require(std::abs(actual_dot - static_cast<float>(expected_dot)) < 2.0e-5F,
+            "attention SIMD dot product agrees with the double-precision reference");
+
+    expected = output;
+    constexpr float probability = 0.173F;
+    for (std::size_t i = 0; i < count; ++i) {
+        expected[i] += probability * value[i];
+    }
+    inference::qwen35_attention_weighted_accumulate_f32(output, value, probability);
+    for (std::size_t i = 0; i < count; ++i) {
+        require(std::abs(output[i] - expected[i]) < 2.0e-6F,
+                "attention SIMD weighted accumulation agrees with the scalar reference");
+    }
+
+    bool rejected = false;
+    try {
+        inference::qwen35_attention_dot_f32(
+            std::span<const float>(query).first(10),
+            std::span<const float>(key).first(9));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "attention dot product rejects mismatched spans");
+}
+
 void test_query_gate_projection_is_split_per_head(){
  std::vector<float> interleaved{
   1.0F,2.0F, 10.0F,20.0F,
@@ -71,4 +112,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_attention_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

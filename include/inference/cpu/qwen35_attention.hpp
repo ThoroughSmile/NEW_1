@@ -54,6 +54,16 @@ void qwen35_split_query_gate_f32(
     std::span<float> queries,
     std::span<float> gates);
 
+// CPU-dispatched full-attention primitives. AVX2/FMA is selected when available;
+// portable scalar implementations remain available for other CPU architectures.
+float qwen35_attention_dot_f32(
+    std::span<const float> query,
+    std::span<const float> key);
+void qwen35_attention_weighted_accumulate_f32(
+    std::span<float> output,
+    std::span<const float> value,
+    float probability);
+
 // Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
 // The text-only MRoPE position coordinates are equal, so its configured
 // sectioned rotary dimensions reduce to standard 1-D RoPE on the first

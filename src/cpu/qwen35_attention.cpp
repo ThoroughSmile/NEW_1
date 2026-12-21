@@ -1,6 +1,20 @@
 #include "inference/cpu/qwen35_attention.hpp"
 
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_features.hpp"
+
+#ifndef INFERENCE_HAS_AVX2_KERNEL
+#define INFERENCE_HAS_AVX2_KERNEL 0
+#endif
+
+#if INFERENCE_HAS_AVX2_KERNEL
+namespace inference {
+float qwen35_attention_dot_f32_avx2(
+    std::span<const float>, std::span<const float>);
+void qwen35_attention_weighted_accumulate_f32_avx2(
+    std::span<float>, std::span<const float>, float);
+}
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -211,6 +225,49 @@ void qwen35_split_query_gate_f32(
     }
 }
 
+
+float qwen35_attention_dot_f32(
+    std::span<const float> query,
+    std::span<const float> key) {
+    if (query.size() != key.size()) {
+        throw std::invalid_argument("Attention query/key spans have different sizes.");
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && query.size() >= 32U) {
+        return qwen35_attention_dot_f32_avx2(query, key);
+    }
+#endif
+    float result = 0.0F;
+    for (std::size_t index = 0; index < query.size(); ++index) {
+        result += query[index] * key[index];
+    }
+    return result;
+}
+
+void qwen35_attention_weighted_accumulate_f32(
+    std::span<float> output,
+    std::span<const float> value,
+    float probability) {
+    if (output.size() != value.size() || !std::isfinite(probability)) {
+        throw std::invalid_argument("Attention weighted-accumulate spans or probability are invalid.");
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && output.size() >= 32U) {
+        qwen35_attention_weighted_accumulate_f32_avx2(output, value, probability);
+        return;
+    }
+#endif
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        output[index] += probability * value[index];
+    }
+}
+
 void qwen35_full_attention_block_step_f32(
     Qwen35WeightStore& weights,
     const Qwen35Config& config,
@@ -317,8 +374,7 @@ void qwen35_full_attention_block_step_f32(
         for (std::size_t token = 0; token <= position; ++token) {
             const auto offset = (token * kv_heads + kv_head) * head_dimension;
             const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
-            float score = 0.0F;
-            for (std::size_t d = 0; d < head_dimension; ++d) score += query[d] * key[d];
+            const float score = qwen35_attention_dot_f32(query, key);
             scores[token] = score * score_scale;
         }
         softmax_f32(scores, probabilities);
@@ -327,9 +383,8 @@ void qwen35_full_attention_block_step_f32(
             const auto offset = (token * kv_heads + kv_head) * head_dimension;
             const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
             const float probability = probabilities[token];
-            for (std::size_t d = 0; d < head_dimension; ++d) {
-                output_head[d] += probability * value[d];
-            }
+            qwen35_attention_weighted_accumulate_f32(
+                output_head, value, probability);
         }
     }
 
@@ -480,8 +535,7 @@ void qwen35_full_attention_block_prefill_f32(
             for (std::size_t key_position = 0; key_position <= position; ++key_position) {
                 const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
                 const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
-                float score = 0.0F;
-                for (std::size_t d = 0; d < head_dimension; ++d) score += query[d] * key[d];
+                const float score = qwen35_attention_dot_f32(query, key);
                 scores[key_position] = score * score_scale;
             }
             softmax_f32(scores, probabilities);
@@ -491,9 +545,8 @@ void qwen35_full_attention_block_prefill_f32(
                 const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
                 const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
                 const float probability = probabilities[key_position];
-                for (std::size_t d = 0; d < head_dimension; ++d) {
-                    output_head[d] += probability * value[d];
-                }
+                qwen35_attention_weighted_accumulate_f32(
+                    output_head, value, probability);
             }
         }
         sigmoid_f32(gates, gates);
