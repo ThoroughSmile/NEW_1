@@ -72,73 +72,36 @@ struct alignas(32) Q6KActivationTile {
 };
 
 std::vector<QuantizedQ8KBlock> quantize_q8k(std::span<const float> input) {
-    constexpr std::size_t block_elements = 256U;
-    if (input.empty() || input.size() % block_elements != 0U) {
+    if (input.empty() || input.size() % 256U != 0U) {
         throw std::invalid_argument("Q8_K activation input must contain complete 256-value blocks.");
     }
 
-    std::vector<QuantizedQ8KBlock> blocks(input.size() / block_elements);
-    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
-    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
-    const __m256i minimum_quant = _mm256_set1_epi32(-127);
-    const __m256i maximum_quant = _mm256_set1_epi32(127);
-    alignas(32) std::int32_t quantized_lanes[8];
-
+    std::vector<QuantizedQ8KBlock> blocks(input.size() / 256U);
     for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
         auto& block = blocks[block_index];
-        const auto source = input.subspan(block_index * block_elements, block_elements);
-        __m256 maximum_lanes = _mm256_setzero_ps();
+        const auto source = input.subspan(block_index * 256U, 256U);
 
-        // Find the absolute maximum eight values at a time, preserving the
-        // Q8_K rule that the first value with that magnitude supplies the sign.
-        for (std::size_t i = 0; i < block_elements; i += 8U) {
-            const __m256 values = _mm256_loadu_ps(source.data() + i);
-            const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
-            const __m256 finite = _mm256_cmp_ps(
-                absolute_values, finite_limit, _CMP_LE_OQ);
-            if (_mm256_movemask_ps(finite) != 0xff) {
-                throw std::invalid_argument("Q8_K activation contains a non-finite value.");
+        float signed_max = 0.0F;
+        float absolute_max = 0.0F;
+        for (const float value : source) {
+            const float absolute = std::abs(value);
+            if (absolute > absolute_max) {
+                absolute_max = absolute;
+                signed_max = value;
             }
-            maximum_lanes = _mm256_max_ps(maximum_lanes, absolute_values);
         }
-
-        alignas(32) float lane_maxima[8];
-        _mm256_store_ps(lane_maxima, maximum_lanes);
-        const float absolute_max = *std::max_element(
-            std::begin(lane_maxima), std::end(lane_maxima));
         if (absolute_max == 0.0F) {
             block.scale = 0.0F;
             continue;
         }
 
-        float signed_max = 0.0F;
-        for (const float value : source) {
-            if (std::abs(value) == absolute_max) {
-                signed_max = value;
-                break;
-            }
-        }
         const float inverse_scale = -127.0F / signed_max;
-        const __m256 inverse_scale_lanes = _mm256_set1_ps(inverse_scale);
-
-        // CVTPS2DQ follows MXCSR rounding, matching nearbyint while doing
-        // eight Q8_K conversions per iteration.
-        for (std::size_t i = 0; i < block_elements; i += 8U) {
-            const __m256 values = _mm256_loadu_ps(source.data() + i);
-            const __m256 scaled = _mm256_mul_ps(values, inverse_scale_lanes);
-            __m256i quantized = _mm256_cvtps_epi32(scaled);
-            quantized = _mm256_min_epi32(quantized, maximum_quant);
-            quantized = _mm256_max_epi32(quantized, minimum_quant);
-            _mm256_store_si256(
-                reinterpret_cast<__m256i*>(quantized_lanes), quantized);
-
-            for (std::size_t lane = 0; lane < 8U; ++lane) {
-                const int value = quantized_lanes[lane];
-                block.values[i + lane] = static_cast<std::int8_t>(value);
-                const std::size_t subblock = (i + lane) / 16U;
-                block.sums[subblock] = static_cast<std::int16_t>(
-                    static_cast<int>(block.sums[subblock]) + value);
-            }
+        for (std::size_t i = 0; i < 256U; ++i) {
+            const auto rounded = static_cast<int>(std::nearbyint(inverse_scale * source[i]));
+            const int quantized = std::clamp(rounded, -127, 127);
+            block.values[i] = static_cast<std::int8_t>(quantized);
+            block.sums[i / 16U] = static_cast<std::int16_t>(
+                static_cast<int>(block.sums[i / 16U]) + quantized);
         }
         block.scale = 1.0F / inverse_scale;
     }
