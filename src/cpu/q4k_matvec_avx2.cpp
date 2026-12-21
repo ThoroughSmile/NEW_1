@@ -26,26 +26,10 @@ std::uint16_t q4_u16(std::span<const std::byte> bytes, std::size_t offset) noexc
 }
 
 float q4_half_to_float(std::uint16_t half) noexcept {
-    const std::uint32_t sign = static_cast<std::uint32_t>(half & 0x8000U) << 16U;
-    const std::uint32_t exponent = (half >> 10U) & 0x1fU;
-    std::uint32_t mantissa = half & 0x03ffU;
-    std::uint32_t bits = sign;
-    if (exponent == 0U) {
-        if (mantissa == 0U) return std::bit_cast<float>(bits);
-        int unbiased_exponent = -14;
-        while ((mantissa & 0x0400U) == 0U) {
-            mantissa <<= 1U;
-            --unbiased_exponent;
-        }
-        mantissa &= 0x03ffU;
-        bits |= (static_cast<std::uint32_t>(unbiased_exponent + 127) << 23U)
-            | (mantissa << 13U);
-    } else if (exponent == 0x1fU) {
-        bits |= 0x7f800000U | (mantissa << 13U);
-    } else {
-        bits |= ((exponent + 112U) << 23U) | (mantissa << 13U);
-    }
-    return std::bit_cast<float>(bits);
+    // Runtime dispatch ensures F16C is available before this quantized kernel
+    // is called; one instruction replaces the branch-heavy software half decode.
+    const __m128i packed = _mm_cvtsi32_si128(static_cast<int>(half));
+    return _mm_cvtss_f32(_mm_cvtph_ps(packed));
 }
 
 void q4_get_scale_min(
