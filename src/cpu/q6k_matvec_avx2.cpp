@@ -230,9 +230,9 @@ void q6k_rows_q8k(
             integer_sum = _mm256_sub_epi32(integer_sum, offset_correction);
             const float combined_scale = activation.scale
                 * q6_half_to_float(q6_u16(packed, 208U));
-            const __m256 scaled_sum = _mm256_mul_ps(
-                _mm256_cvtepi32_ps(integer_sum), _mm256_set1_ps(combined_scale));
-            accumulator = _mm256_add_ps(accumulator, scaled_sum);
+            accumulator = _mm256_fmadd_ps(
+                _mm256_set1_ps(combined_scale),
+                _mm256_cvtepi32_ps(integer_sum), accumulator);
         }
 
         output[row] = horizontal_sum_8(accumulator);
@@ -344,10 +344,9 @@ void q6k_rows_q8k_batched(
 
                 __m256 accum = _mm256_loadu_ps(accumulators[token].data());
                 const float combined_scale = activation.scale * weight_scale;
-                accum = _mm256_add_ps(
-                    accum,
-                    _mm256_mul_ps(_mm256_cvtepi32_ps(integer_sum),
-                                  _mm256_set1_ps(combined_scale)));
+                accum = _mm256_fmadd_ps(
+                    _mm256_set1_ps(combined_scale),
+                    _mm256_cvtepi32_ps(integer_sum), accum);
                 _mm256_storeu_ps(accumulators[token].data(), accum);
             }
         }
