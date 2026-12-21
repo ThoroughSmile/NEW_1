@@ -479,8 +479,8 @@ void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
         for (std::size_t i = 0; i < 256; ++i) expected[row] += decoded[i] * input[i];
         for (std::size_t i = 0; i < 256; ++i) {
             absolute_dot_bounds[row] += std::abs(decoded[i] * input[i]);
-            absolute_half_dot_bounds[row] += std::abs(decoded[i] * half_input[i]);
         }
+        absolute_half_dot_bounds[row] = 0.5F * absolute_dot_bounds[row];
         require(std::abs(output[row] - expected[row])
                     <= 0.012F * absolute_dot_bounds[row] + 0.01F,
                 "Q5_K Q8_K integer-dot projection stays within quantization error");
