@@ -241,8 +241,13 @@ void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
             .subspan(row * 272U, 272U);
         inference::dequantize_ggml_to_f32(8, row_payload, decoded);
         for (std::size_t i = 0; i < 256; ++i) expected_output[row] += decoded[i] * input[i];
-        require(std::abs(output[row] - expected_output[row]) < 2e-3F,
-                "Q8_0 AVX2/direct matrix-vector projection matches reference decoder");
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t i = 0; i < 256; ++i) {
+            absolute_dot_bound += std::abs(decoded[i] * input[i]);
+        }
+        require(std::abs(output[row] - expected_output[row])
+                    <= 0.012F * absolute_dot_bound + 0.01F,
+                "Q8_0 Q8 activation integer-dot projection stays within quantization error");
         require(std::abs(scalar_output[row] - expected_output[row]) < 2e-3F,
                 "Q8_0 portable scalar matrix-vector projection matches reference decoder");
     }
