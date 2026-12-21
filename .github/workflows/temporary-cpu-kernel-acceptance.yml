@@ -84,26 +84,19 @@ jobs:
         with:
           ref: 67328c53b006b53a3b0af47fa670feea52f2ef29
           path: previous-best-source
-      - name: Checkout Q8 tiled-prefill candidate
-        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
-        uses: actions/checkout@v4
-        with:
-          ref: 8b376615d790f85673d846cf84706435d18deca9
-          path: q8-tile-source
       - name: Build previous best and Q8-tile candidate snapshots
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           cmake -S previous-best-source -B previous-best-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
           cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
-          cmake -S q8-tile-source -B q8-tile-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
-          cmake --build q8-tile-build --config Release --parallel 4 --target inference_generate
-      - name: Benchmark previous-best and Q8-tile revisions on short context
+      - name: Benchmark protected best and repeat candidate on short context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_best.log
-          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_q8_tile.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -113,7 +106,7 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("short_context_engine.log")
-          if ids("short_context_best.log") != expected or ids("short_context_q8_tile.log") != expected:
+          if ids("short_context_best.log") != expected or ids("short_context_engine_repeat.log") != expected:
               raise SystemExit("Short-prompt token IDs differ across revisions")
           print("SHORT_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -165,12 +158,13 @@ jobs:
           )
           echo "LONG_CONTEXT_PROMPT_TOKENS=$PROMPT_TOKENS"
           printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
-      - name: Benchmark previous-best and Q8-tile revisions on long context
+      - name: Benchmark protected best and repeat candidate on long context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_best.log
-          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_q8_tile.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -180,7 +174,7 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("long_context_engine.log")
-          if ids("long_context_best.log") != expected or ids("long_context_q8_tile.log") != expected:
+          if ids("long_context_best.log") != expected or ids("long_context_engine_repeat.log") != expected:
               raise SystemExit("Long-prompt token IDs differ across revisions")
           print("LONG_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -205,7 +199,7 @@ jobs:
             --generation-tokens 9 \
             --repetitions 5 \
             --reuse-existing
-      - name: Score candidate revisions against the prior best
+      - name: Score Q4 candidate against protected best with repeated timing
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
@@ -221,51 +215,30 @@ jobs:
                   raise SystemExit(f"{path} did not report {name}")
               return float(values[-1])
 
-          def score(candidate_prefix, reference_prefix):
-              ratios = []
-              for context in ("short_context", "long_context"):
-                  candidate = f"{context}_{candidate_prefix}.log"
-                  reference = f"{context}_{reference_prefix}.log"
-                  ratios.append(metric(reference, "PREFILL_MS") / metric(candidate, "PREFILL_MS"))
-                  ratios.append(
-                      metric(candidate, "OUTPUT_TOKENS_PER_SECOND")
-                      / metric(reference, "OUTPUT_TOKENS_PER_SECOND")
-                  )
-              return math.prod(ratios) ** (1.0 / len(ratios)), min(ratios), ratios
-
-          revisions = ("q8_tile", "engine")
-          for revision in revisions:
-              aggregate, worst, ratios = score(revision, "best")
+          ratios = []
+          for context in ("short_context", "long_context"):
+              reference = f"{context}_best.log"
+              first = f"{context}_engine.log"
+              repeat = f"{context}_engine_repeat.log"
+              candidate_prefill = (metric(first, "PREFILL_MS") + metric(repeat, "PREFILL_MS")) / 2.0
+              candidate_decode = (
+                  metric(first, "OUTPUT_TOKENS_PER_SECOND")
+                  + metric(repeat, "OUTPUT_TOKENS_PER_SECOND")
+              ) / 2.0
+              prefill_ratio = metric(reference, "PREFILL_MS") / candidate_prefill
+              decode_ratio = candidate_decode / metric(reference, "OUTPUT_TOKENS_PER_SECOND")
+              ratios.extend((prefill_ratio, decode_ratio))
               print(
-                  f"{revision.upper()}_VS_BEST_SCORE={aggregate * 100:.2f}% "
-                  f"WORST_METRIC={worst * 100:.2f}% "
-                  f"DETAILS={[round(value * 100, 2) for value in ratios]}"
+                  f"{context.upper()}_PREFILL_VS_BEST={prefill_ratio * 100:.2f}% "
+                  f"{context.upper()}_DECODE_VS_BEST={decode_ratio * 100:.2f}%"
               )
-          q8_score, q8_worst, _ = score("q8_tile", "best")
-          current_score, current_worst, _ = score("engine", "best")
-          if current_score >= 1.03 and current_worst >= 0.97:
-              print("PERFORMANCE_DECISION=KEEP_CURRENT")
-          elif q8_score >= 1.03 and q8_worst >= 0.97:
-              print("PERFORMANCE_DECISION=KEEP_Q8_TILE_ONLY")
+
+          score = math.prod(ratios) ** (1.0 / len(ratios))
+          worst = min(ratios)
+          print(f"Q4_CANDIDATE_VS_BEST_SCORE={score * 100:.2f}%")
+          print(f"WORST_METRIC_VS_BEST={worst * 100:.2f}%")
+          if score >= 1.03 and worst >= 0.97:
+              print("PERFORMANCE_DECISION=KEEP_Q4")
           else:
-              print("PERFORMANCE_DECISION=KEEP_PREVIOUS_BEST")
+              print("PERFORMANCE_DECISION=REVERT_Q4")
           PY
-
-
-
-
-
-
-
-
-
-
-
-
-
-# Include a matched full-model performance and HTTP acceptance run for this capability change.
-
-
-
-
-
