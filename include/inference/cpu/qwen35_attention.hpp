@@ -26,6 +26,15 @@ struct Qwen35FullAttentionLayerState {
     void reset() noexcept;
 };
 
+// Split Qwen3.5 full-attention Q/G projections, which are interleaved per head
+// in the reference graph: [Q0, G0, Q1, G1, ...].
+void qwen35_split_query_gate_f32(
+    std::span<const float> interleaved,
+    std::size_t head_count,
+    std::size_t head_dimension,
+    std::span<float> queries,
+    std::span<float> gates);
+
 // Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
 // The text-only MRoPE position coordinates are equal, so its configured
 // sectioned rotary dimensions reduce to standard 1-D RoPE on the first
