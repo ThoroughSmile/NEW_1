@@ -222,11 +222,10 @@ void q8_rows_batched(
                 if (activation.scale == 0.0F) continue;
                 const __m256i dot_lanes =
                     q8_integer_dot_lanes_32(weight_values, activation);
-                const __m256 scaled_dot = _mm256_mul_ps(
-                    _mm256_cvtepi32_ps(dot_lanes),
-                    _mm256_set1_ps(weight_scale * activation.scale));
                 __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
-                accumulated = _mm256_add_ps(accumulated, scaled_dot);
+                accumulated = _mm256_fmadd_ps(
+                    _mm256_set1_ps(weight_scale * activation.scale),
+                    _mm256_cvtepi32_ps(dot_lanes), accumulated);
                 _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
             }
         }
