@@ -186,6 +186,23 @@ inference::GGUFLoadedModel make_q6k_model() {
 }
 
 
+void append_q8_0_row_for_columns(
+    std::vector<std::byte>& storage, std::uint8_t seed, std::size_t columns) {
+    if (columns == 0 || columns % 32U != 0U) {
+        throw std::runtime_error("Q8_0 test row columns must be a positive multiple of 32.");
+    }
+    for (std::size_t block = 0; block < columns / 32U; ++block) {
+        std::vector<std::byte> packed(34, std::byte{0});
+        put_u16(packed, 0, 0x3c00U); // d = 1
+        for (std::size_t i = 0; i < 32; ++i) {
+            const auto signed_quant = static_cast<std::int8_t>(
+                static_cast<int>((i * 13U + block * 7U + seed) % 31U) - 15);
+            packed[2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(signed_quant));
+        }
+        storage.insert(storage.end(), packed.begin(), packed.end());
+    }
+}
+
 void append_q8_0_row(std::vector<std::byte>& storage, std::uint8_t seed) {
     for (std::size_t block = 0; block < 8; ++block) {
         std::vector<std::byte> packed(34, std::byte{0});
@@ -218,6 +235,62 @@ inference::GGUFLoadedModel make_q8_0_model() {
     append_q8_0_row(model.tensor_storage, 9);
     model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
     return model;
+}
+
+void test_q8_0_parallel_q8_activation_integer_dot_matches_reference() {
+    constexpr std::size_t rows = 1024U;
+    constexpr std::size_t columns = 4096U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q8.parallel.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 8;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * (columns / 32U) * 34U;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        append_q8_0_row_for_columns(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 17U + 3U), columns);
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns);
+    std::uint32_t random = 0x31415926U;
+    for (float& value : input) {
+        random = random * 1664525U + 1013904223U;
+        const auto signed_value = static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+        value = static_cast<float>(signed_value) / 32768.0F;
+    }
+
+    std::vector<float> output(rows);
+    weights.linear("test.q8.parallel.weight", input, 1, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            8U,
+            payload.subspan(row * (columns / 32U) * 34U, (columns / 32U) * 34U),
+            decoded);
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float product = decoded[feature] * input[feature];
+            expected += product;
+            absolute_dot_bound += std::abs(product);
+        }
+        const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+        require(std::abs(output[row] - expected) <= allowed_error,
+                "parallel Q8_0 integer dot matches decoded reference within activation quantization error");
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "parallel Q8_0 integer-dot projection keeps weights quantized");
 }
 
 void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
@@ -705,6 +778,7 @@ void test_rejects_bad_tensor_rank_and_batch_sizes() {
 
 int main() {
     try {
+        test_q8_0_parallel_q8_activation_integer_dot_matches_reference();
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
