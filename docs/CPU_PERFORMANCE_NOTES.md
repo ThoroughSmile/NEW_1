@@ -30,6 +30,19 @@ the partial vectors. Q6_K similarly keeps one accumulator per quantized
 substream. These are arithmetic-order changes only; each kernel is checked
 against the reference dequantizer.
 
+## Per-projection profiling
+
+The opt-in profiling build records elapsed wall time for each linear projection,
+separately for prompt prefill and generated-token decode. It reports calls,
+average elapsed microseconds per measured run, and the logical encoded weight
+bytes visited per run, grouped by tensor and GGML type. Elapsed time includes
+any worker-pool dispatch and synchronization. Logical encoded bytes are not
+hardware cache or DRAM traffic.
+
+Enable it only for diagnostics with
+`-DINFERENCE_ENABLE_WEIGHT_PROFILING=ON`. The default is OFF; normal runtime
+builds do not execute the timing hooks or collect profile data.
+
 ## Cache measurement
 
 On the verified Qwen3.5 0.8B Q4_K_M test model, the persistent decoded-weight

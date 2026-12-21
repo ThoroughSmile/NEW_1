@@ -12,6 +12,7 @@ option(INFERENCE_BUILD_BENCHMARKS "Build benchmark and diagnostic tools" ON)
 option(INFERENCE_BUILD_RUNTIME "Build the native model-inference runtime and CLI" ON)
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
+option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -142,6 +143,7 @@ target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
+    INFERENCE_ENABLE_WEIGHT_PROFILING=$<BOOL:${INFERENCE_ENABLE_WEIGHT_PROFILING}>
 )
 
 if(Vulkan_FOUND)

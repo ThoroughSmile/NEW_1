@@ -6,8 +6,15 @@
 
 #include <limits>
 #include <algorithm>
+#include <chrono>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+
+#ifndef INFERENCE_ENABLE_WEIGHT_PROFILING
+#define INFERENCE_ENABLE_WEIGHT_PROFILING 0
+#endif
 
 namespace inference {
 
@@ -63,6 +70,22 @@ const DecodedF32Tensor& Qwen35WeightStore::tensor(std::string_view name) {
     return inserted->second;
 }
 
+
+void Qwen35WeightStore::reset_kernel_profile() noexcept {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    std::lock_guard lock(kernel_profile_mutex_);
+    kernel_profile_.clear();
+#endif
+}
+
+LinearKernelProfileMap Qwen35WeightStore::kernel_profile() const {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    std::lock_guard lock(kernel_profile_mutex_);
+    return kernel_profile_;
+#else
+    return {};
+#endif
+}
 
 std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
 Qwen35WeightStore::decoded_cache_by_ggml_type() const {
@@ -138,6 +161,35 @@ void Qwen35WeightStore::linear(
         }
         return;
     }
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const auto* profile_descriptor = model_.find_tensor(weight_name);
+    const auto profile_type = profile_descriptor
+        ? profile_descriptor->ggml_type
+        : std::numeric_limits<std::uint32_t>::max();
+    const auto profile_bytes = profile_descriptor && profile_descriptor->byte_size
+        ? *profile_descriptor->byte_size
+        : 0ULL;
+    const auto profile_name = std::string(weight_name);
+    const auto profile_started = std::chrono::steady_clock::now();
+    struct ProfileFinalizer {
+        std::function<void()> record;
+        ~ProfileFinalizer() noexcept {
+            try { record(); } catch (...) {}
+        }
+    } profile{
+        [this, profile_started, profile_type, profile_bytes, profile_name]() {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - profile_started).count();
+            std::lock_guard lock(kernel_profile_mutex_);
+            auto& totals = kernel_profile_[profile_name];
+            totals.ggml_type = profile_type;
+            ++totals.calls;
+            totals.elapsed_nanoseconds += static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed));
+            totals.logical_encoded_bytes += profile_bytes;
+        }
+    };
+#endif
 
     const auto* descriptor = model_.find_tensor(weight_name);
     if (descriptor && descriptor->dimensions.size() == 2

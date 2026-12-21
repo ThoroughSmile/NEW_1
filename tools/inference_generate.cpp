@@ -87,6 +87,8 @@ int main(int argc, char** argv) {
             double prefill_ms{};
             double decode_ms{};
             std::vector<std::uint32_t> output_tokens;
+            inference::LinearKernelProfileMap prefill_profile;
+            inference::LinearKernelProfileMap decode_profile;
         };
         const auto milliseconds = [](Clock::time_point begin, Clock::time_point end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
@@ -94,11 +96,14 @@ int main(int argc, char** argv) {
         const auto generate_once = [&]() {
             context.reset();
             GenerationSample sample;
+            model->weights().reset_kernel_profile();
             const auto prefill_started = Clock::now();
             auto logits = context.forward_tokens(prompt_tokens);
             const auto prefill_finished = Clock::now();
             sample.prefill_ms = milliseconds(prefill_started, prefill_finished);
+            sample.prefill_profile = model->weights().kernel_profile();
 
+            model->weights().reset_kernel_profile();
             const auto decode_started = Clock::now();
             sample.output_tokens.reserve(max_new_tokens);
             for (std::size_t generated = 0; generated < max_new_tokens; ++generated) {
@@ -111,6 +116,7 @@ int main(int argc, char** argv) {
             }
             const auto decode_finished = Clock::now();
             sample.decode_ms = milliseconds(decode_started, decode_finished);
+            sample.decode_profile = model->weights().kernel_profile();
             return sample;
         };
 
@@ -197,6 +203,52 @@ int main(int argc, char** argv) {
             std::cerr << "DECODED_CACHE_TYPE_" << type << "_" << inference::get_ggml_type_name(type)
                       << "_TENSORS=" << totals.first << '\n'
                       << "DECODED_CACHE_TYPE_" << type << "_BYTES=" << totals.second << '\n';
+        }
+
+        const auto write_kernel_profile = [&](std::string_view phase, bool decode_phase) {
+            struct Aggregate {
+                std::uint32_t ggml_type{0};
+                std::uint64_t calls{0};
+                std::uint64_t elapsed_nanoseconds{0};
+                std::uint64_t logical_encoded_bytes{0};
+            };
+            std::map<std::string, Aggregate, std::less<>> aggregate;
+            for (const auto& sample : samples) {
+                const auto& profile = decode_phase ? sample.decode_profile : sample.prefill_profile;
+                for (const auto& [name, entry] : profile) {
+                    auto& total = aggregate[name];
+                    total.ggml_type = entry.ggml_type;
+                    total.calls += entry.calls;
+                    total.elapsed_nanoseconds += entry.elapsed_nanoseconds;
+                    total.logical_encoded_bytes += entry.logical_encoded_bytes;
+                }
+            }
+
+            std::vector<std::pair<std::string, Aggregate>> ordered(
+                aggregate.begin(), aggregate.end());
+            std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
+                return left.second.elapsed_nanoseconds > right.second.elapsed_nanoseconds;
+            });
+            std::cerr << "KERNEL_PROFILE_PHASE=" << phase << '\n'
+                      << "KERNEL_PROFILE_MEASURED_RUNS=" << samples.size() << '\n';
+            for (const auto& [name, total] : ordered) {
+                const double average_us = static_cast<double>(total.elapsed_nanoseconds)
+                    / static_cast<double>(samples.size()) / 1000.0;
+                const double average_mib = static_cast<double>(total.logical_encoded_bytes)
+                    / static_cast<double>(samples.size()) / (1024.0 * 1024.0);
+                std::cerr << "KERNEL_PROFILE_TENSOR=" << name
+                          << " TYPE=" << total.ggml_type << "_"
+                          << inference::get_ggml_type_name(total.ggml_type)
+                          << " CALLS_PER_RUN=" << (total.calls / samples.size())
+                          << " AVG_US_PER_RUN=" << average_us
+                          << " LOGICAL_ENCODED_MIB_PER_RUN=" << average_mib << '\n';
+            }
+        };
+        const bool kernel_profiling_enabled = !samples.front().decode_profile.empty();
+        std::cerr << "KERNEL_PROFILE_ENABLED=" << (kernel_profiling_enabled ? 1 : 0) << '\n';
+        if (kernel_profiling_enabled) {
+            write_kernel_profile("PREFILL", false);
+            write_kernel_profile("DECODE", true);
         }
 
         return 0;

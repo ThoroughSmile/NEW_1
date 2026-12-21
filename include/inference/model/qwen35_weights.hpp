@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,17 @@ struct DecodedF32Tensor {
     std::vector<std::uint64_t> dimensions;
     std::vector<float> values;
 };
+
+struct LinearKernelProfile {
+    std::uint32_t ggml_type{0};
+    std::uint64_t calls{0};
+    std::uint64_t elapsed_nanoseconds{0};
+    // Logical encoded tensor bytes visited across calls, not measured DRAM traffic.
+    std::uint64_t logical_encoded_bytes{0};
+};
+
+using LinearKernelProfileMap =
+    std::map<std::string, LinearKernelProfile, std::less<>>;
 
 // Lazy, bounded F32 materialization for the reference CPU graph. Encoded GGUF
 // tensors remain resident in the source model; only tensors requested by the
@@ -44,6 +56,11 @@ public:
         decoded_cache_by_ggml_type() const;
     [[nodiscard]] std::size_t cached_tensor_count() const noexcept { return tensors_.size(); }
 
+    // Profiling is enabled only in builds configured with
+    // -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON. Normal builds collect no timings.
+    void reset_kernel_profile() noexcept;
+    [[nodiscard]] LinearKernelProfileMap kernel_profile() const;
+
 private:
     const GGUFLoadedModel& model_;
     std::uint64_t max_decoded_bytes_{0};
@@ -52,6 +69,8 @@ private:
     // Scratch storage for a single quantized embedding row. The returned span
     // remains valid until the next embedding lookup on this weight store.
     std::vector<float> embedding_scratch_;
+    mutable std::mutex kernel_profile_mutex_;
+    LinearKernelProfileMap kernel_profile_;
 };
 
 } // namespace inference
