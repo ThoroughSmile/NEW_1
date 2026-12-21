@@ -139,17 +139,17 @@ void q4k_rows(
                         input.data() + activation_base + output_offset + i);
                     const __m256 xhigh = _mm256_loadu_ps(
                         input.data() + activation_base + output_offset + 32 + i);
-                    low_dot = _mm256_add_ps(low_dot, _mm256_mul_ps(qlow_f, xlow));
+                    low_dot = _mm256_fmadd_ps(qlow_f, xlow, low_dot);
                     low_activation_sum = _mm256_add_ps(low_activation_sum, xlow);
-                    high_dot = _mm256_add_ps(high_dot, _mm256_mul_ps(qhigh_f, xhigh));
+                    high_dot = _mm256_fmadd_ps(qhigh_f, xhigh, high_dot);
                     high_activation_sum = _mm256_add_ps(high_activation_sum, xhigh);
                 }
-                active_low = _mm256_add_ps(active_low, _mm256_sub_ps(
-                    _mm256_mul_ps(low_dot, d1),
-                    _mm256_mul_ps(low_activation_sum, m1)));
-                active_high = _mm256_add_ps(active_high, _mm256_sub_ps(
-                    _mm256_mul_ps(high_dot, d2),
-                    _mm256_mul_ps(high_activation_sum, m2)));
+                active_low = _mm256_fnmadd_ps(
+                    low_activation_sum, m1,
+                    _mm256_fmadd_ps(low_dot, d1, active_low));
+                active_high = _mm256_fnmadd_ps(
+                    high_activation_sum, m2,
+                    _mm256_fmadd_ps(high_dot, d2, active_high));
                 output_offset += 64;
                 scale_index += 2;
             }
@@ -342,11 +342,10 @@ void q4k_rows_q8k_batched(
                         group_minimums[group_index] * activation_sum;
                 }
 
-                const __m256 scaled_dot = _mm256_mul_ps(
-                    _mm256_cvtepi32_ps(scaled_dot_lanes),
-                    _mm256_set1_ps(activation.scale * d));
                 __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
-                accumulated = _mm256_add_ps(accumulated, scaled_dot);
+                accumulated = _mm256_fmadd_ps(
+                    _mm256_set1_ps(activation.scale * d),
+                    _mm256_cvtepi32_ps(scaled_dot_lanes), accumulated);
                 _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
                 minimum_accumulators[token] +=
                     activation.scale * dmin * static_cast<float>(minimum_correction);
