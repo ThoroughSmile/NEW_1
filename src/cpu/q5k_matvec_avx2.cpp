@@ -236,15 +236,13 @@ inline int horizontal_sum_i32_8(__m256i values) noexcept {
 
 void q5k_unpack_pair_32(
     std::span<const std::byte> low_bits,
-    std::span<const std::byte> high_bits,
+    __m256i high,
     std::size_t quant_offset,
     std::size_t pair_index,
     __m256i& low_group,
     __m256i& high_group) noexcept {
     const __m256i low = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(low_bits.data() + quant_offset));
-    const __m256i high = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(high_bits.data()));
     const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
     const __m256i low_nibble = _mm256_and_si256(low, nibble_mask);
     const __m256i high_nibble = _mm256_and_si256(_mm256_srli_epi16(low, 4), nibble_mask);
@@ -301,9 +299,11 @@ void q5k_prepare_groups(
     std::array<__m256i, 8>& quantized_groups,
     std::array<int, 8>& group_scales,
     std::array<int, 8>& group_minimums) noexcept {
+    const __m256i packed_high_bits = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(high_bits.data()));
     for (std::size_t pair = 0; pair < 4U; ++pair) {
         q5k_unpack_pair_32(
-            low_bits, high_bits, pair * 32U, pair,
+            low_bits, packed_high_bits, pair * 32U, pair,
             quantized_groups[pair * 2U], quantized_groups[pair * 2U + 1U]);
     }
     q5k_unpack_scale_min(scales, group_scales, group_minimums);
@@ -438,11 +438,13 @@ void q5k_rows_q8k_single(
             // immediately instead of storing eight YMM vectors on the stack.
             __m256i scaled_dot_lanes = _mm256_setzero_si256();
             std::int32_t minimum_correction = 0;
+            const __m256i packed_high_bits = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(high_bits.data()));
             for (std::size_t pair = 0; pair < 4U; ++pair) {
                 __m256i low_group;
                 __m256i high_group;
                 q5k_unpack_pair_32(
-                    low_bits, high_bits, pair * 32U, pair, low_group, high_group);
+                    low_bits, packed_high_bits, pair * 32U, pair, low_group, high_group);
                 const std::size_t low_index = pair * 2U;
                 const std::size_t high_index = low_index + 1U;
                 const int low_scale = group_scales[low_index];
