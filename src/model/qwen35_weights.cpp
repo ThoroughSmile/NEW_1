@@ -80,8 +80,8 @@ Qwen35WeightStore::decoded_cache_by_ggml_type() const {
 std::span<const float> Qwen35WeightStore::embedding_row(std::uint32_t token_id) {
     const auto* descriptor = model_.find_tensor("token_embd.weight");
     if (descriptor && descriptor->dimensions.size() == 2
-        && (descriptor->ggml_type == 12 || descriptor->ggml_type == 13
-            || descriptor->ggml_type == 14)) {
+        && (descriptor->ggml_type == 8 || descriptor->ggml_type == 12
+            || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)) {
         const auto embedding_length_u64 = descriptor->dimensions[0];
         const auto vocabulary_size_u64 = descriptor->dimensions[1];
         if (embedding_length_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
@@ -141,8 +141,8 @@ void Qwen35WeightStore::linear(
 
     const auto* descriptor = model_.find_tensor(weight_name);
     if (descriptor && descriptor->dimensions.size() == 2
-        && (descriptor->ggml_type == 12 || descriptor->ggml_type == 13
-            || descriptor->ggml_type == 14)) {
+        && (descriptor->ggml_type == 8 || descriptor->ggml_type == 12
+            || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)) {
         if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
             || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
             throw GGUFError("Quantized linear dimensions exceed this process's address space.");
@@ -158,6 +158,21 @@ void Qwen35WeightStore::linear(
         }
 
         const auto payload = model_.tensor_payload(*descriptor);
+
+        if (batch_size == 1 && descriptor->ggml_type == 8) {
+#if INFERENCE_HAS_AVX2_KERNEL
+            static const CpuCapabilities capabilities = detect_cpu_capabilities();
+            if (capabilities.avx2 == FeatureSupport::Supported) {
+                ggml_q8_0_matvec_f32_avx2(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
+#endif
+            ggml_q8_0_matvec_f32(
+                payload, output_features, input_features, input, output);
+            return;
+        }
+
         if (batch_size == 1 && descriptor->ggml_type == 12) {
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();

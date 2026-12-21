@@ -391,4 +391,40 @@ void ggml_q6_k_matvec_f32(
     }
 }
 
+void ggml_q8_0_matvec_f32(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output) {
+    constexpr std::size_t block_elements = 32;
+    constexpr std::size_t block_bytes = 34;
+    if (rows == 0 || columns == 0 || columns % block_elements != 0
+        || input.size() != columns || output.size() != rows
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q8_0 matrix-vector dimensions are invalid.");
+    }
+    const auto expected_bytes = ggml_storage_size_bytes(8, rows * columns);
+    const auto row_bytes = ggml_storage_size_bytes(8, columns);
+    if (!expected_bytes || !row_bytes || encoded.size() != *expected_bytes) {
+        throw std::invalid_argument("Q8_0 matrix-vector payload size does not match its dimensions.");
+    }
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto row_data = encoded.subspan(row * *row_bytes, *row_bytes);
+        float total = 0.0F;
+        for (std::size_t block = 0; block < columns / block_elements; ++block) {
+            const auto packed = row_data.subspan(block * block_bytes, block_bytes);
+            const float scale = half_to_float(u16(packed, 0));
+            const auto quants = packed.subspan(2, block_elements);
+            const auto activation = block * block_elements;
+            for (std::size_t i = 0; i < block_elements; ++i) {
+                const int quant = signed_byte(u8(quants, i));
+                total += input[activation + i] * (scale * static_cast<float>(quant));
+            }
+        }
+        output[row] = total;
+    }
+}
+
 } // namespace inference
