@@ -145,6 +145,12 @@ int main(int argc, char** argv) {
             prefill_samples.push_back(sample.prefill_ms);
             decode_samples.push_back(sample.decode_ms);
         }
+        const auto prefill_bounds = std::minmax_element(prefill_samples.begin(), prefill_samples.end());
+        const auto decode_bounds = std::minmax_element(decode_samples.begin(), decode_samples.end());
+        const double prefill_min_ms = *prefill_bounds.first;
+        const double prefill_max_ms = *prefill_bounds.second;
+        const double decode_min_ms = *decode_bounds.first;
+        const double decode_max_ms = *decode_bounds.second;
         const double prefill_ms = median(std::move(prefill_samples));
         const double decode_ms = median(std::move(decode_samples));
         const auto output_token_count = output_tokens.size();
@@ -177,8 +183,12 @@ int main(int argc, char** argv) {
                   << "BENCHMARK_WARMUP_RUNS=1" << '\n'
                   << "BENCHMARK_REPETITIONS=" << benchmark_repetitions << '\n'
                   << "PREFILL_MS=" << prefill_ms << '\n'
+                  << "PREFILL_MS_MIN=" << prefill_min_ms << '\n'
+                  << "PREFILL_MS_MAX=" << prefill_max_ms << '\n'
                   << "OUTPUT_TOKENS=" << output_token_count << '\n'
                   << "DECODE_MS=" << decode_ms << '\n'
+                  << "DECODE_MS_MIN=" << decode_min_ms << '\n'
+                  << "DECODE_MS_MAX=" << decode_max_ms << '\n'
                   << "OUTPUT_TOKENS_PER_SECOND=" << tokens_per_second << '\n'
                   << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
                   << "DECODED_F32_WEIGHT_TENSOR_COUNT=" << model->weights().cached_tensor_count() << '\n'
