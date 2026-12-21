@@ -70,6 +70,7 @@ void q8_rows(
     std::span<float> output,
     std::size_t row_begin,
     std::size_t row_end) {
+    // Q8_0 stores one FP16 scale followed by 32 signed 8-bit values per block.
     constexpr std::size_t block_elements = 32;
     constexpr std::size_t block_bytes = 34;
     const auto row_bytes = *ggml_storage_size_bytes(8, columns);
