@@ -33,6 +33,8 @@ void append_q4k_row(std::vector<std::byte>& storage, std::uint8_t packed_quant) 
     put_u16(block, 0, 0x3c00U); // d = 1
     for (std::size_t i = 0; i < 4; ++i) block[4 + i] = std::byte{1};
     for (std::size_t i = 0; i < 4; ++i) block[8 + i] = std::byte{1};
+    // Q4_K scale indices 4..7 store their low six bits in bytes 12..15.
+    for (std::size_t i = 0; i < 4; ++i) block[12 + i] = std::byte{1};
     for (std::size_t i = 0; i < 128; ++i) block[16 + i] = static_cast<std::byte>(packed_quant);
     storage.insert(storage.end(), block.begin(), block.end());
 }
@@ -113,8 +115,7 @@ void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
     weights.linear("test.q4.weight", input, 1, output);
     require(std::abs(output[0] - 384.0F) < 1e-3F
                 && std::abs(output[1] - 896.0F) < 1e-3F,
-            "Q4_K direct matrix-vector projection got "
-                + std::to_string(output[0]) + ", " + std::to_string(output[1]));
+            "Q4_K direct matrix-vector projection");
 
     std::vector<float> batched_input(256 * 2);
     for (std::size_t i = 0; i < 256; ++i) {
