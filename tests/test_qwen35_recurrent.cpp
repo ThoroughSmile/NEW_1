@@ -64,7 +64,7 @@ void scalar_gdn_reference(
 }
 
 void test_gdn_wide_state_matches_scalar_reference() {
-    constexpr std::size_t heads = 2;
+    constexpr std::size_t heads = 16;
     constexpr std::size_t dimension = 128;
     const std::size_t vector_size = heads * dimension;
     inference::Qwen35GatedDeltaState actual(heads, dimension);
@@ -80,8 +80,12 @@ void test_gdn_wide_state_matches_scalar_reference() {
         k[i] = static_cast<float>(static_cast<int>(i % 19U) - 9) * 0.009F;
         v[i] = static_cast<float>(static_cast<int>(i % 29U) - 14) * 0.015F;
     }
-    const std::array<float, heads> gate{-0.08F, 0.04F};
-    const std::array<float, heads> beta{0.23F, 0.71F};
+    std::array<float, heads> gate{};
+    std::array<float, heads> beta{};
+    for (std::size_t head = 0; head < heads; ++head) {
+        gate[head] = -0.08F + static_cast<float>(head) * 0.01F;
+        beta[head] = 0.2F + static_cast<float>(head) * 0.03F;
+    }
     std::vector<float> actual_output(vector_size), expected_output(vector_size);
 
     for (std::size_t step = 0; step < 4; ++step) {

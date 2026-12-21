@@ -1,4 +1,5 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -95,8 +96,10 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
 
     const auto& decays = state.decay_scratch;
-    auto& delta = state.delta_scratch;
-    for (std::size_t head = 0; head < heads; ++head) {
+    auto& delta_scratch = state.delta_scratch;
+    auto& scaled_key_scratch = state.scaled_key_scratch;
+
+    const auto process_head = [&](std::size_t head) {
         float* matrix = state.values.data() + head * matrix_size;
         const float* q_head = q.data() + head * dimension;
         const float* k_head = k.data() + head * dimension;
@@ -104,11 +107,11 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
         float* out_head = output.data() + head * dimension;
 
         const float decay = decays[head];
+        float* delta = delta_scratch.data() + head * dimension;
+        float* scaled_key = scaled_key_scratch.data() + head * dimension;
 
-        // The decay factor is constant for all 128 state columns in this
-        // head. Pre-scale the key once, then reuse it for every state-column
-        // dot product instead of multiplying every state value by decay.
-        float* scaled_key = state.scaled_key_scratch.data();
+        // Heads are independent. The persistent worker pool lets four CPU
+        // threads update separate state matrices without sharing scratch data.
         const __m256 decay_factor = _mm256_set1_ps(decay);
         std::size_t scaled_index = 0;
         for (; scaled_index + 7U < dimension; scaled_index += 8U) {
@@ -137,6 +140,19 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
             const float* state_column = matrix + column * dimension;
             out_head[column] = dot_product_avx2(
                 state_column, q_head, dimension) * output_scale;
+        }
+    };
+
+    if (heads >= 4U && dimension >= 64U) {
+        CpuThreadPool::instance().parallel_for(
+            heads, 1U, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t head = begin; head < end; ++head) {
+                    process_head(head);
+                }
+            });
+    } else {
+        for (std::size_t head = 0; head < heads; ++head) {
+            process_head(head);
         }
     }
 }
