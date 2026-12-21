@@ -386,6 +386,69 @@ void test_q6k_direct_matvec_matches_decoder() {
             "Q6_K projection does not materialize a full FP32 tensor");
 }
 
+void test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows() {
+    constexpr std::size_t columns = 1024;
+    constexpr std::size_t rows = 64;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q6.multiblock.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 14;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * (columns / 256U) * 210U;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q6k_row(model.tensor_storage,
+                static_cast<std::uint8_t>((row * 7U + block * 11U + 3U) & 0xffU));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns);
+    std::uint32_t random = 0x12345678U;
+    for (float& value : input) {
+        random = random * 1664525U + 1013904223U;
+        const auto signed_value = static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+        value = static_cast<float>(signed_value) / 32768.0F;
+    }
+
+    std::vector<float> output(rows);
+    weights.linear("test.q6.multiblock.weight", input, 1, output);
+
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    float maximum_error_ratio = 0.0F;
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto row_payload = payload.subspan(
+            row * (columns / 256U) * 210U, (columns / 256U) * 210U);
+        inference::dequantize_ggml_to_f32(14, row_payload, decoded);
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t i = 0; i < columns; ++i) {
+            const float product = decoded[i] * input[i];
+            expected += product;
+            absolute_dot_bound += std::abs(product);
+        }
+        const float error = std::abs(output[row] - expected);
+        const float allowed = 0.012F * absolute_dot_bound + 0.01F;
+        maximum_error_ratio = std::max(maximum_error_ratio, error / allowed);
+        require(error <= allowed,
+                "Q6_K Q8_K activation dot stays within the quantization error bound");
+    }
+    require(maximum_error_ratio <= 1.0F,
+            "Q6_K Q8_K activation projection has a bounded numerical error");
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "Q6_K Q8_K projection keeps the quantized weight tensor compressed");
+}
+
 void test_q4k_direct_matvec_matches_decoder_with_minimums() {
     const auto model = make_q4k_multiblock_model();
     inference::Qwen35WeightStore weights(model);
