@@ -371,18 +371,18 @@ void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
         model.tensor_payload(model.file.tensors.front()), 2, 256, input, scalar_output);
 
     std::vector<float> expected_output(2);
+    std::vector<float> absolute_dot_bounds(2);
     for (std::size_t row = 0; row < 2; ++row) {
         std::vector<float> decoded(256);
         const auto row_payload = model.tensor_payload(model.file.tensors.front())
             .subspan(row * 272U, 272U);
         inference::dequantize_ggml_to_f32(8, row_payload, decoded);
         for (std::size_t i = 0; i < 256; ++i) expected_output[row] += decoded[i] * input[i];
-        float absolute_dot_bound = 0.0F;
         for (std::size_t i = 0; i < 256; ++i) {
-            absolute_dot_bound += std::abs(decoded[i] * input[i]);
+            absolute_dot_bounds[row] += std::abs(decoded[i] * input[i]);
         }
         require(std::abs(output[row] - expected_output[row])
-                    <= 0.012F * absolute_dot_bound + 0.01F,
+                    <= 0.012F * absolute_dot_bounds[row] + 0.01F,
                 "Q8_0 Q8 activation integer-dot projection stays within quantization error");
         require(std::abs(scalar_output[row] - expected_output[row]) < 2e-3F,
                 "Q8_0 portable scalar matrix-vector projection matches reference decoder");
@@ -403,9 +403,11 @@ void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
     inference::ggml_q8_0_matvec_f32(
         model.tensor_payload(model.file.tensors.front()), 2, 256, half_input, expected_half);
     for (std::size_t row = 0; row < 2; ++row) {
-        require(std::abs(batched_output[row * 2] - expected_output[row]) < 2e-3F
-                    && std::abs(batched_output[row * 2 + 1] - expected_half[row]) < 2e-3F,
-                "Q8_0 batched tiled projection matches scalar reference");
+        require(std::abs(batched_output[row * 2] - expected_output[row])
+                    <= 0.012F * absolute_dot_bounds[row] + 0.01F
+                    && std::abs(batched_output[row * 2 + 1] - expected_half[row])
+                    <= 0.006F * absolute_dot_bounds[row] + 0.01F,
+                "Q8_0 batched integer-dot projection matches scalar reference within activation quantization error");
     }
     require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
             "Q8_0 batched prefill uses bounded tiles without retaining full FP32 weights");
