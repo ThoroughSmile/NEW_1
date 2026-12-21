@@ -500,7 +500,9 @@ std::string Qwen35Tokenizer::format_messages(
     if (!has_user) {
         throw std::invalid_argument("Chat prompt must contain at least one user message.");
     }
-    formatted += "<|im_start|>assistant\n";
+    // Match the published Qwen3.5 GGUF chat template: begin an explicit
+    // empty thinking block so the model starts its user-facing answer.
+    formatted += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     return formatted;
 }
 
