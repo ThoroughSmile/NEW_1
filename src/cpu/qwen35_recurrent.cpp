@@ -192,7 +192,6 @@ void qwen35_ssm_conv_step_f32(
         throw std::invalid_argument("SSM convolution input, kernel or state dimensions do not match.");
     }
     require_finite(input, "SSM convolution input");
-    require_finite(kernel_weights, "SSM convolution kernel");
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
@@ -201,12 +200,24 @@ void qwen35_ssm_conv_step_f32(
         && state.kernel_size <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
         && state.channels <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
             / state.kernel_size) {
+        if (!state.kernel_weights_cached) {
+            require_finite(kernel_weights, "SSM convolution kernel");
+            state.packed_kernel_weights.resize(kernel_elements);
+            for (std::size_t tap = 0; tap < state.kernel_size; ++tap) {
+                for (std::size_t channel = 0; channel < state.channels; ++channel) {
+                    state.packed_kernel_weights[tap * state.channels + channel] =
+                        kernel_weights[channel * state.kernel_size + tap];
+                }
+            }
+            state.kernel_weights_cached = true;
+        }
         qwen35_ssm_conv_step_f32_avx2_unchecked(
-            input, kernel_weights, state, output);
+            input, state.packed_kernel_weights, state, output);
         return;
     }
 #endif
 
+    require_finite(kernel_weights, "SSM convolution kernel");
     for (std::size_t channel = 0; channel < state.channels; ++channel) {
         float sum = 0.0F;
         for (std::size_t tap = 0; tap + 1 < state.kernel_size; ++tap) {
