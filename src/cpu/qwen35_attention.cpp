@@ -202,7 +202,7 @@ void qwen35_full_attention_block_step_f32(
     std::vector<float> queries(query_heads * head_dimension);
     std::vector<float> gates(query_heads * head_dimension);
     std::vector<float> keys(kv_size), values(kv_size);
-    qwen35_split_query_gate_f32(qkv.first(query_and_gate_size),
+    qwen35_split_query_gate_f32(std::span<const float>(qkv).first(query_and_gate_size),
                                   query_heads, head_dimension, queries, gates);
     std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
     std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
