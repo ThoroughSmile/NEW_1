@@ -400,26 +400,40 @@ void q5k_rows_q8k_single(
             const auto high_bits = packed.subspan(16U, 32U);
             const auto low_bits = packed.subspan(48U, 128U);
 
-            std::array<__m256i, 8> quantized_groups{};
-            std::array<int, 8> group_scales{};
-            std::array<int, 8> group_minimums{};
-            q5k_prepare_groups(
-                low_bits, high_bits, scales,
-                quantized_groups, group_scales, group_minimums);
-
+            // Unpack each five-bit low/high group pair and consume it
+            // immediately instead of storing eight YMM vectors on the stack.
             __m256i scaled_dot_lanes = _mm256_setzero_si256();
             std::int32_t minimum_correction = 0;
-            for (std::size_t group = 0; group < 8U; ++group) {
-                const std::size_t activation_offset = group * 32U;
-                const std::size_t sum_offset = group * 2U;
-                const __m256i dot_lanes = q5k_q8k_scaled_dot_lanes_32(
-                    quantized_groups[group], activation, activation_offset,
-                    group_scales[group]);
-                scaled_dot_lanes = _mm256_add_epi32(scaled_dot_lanes, dot_lanes);
-                const int activation_sum =
-                    static_cast<int>(activation.sums[sum_offset])
-                    + static_cast<int>(activation.sums[sum_offset + 1U]);
-                minimum_correction += group_minimums[group] * activation_sum;
+            for (std::size_t pair = 0; pair < 4U; ++pair) {
+                __m256i low_group;
+                __m256i high_group;
+                q5k_unpack_pair_32(
+                    low_bits, high_bits, pair * 32U, pair, low_group, high_group);
+                const std::size_t low_index = pair * 2U;
+                const std::size_t high_index = low_index + 1U;
+                std::uint8_t low_scale = 0, low_minimum = 0;
+                std::uint8_t high_scale = 0, high_minimum = 0;
+                q5_get_scale_min(static_cast<int>(low_index), scales, low_scale, low_minimum);
+                q5_get_scale_min(static_cast<int>(high_index), scales, high_scale, high_minimum);
+
+                const auto low_dot = q5k_q8k_scaled_dot_lanes_32(
+                    low_group, activation, low_index * 32U, static_cast<int>(low_scale));
+                const auto high_dot = q5k_q8k_scaled_dot_lanes_32(
+                    high_group, activation, high_index * 32U, static_cast<int>(high_scale));
+                scaled_dot_lanes = _mm256_add_epi32(
+                    scaled_dot_lanes, _mm256_add_epi32(low_dot, high_dot));
+
+                const std::size_t low_sum_offset = low_index * 2U;
+                const std::size_t high_sum_offset = high_index * 2U;
+                const int low_sum =
+                    static_cast<int>(activation.sums[low_sum_offset])
+                    + static_cast<int>(activation.sums[low_sum_offset + 1U]);
+                const int high_sum =
+                    static_cast<int>(activation.sums[high_sum_offset])
+                    + static_cast<int>(activation.sums[high_sum_offset + 1U]);
+                minimum_correction +=
+                    static_cast<int>(low_minimum) * low_sum
+                    + static_cast<int>(high_minimum) * high_sum;
             }
 
             const int scaled_dot = horizontal_sum_i32_8(scaled_dot_lanes);
