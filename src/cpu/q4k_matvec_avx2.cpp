@@ -276,6 +276,14 @@ __m256i q4k_q8k_scaled_dot_lanes_32(
         paired_products, _mm256_set1_epi16(static_cast<short>(group_scale)));
 }
 
+inline float horizontal_sum_8(__m256 values) noexcept {
+    __m128 sum = _mm_add_ps(
+        _mm256_castps256_ps128(values), _mm256_extractf128_ps(values, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
+    return _mm_cvtss_f32(sum);
+}
+
 void q4k_rows_q8k_batched(
     std::span<const std::byte> encoded,
     std::size_t columns,
@@ -423,14 +431,6 @@ void q4k_rows_q8k_single(
     }
 }
 
-
-inline float horizontal_sum_8(__m256 values) noexcept {
-    __m128 sum = _mm_add_ps(
-        _mm256_castps256_ps128(values), _mm256_extractf128_ps(values, 1));
-    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
-    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
-    return _mm_cvtss_f32(sum);
-}
 
 
 } // namespace
