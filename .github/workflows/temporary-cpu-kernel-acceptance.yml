@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -78,6 +78,48 @@ jobs:
           else
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_engine.log
           fi
+      - name: Checkout prior best-known engine
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: 67328c53b006b53a3b0af47fa670feea52f2ef29
+          path: previous-best-source
+      - name: Checkout Q8 tiled-prefill candidate
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: 8b376615d790f85673d846cf84706435d18deca9
+          path: q8-tile-source
+      - name: Build previous best and Q8-tile candidate snapshots
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S previous-best-source -B previous-best-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
+          cmake -S q8-tile-source -B q8-tile-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build q8-tile-build --config Release --parallel 4 --target inference_generate
+      - name: Benchmark previous-best and Q8-tile revisions
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_best.log
+          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_q8_tile.log
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_best.log
+          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_q8_tile.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\\d+(?:,\\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+          for context in ("short_context", "long_context"):
+              expected = ids(f"{context}_engine.log")
+              if ids(f"{context}_best.log") != expected or ids(f"{context}_q8_tile.log") != expected:
+                  raise SystemExit(f"{context} prompt tokens differ across revisions")
+              print(f"{context.upper()}_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
       - name: Build and benchmark pinned llama.cpp AVX2 baseline
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
@@ -147,6 +189,51 @@ jobs:
             --generation-tokens 9 \
             --repetitions 5 \
             --reuse-existing
+      - name: Score candidate revisions against the prior best
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE)
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+
+          def score(candidate_prefix, reference_prefix):
+              ratios = []
+              for context in ("short_context", "long_context"):
+                  candidate = f"{context}_{candidate_prefix}.log"
+                  reference = f"{context}_{reference_prefix}.log"
+                  ratios.append(metric(reference, "PREFILL_MS") / metric(candidate, "PREFILL_MS"))
+                  ratios.append(
+                      metric(candidate, "OUTPUT_TOKENS_PER_SECOND")
+                      / metric(reference, "OUTPUT_TOKENS_PER_SECOND")
+                  )
+              return math.prod(ratios) ** (1.0 / len(ratios)), min(ratios), ratios
+
+          revisions = ("q8_tile", "engine")
+          for revision in revisions:
+              aggregate, worst, ratios = score(revision, "best")
+              print(
+                  f"{revision.upper()}_VS_BEST_SCORE={aggregate * 100:.2f}% "
+                  f"WORST_METRIC={worst * 100:.2f}% "
+                  f"DETAILS={[round(value * 100, 2) for value in ratios]}"
+              )
+          q8_score, q8_worst, _ = score("q8_tile", "best")
+          current_score, current_worst, _ = score("engine", "best")
+          if current_score >= 1.03 and current_worst >= 0.97:
+              print("PERFORMANCE_DECISION=KEEP_CURRENT")
+          elif q8_score >= 1.03 and q8_worst >= 0.97:
+              print("PERFORMANCE_DECISION=KEEP_Q8_TILE_ONLY")
+          else:
+              print("PERFORMANCE_DECISION=KEEP_PREVIOUS_BEST")
+          PY
 
 
 
