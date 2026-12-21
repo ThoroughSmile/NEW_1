@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inference/cpu/qwen35_scratch.hpp"
 #include "inference/model/qwen35_config.hpp"
 #include "inference/model/qwen35_weights.hpp"
 
@@ -18,6 +19,18 @@ struct Qwen35FullAttentionLayerState {
     std::size_t head_dimension{0};
     std::vector<float> keys;
     std::vector<float> values;
+
+    std::vector<float> normalized;
+    std::vector<float> qkv;
+    std::vector<float> queries;
+    std::vector<float> gates;
+    std::vector<float> attended;
+    std::vector<float> scores;
+    std::vector<float> probabilities;
+    std::vector<float> gated;
+    std::vector<float> projected;
+    std::vector<float> after_attention;
+    Qwen35FeedForwardScratch feed_forward;
 
     Qwen35FullAttentionLayerState(
         std::size_t context_limit = 4096,
