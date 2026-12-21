@@ -11,6 +11,7 @@ void rms_norm_f32_avx2_fma(
     std::span<const float>, std::span<const float>, float, std::span<float>);
 void l2_normalize_f32_avx2_fma(std::span<const float>, float, std::span<float>);
 void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
+void softmax_f32_avx2_fma(std::span<const float>, float, std::span<float>);
 void sigmoid_f32_avx2_fma(std::span<const float>, std::span<float>);
 void swiglu_f32_avx2_fma(
     std::span<const float>, std::span<const float>, std::span<float>);
@@ -161,6 +162,15 @@ void softmax_f32(std::span<const float> input, std::span<float> output) {
         return;
     }
     if (maximum == -std::numeric_limits<float>::infinity()) { std::fill(output.begin(), output.end(), 0.0F); return; }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
+        softmax_f32_avx2_fma(input, maximum, output);
+        return;
+    }
+#endif
     double sum = 0.0;
     for (std::size_t i = 0; i < input.size(); ++i) {
         const double value = input[i] == -std::numeric_limits<float>::infinity() ? 0.0 : std::exp(static_cast<double>(input[i] - maximum));
