@@ -744,9 +744,11 @@ void test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows() {
 }
 
 void test_q4k_parallel_q8_activation_integer_dot_matches_reference() {
-    constexpr std::size_t rows = 1024U;
+    // More than 16 prompt tokens exercises parallel activation preparation,
+    // while the matrix size also exercises the parallel output-row kernel.
+    constexpr std::size_t rows = 192U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t batch_size = 19U;
     constexpr std::size_t blocks_per_row = columns / 256U;
     constexpr std::size_t row_bytes = blocks_per_row * 144U;
 
