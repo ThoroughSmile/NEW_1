@@ -520,41 +520,39 @@ void q4k_rows_q8k_batched_token_tiles(
             const auto scales = packed.subspan(4U, 12U);
             const auto quants = packed.subspan(16U, 128U);
 
-            std::array<__m256i, 8> quantized_groups{};
             std::array<int, 8> group_scales{};
             std::array<int, 8> group_minimums{};
-            q4k_prepare_groups(
-                quants, scales, quantized_groups, group_scales, group_minimums);
+            q4k_unpack_scale_min(scales, group_scales, group_minimums);
 
-            // Convert each unpacked 32-byte Q4 group into eight packed four-value
-            // patterns. A pattern is broadcast across eight tokens at once.
-            alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q4_bytes{};
+            // Q4_K stores 32 low-nibble values followed by 32 high-nibble
+            // values in each 32-byte pair. Read four packed bytes directly and
+            // form one four-value pattern per token chunk. This avoids
+            // expanding eight full YMM groups and copying them to temporary
+            // byte arrays before the dot products.
+            constexpr std::uint32_t low_nibble_mask = 0x0f0f0f0fU;
             std::array<std::array<std::uint32_t, 8>, 8> q4_patterns{};
-            for (std::size_t group = 0; group < 8U; ++group) {
-                _mm256_storeu_si256(
-                    reinterpret_cast<__m256i*>(q4_bytes[group].data()),
-                    quantized_groups[group]);
+            for (std::size_t pair = 0; pair < 4U; ++pair) {
+                const auto* packed_pair = quants.data() + pair * 32U;
+                const std::size_t low_group = pair * 2U;
+                const std::size_t high_group = low_group + 1U;
                 for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                    std::uint32_t packed_quants = 0;
                     std::memcpy(
-                        &q4_patterns[group][chunk],
-                        q4_bytes[group].data() + chunk * 4U,
-                        sizeof(std::uint32_t));
+                        &packed_quants,
+                        packed_pair + chunk * sizeof(std::uint32_t),
+                        sizeof(packed_quants));
+                    q4_patterns[low_group][chunk] =
+                        packed_quants & low_nibble_mask;
+                    q4_patterns[high_group][chunk] =
+                        (packed_quants >> 4U) & low_nibble_mask;
                 }
             }
 
             for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
                 const auto& activation =
                     activations[block_index * token_tiles + tile_index];
-                // Four independent dot chains expose instruction-level
-                // parallelism: each chain accumulates two of the eight chunks
-                // per Q4 group instead of feeding every result through one
-                // long sequence of dependent AVX2 integer additions.
-                __m256i dot_lanes_0 = _mm256_setzero_si256();
-                __m256i dot_lanes_1 = _mm256_setzero_si256();
-                __m256i dot_lanes_2 = _mm256_setzero_si256();
-                __m256i dot_lanes_3 = _mm256_setzero_si256();
-                __m256i minimum_lanes_0 = _mm256_setzero_si256();
-                __m256i minimum_lanes_1 = _mm256_setzero_si256();
+                __m256i scaled_dot_lanes = _mm256_setzero_si256();
+                __m256i minimum_correction_lanes = _mm256_setzero_si256();
 
                 for (std::size_t group = 0; group < 8U; ++group) {
                     const __m256i group_scale =
@@ -562,50 +560,29 @@ void q4k_rows_q8k_batched_token_tiles(
                     const __m256i group_minimum =
                         _mm256_set1_epi16(static_cast<short>(group_minimums[group]));
 
-                    const auto dot_chunk = [&](std::size_t chunk) noexcept {
+                    for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
                         const __m256i q4_values = _mm256_set1_epi32(
                             static_cast<int>(q4_patterns[group][chunk]));
-                        const auto activation_offset =
-                            (group * 8U + chunk) * 32U;
+                        const auto activation_offset = (group * 8U + chunk) * 32U;
                         const __m256i q8_values = _mm256_loadu_si256(
                             reinterpret_cast<const __m256i*>(
                                 activation.values.data() + activation_offset));
                         const __m256i paired_products =
                             _mm256_maddubs_epi16(q4_values, q8_values);
-                        return _mm256_madd_epi16(paired_products, group_scale);
-                    };
-
-                    // Explicit chunk assignments avoid a branch inside the
-                    // accumulation loop. Each chain receives two independent
-                    // chunks and can execute while the other chains are pending.
-                    dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, dot_chunk(0U));
-                    dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, dot_chunk(4U));
-                    dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, dot_chunk(1U));
-                    dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, dot_chunk(5U));
-                    dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, dot_chunk(2U));
-                    dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, dot_chunk(6U));
-                    dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, dot_chunk(3U));
-                    dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, dot_chunk(7U));
+                        const __m256i dot = _mm256_madd_epi16(
+                            paired_products, group_scale);
+                        scaled_dot_lanes =
+                            _mm256_add_epi32(scaled_dot_lanes, dot);
+                    }
 
                     const __m256i paired_sums = _mm256_loadu_si256(
                         reinterpret_cast<const __m256i*>(
                             activation.paired_sums.data() + group * 16U));
                     const __m256i minimum_dot =
                         _mm256_madd_epi16(group_minimum, paired_sums);
-                    if (group < 4U) {
-                        minimum_lanes_0 =
-                            _mm256_add_epi32(minimum_lanes_0, minimum_dot);
-                    } else {
-                        minimum_lanes_1 =
-                            _mm256_add_epi32(minimum_lanes_1, minimum_dot);
-                    }
+                    minimum_correction_lanes = _mm256_add_epi32(
+                        minimum_correction_lanes, minimum_dot);
                 }
-
-                const __m256i scaled_dot_lanes = _mm256_add_epi32(
-                    _mm256_add_epi32(dot_lanes_0, dot_lanes_1),
-                    _mm256_add_epi32(dot_lanes_2, dot_lanes_3));
-                const __m256i minimum_correction_lanes = _mm256_add_epi32(
-                    minimum_lanes_0, minimum_lanes_1);
 
                 const __m256 activation_scales =
                     _mm256_loadu_ps(activation.scales.data());
