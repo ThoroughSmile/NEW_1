@@ -103,63 +103,78 @@ void q6k_rows(
                 const auto qh_offset = half * 32;
                 const auto scale_offset = half * 8;
                 const auto output_offset = half * 128;
-                for (std::size_t i = 0; i < 32; i += 8) {
-                    const auto* low0_pointer = reinterpret_cast<const __m128i*>(ql.data() + ql_offset + i);
-                    const auto* low1_pointer = reinterpret_cast<const __m128i*>(ql.data() + ql_offset + 32 + i);
-                    const auto* high_pointer = reinterpret_cast<const __m128i*>(qh.data() + qh_offset + i);
-                    const __m128i low0 = _mm_loadl_epi64(low0_pointer);
-                    const __m128i low1 = _mm_loadl_epi64(low1_pointer);
-                    const __m128i high = _mm_loadl_epi64(high_pointer);
+                for (std::size_t scale_group = 0; scale_group < 2; ++scale_group) {
+                    const auto group_offset = scale_group * 16;
+                    const float scale1 = d * static_cast<float>(
+                        q6_signed_byte(q6_u8(scales, scale_offset + scale_group)));
+                    const float scale2 = d * static_cast<float>(
+                        q6_signed_byte(q6_u8(scales, scale_offset + 2 + scale_group)));
+                    const float scale3 = d * static_cast<float>(
+                        q6_signed_byte(q6_u8(scales, scale_offset + 4 + scale_group)));
+                    const float scale4 = d * static_cast<float>(
+                        q6_signed_byte(q6_u8(scales, scale_offset + 6 + scale_group)));
 
-                    const __m128i q1_bytes = _mm_or_si128(
-                        _mm_and_si128(low0, nibble_mask),
-                        _mm_slli_epi16(_mm_and_si128(high, two_bit_mask), 4));
-                    const __m128i q2_bytes = _mm_or_si128(
-                        _mm_and_si128(low1, nibble_mask),
-                        _mm_slli_epi16(_mm_and_si128(high, two_high_mask), 2));
-                    const __m128i q3_bytes = _mm_or_si128(
-                        _mm_and_si128(_mm_srli_epi16(low0, 4), nibble_mask),
-                        _mm_and_si128(high, four_bit_mask));
-                    const __m128i q4_bytes = _mm_or_si128(
-                        _mm_and_si128(_mm_srli_epi16(low1, 4), nibble_mask),
-                        _mm_srli_epi16(_mm_and_si128(high, six_bit_mask), 2));
+                    // Accumulate the two adjacent 8-value chunks before applying
+                    // the common scale. This removes one vector multiply per
+                    // decoded value while preserving the exact quantized weights.
+                    __m256 partial_q1 = _mm256_setzero_ps();
+                    __m256 partial_q2 = _mm256_setzero_ps();
+                    __m256 partial_q3 = _mm256_setzero_ps();
+                    __m256 partial_q4 = _mm256_setzero_ps();
+                    for (std::size_t subchunk = 0; subchunk < 16; subchunk += 8) {
+                        const auto i = group_offset + subchunk;
+                        const auto* low0_pointer = reinterpret_cast<const __m128i*>(ql.data() + ql_offset + i);
+                        const auto* low1_pointer = reinterpret_cast<const __m128i*>(ql.data() + ql_offset + 32 + i);
+                        const auto* high_pointer = reinterpret_cast<const __m128i*>(qh.data() + qh_offset + i);
+                        const __m128i low0 = _mm_loadl_epi64(low0_pointer);
+                        const __m128i low1 = _mm_loadl_epi64(low1_pointer);
+                        const __m128i high = _mm_loadl_epi64(high_pointer);
 
-                    const __m256 q1 = _mm256_sub_ps(
-                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q1_bytes)),
-                        _mm256_set1_ps(32.0F));
-                    const __m256 q2 = _mm256_sub_ps(
-                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q2_bytes)),
-                        _mm256_set1_ps(32.0F));
-                    const __m256 q3 = _mm256_sub_ps(
-                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q3_bytes)),
-                        _mm256_set1_ps(32.0F));
-                    const __m256 q4 = _mm256_sub_ps(
-                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q4_bytes)),
-                        _mm256_set1_ps(32.0F));
+                        const __m128i q1_bytes = _mm_or_si128(
+                            _mm_and_si128(low0, nibble_mask),
+                            _mm_slli_epi16(_mm_and_si128(high, two_bit_mask), 4));
+                        const __m128i q2_bytes = _mm_or_si128(
+                            _mm_and_si128(low1, nibble_mask),
+                            _mm_slli_epi16(_mm_and_si128(high, two_high_mask), 2));
+                        const __m128i q3_bytes = _mm_or_si128(
+                            _mm_and_si128(_mm_srli_epi16(low0, 4), nibble_mask),
+                            _mm_and_si128(high, four_bit_mask));
+                        const __m128i q4_bytes = _mm_or_si128(
+                            _mm_and_si128(_mm_srli_epi16(low1, 4), nibble_mask),
+                            _mm_srli_epi16(_mm_and_si128(high, six_bit_mask), 2));
 
-                    const auto scale_group = i / 16U;
-                    const __m256 d1 = _mm256_set1_ps(
-                        d * static_cast<float>(q6_signed_byte(q6_u8(scales, scale_offset + scale_group))));
-                    const __m256 d2 = _mm256_set1_ps(
-                        d * static_cast<float>(q6_signed_byte(q6_u8(scales, scale_offset + 2 + scale_group))));
-                    const __m256 d3 = _mm256_set1_ps(
-                        d * static_cast<float>(q6_signed_byte(q6_u8(scales, scale_offset + 4 + scale_group))));
-                    const __m256 d4 = _mm256_set1_ps(
-                        d * static_cast<float>(q6_signed_byte(q6_u8(scales, scale_offset + 6 + scale_group))));
+                        const __m256 q1 = _mm256_sub_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q1_bytes)),
+                            _mm256_set1_ps(32.0F));
+                        const __m256 q2 = _mm256_sub_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q2_bytes)),
+                            _mm256_set1_ps(32.0F));
+                        const __m256 q3 = _mm256_sub_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q3_bytes)),
+                            _mm256_set1_ps(32.0F));
+                        const __m256 q4 = _mm256_sub_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q4_bytes)),
+                            _mm256_set1_ps(32.0F));
 
-                    const __m256 x1 = _mm256_loadu_ps(input.data() + activation_base + output_offset + i);
-                    const __m256 x2 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 32 + i);
-                    const __m256 x3 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 64 + i);
-                    const __m256 x4 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 96 + i);
+                        const __m256 x1 = _mm256_loadu_ps(input.data() + activation_base + output_offset + i);
+                        const __m256 x2 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 32 + i);
+                        const __m256 x3 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 64 + i);
+                        const __m256 x4 = _mm256_loadu_ps(input.data() + activation_base + output_offset + 96 + i);
 
-                    const __m256 w1 = _mm256_mul_ps(q1, d1);
-                    const __m256 w2 = _mm256_mul_ps(q2, d2);
-                    const __m256 w3 = _mm256_mul_ps(q3, d3);
-                    const __m256 w4 = _mm256_mul_ps(q4, d4);
-                    sum_q1 = _mm256_add_ps(sum_q1, _mm256_mul_ps(w1, x1));
-                    sum_q2 = _mm256_add_ps(sum_q2, _mm256_mul_ps(w2, x2));
-                    sum_q3 = _mm256_add_ps(sum_q3, _mm256_mul_ps(w3, x3));
-                    sum_q4 = _mm256_add_ps(sum_q4, _mm256_mul_ps(w4, x4));
+                        partial_q1 = _mm256_add_ps(partial_q1, _mm256_mul_ps(q1, x1));
+                        partial_q2 = _mm256_add_ps(partial_q2, _mm256_mul_ps(q2, x2));
+                        partial_q3 = _mm256_add_ps(partial_q3, _mm256_mul_ps(q3, x3));
+                        partial_q4 = _mm256_add_ps(partial_q4, _mm256_mul_ps(q4, x4));
+                    }
+
+                    sum_q1 = _mm256_add_ps(sum_q1, _mm256_mul_ps(
+                        partial_q1, _mm256_set1_ps(scale1)));
+                    sum_q2 = _mm256_add_ps(sum_q2, _mm256_mul_ps(
+                        partial_q2, _mm256_set1_ps(scale2)));
+                    sum_q3 = _mm256_add_ps(sum_q3, _mm256_mul_ps(
+                        partial_q3, _mm256_set1_ps(scale3)));
+                    sum_q4 = _mm256_add_ps(sum_q4, _mm256_mul_ps(
+                        partial_q4, _mm256_set1_ps(scale4)));
                 }
             }
         }
