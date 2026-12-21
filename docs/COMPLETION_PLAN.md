@@ -31,24 +31,24 @@ The integration code has passed the Workspace backend suite and frontend build o
 ## Required release gates
 
 ### Gate 1 — Reproducible build and tests
-- [ ] CMake configure/build succeeds on Windows x64 in CPU-only mode.
-- [ ] CMake configure/build succeeds on Linux in CPU-only mode.
-- [ ] All CTest tests pass on both platforms.
+- [x] CMake configure/build succeeds on Windows x64 in CPU-only mode (latest full-model CI run).
+- [x] CMake configure/build succeeds on Linux in CPU-only mode (latest full-model CI run).
+- [x] All 18 CTest tests pass on both platforms (latest full-model CI run).
 - [ ] A Vulkan-enabled build compiles the shader and passes its conditional correctness tests on a real Vulkan-capable runner. This is a separate backend gate, not a prerequisite for CPU model inference.
 - [ ] CI failures are actionable and include logs; a job that fails before running steps is not evidence of a source failure or a pass.
-- [ ] Restore NEW_1 Actions runner allocation: recent Linux and Windows jobs have runner_id 0, no steps, and no logs, so no native C++ build or package has been verified.
+- [x] GitHub Actions runner allocation is operational: the latest Windows and Linux full-model jobs completed configure, Release build, CTest, and Qwen3.5 model generation successfully.
 
 ### Gate 2 — Real-model correctness
-- [ ] Load the exact Qwen3.5 0.8B GGUF target and record its metadata, tensor inventory, quantization types, and tokenizer metadata.
+- [x] Load the exact Qwen3.5 0.8B GGUF target in Windows and Linux Release CI; verify its SHA-256, enumerate tensor quantization types, and complete deterministic generation.
 - [ ] Compare decoded tensor blocks with an independent reference for every target quantization type.
 - [ ] Compare prompt token IDs and per-layer/intermediate values or final logits against a trusted reference runtime on fixed prompts.
 - [ ] Specifically validate Gated DeltaNet log-A decay, recurrent state updates, attention/RoPE, normalization, output projection, and stop-token behavior.
 - [ ] Compare deterministic greedy and seeded-sampling generations on fixed prompts. Record mismatches rather than treating plausible-looking text as proof.
 
 ### Gate 3 — Daemon and HTTP contract
-- [ ] Verify one model load, multiple sequential requests, stream and non-stream responses, cancellation/connection loss behavior, and graceful shutdown.
+- [ ] Verify one model load, multiple sequential greedy and sampled requests, stream and non-stream responses, cancellation/connection loss behavior, and graceful shutdown.
 - [ ] Verify Workspace request fields and generation options are either honored or explicitly reported unsupported.
-- [ ] Verify prompt/completion token counts and measured first-token/decode timings are correct.
+- [ ] Verify prompt/completion token counts and measured first-token/decode timings are correct for both CLI and HTTP server paths.
 - [ ] Test invalid input, oversized bodies, malformed protocol frames, daemon crash/restart, and port conflicts.
 
 ### Gate 4 — Portable Windows package
