@@ -683,7 +683,7 @@ void test_q6k_batched_q8_activation_projection_matches_reference() {
 
 void test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows() {
     constexpr std::size_t columns = 1024;
-    constexpr std::size_t rows = 64;
+    constexpr std::size_t rows = 65;
     inference::GGUFLoadedModel model;
     model.file.tensor_ranges_validated = true;
     model.file.tensor_data_offset = 64;
@@ -860,6 +860,62 @@ void test_q4k_direct_matvec_matches_decoder_with_minimums() {
             "Q4_K multiblock projection does not retain a full FP32 weight matrix");
 }
 
+
+void test_q4k_single_token_row_pair_tail_matches_decoder() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 3U;
+    constexpr std::size_t row_bytes = 288U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q4.rowpair.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 12;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * row_bytes;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q4k_superblock(
+                model.tensor_storage,
+                static_cast<std::uint8_t>((row * 17U + block * 29U + 11U) & 0xffU));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns);
+    for (std::size_t i = 0; i < columns; ++i) {
+        input[i] = static_cast<float>(static_cast<int>(i % 37U) - 18) / 23.0F;
+    }
+
+    std::vector<float> output(rows);
+    weights.linear("test.q4.rowpair.weight", input, 1U, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            12U, payload.subspan(row * row_bytes, row_bytes), decoded);
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float product = decoded[feature] * input[feature];
+            expected += product;
+            absolute_dot_bound += std::abs(product);
+        }
+        const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+        require(std::abs(output[row] - expected) <= allowed_error,
+                "Q4_K two-row single-token projection matches decoder including an odd row tail");
+    }
+}
+
+
 void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
     const auto model = make_q4k_model();
     inference::Qwen35WeightStore weights(model);
@@ -1015,6 +1071,7 @@ int main() {
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
         test_q4k_parallel_q8_activation_integer_dot_matches_reference();
         test_q4k_direct_matvec_matches_decoder_with_minimums();
+        test_q4k_single_token_row_pair_tail_matches_decoder();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
