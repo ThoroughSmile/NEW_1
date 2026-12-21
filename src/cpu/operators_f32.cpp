@@ -7,6 +7,9 @@
 
 #if INFERENCE_HAS_AVX2_KERNEL
 namespace inference {
+void rms_norm_f32_avx2_fma(
+    std::span<const float>, std::span<const float>, float, std::span<float>);
+void l2_normalize_f32_avx2_fma(std::span<const float>, float, std::span<float>);
 void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
 void sigmoid_f32_avx2_fma(std::span<const float>, std::span<float>);
 void swiglu_f32_avx2_fma(
@@ -45,7 +48,6 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
     require_equal_sizes(input.size(), output.size(), "RMSNorm output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("RMSNorm epsilon must be a finite positive value.");
     if (input.empty()) return;
-    double sum_squares = 0.0;
     for (std::size_t i = 0; i < input.size(); ++i) {
         if (!std::isfinite(input[i])) {
             throw std::invalid_argument("RMSNorm input contains a non-finite value.");
@@ -53,6 +55,17 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
         if (!std::isfinite(weight[i])) {
             throw std::invalid_argument("RMSNorm weight contains a non-finite value.");
         }
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        rms_norm_f32_avx2_fma(input, weight, epsilon, output);
+        return;
+    }
+#endif
+    double sum_squares = 0.0;
+    for (std::size_t i = 0; i < input.size(); ++i) {
         sum_squares += static_cast<double>(input[i]) * input[i];
     }
     const double mean_square = sum_squares / static_cast<double>(input.size());
@@ -71,11 +84,17 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
     require_equal_sizes(input.size(), output.size(), "L2-normalization output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("L2-normalization epsilon must be finite and positive.");
     if (input.empty()) return;
+    require_finite(input, "L2-normalization input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        l2_normalize_f32_avx2_fma(input, epsilon, output);
+        return;
+    }
+#endif
     double sum_squares = 0.0;
     for (float value : input) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("L2-normalization input contains a non-finite value.");
-        }
         sum_squares += static_cast<double>(value) * value;
     }
     const float inverse_norm = static_cast<float>(1.0 / std::sqrt(sum_squares + static_cast<double>(epsilon)));
