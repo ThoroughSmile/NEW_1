@@ -103,7 +103,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
             set_source_files_properties(
                 src/cpu/qwen35_recurrent_avx2.cpp
-                PROPERTIES COMPILE_OPTIONS "-mavx2")
+                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
             set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         endif()
     endif()
