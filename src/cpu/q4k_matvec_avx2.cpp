@@ -241,20 +241,6 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
     }
     return block;
 }
-std::vector<QuantizedQ8KActivationBlock> quantize_q8k_activations(
-    std::span<const float> input) {
-    constexpr std::size_t block_elements = 256U;
-    if (input.empty() || input.size() % block_elements != 0U) {
-        throw std::invalid_argument("Q4_K Q8_K activation input must contain complete 256-value blocks.");
-    }
-    std::vector<QuantizedQ8KActivationBlock> blocks(input.size() / block_elements);
-    for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
-        blocks[block_index] = quantize_q8k_activation_block(
-            input.subspan(block_index * block_elements, block_elements));
-    }
-    return blocks;
-}
-
 inline int horizontal_sum_i32_8(__m256i values) noexcept {
     __m128i sum = _mm_add_epi32(
         _mm256_castsi256_si128(values), _mm256_extracti128_si256(values, 1));
