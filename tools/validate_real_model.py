@@ -187,7 +187,7 @@ def run() -> int:
                     tokens_per_second = usage["completion_tokens"] / generation_seconds if generation_seconds > 0 else 0.0
                     print(
                         f"HTTP_{label.upper()}_SECONDS={generation_seconds:.3f}; "
-                        f"OUTPUT_TOKENS_PER_SECOND={tokens_per_second:.3f}; "
+                        f"END_TO_END_TOKENS_PER_SECOND={tokens_per_second:.3f}; "
                         f"PROMPT_TOKENS={usage['prompt_tokens']}; "
                         f"COMPLETION_TOKENS={usage['completion_tokens']}; "
                         f"RESPONSE={content.strip()}"
