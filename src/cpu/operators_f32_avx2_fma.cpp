@@ -9,6 +9,59 @@
 namespace inference {
 namespace {
 
+
+inline float horizontal_sum_ps(__m256 values) noexcept {
+    __m128 sum = _mm_add_ps(
+        _mm256_castps256_ps128(values),
+        _mm256_extractf128_ps(values, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
+    return _mm_cvtss_f32(sum);
+}
+
+inline __m256 sum_squares_32(
+    std::span<const float> input,
+    std::size_t& index) noexcept {
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
+    for (; index + 31U < input.size(); index += 32U) {
+        const __m256 x0 = _mm256_loadu_ps(input.data() + index);
+        const __m256 x1 = _mm256_loadu_ps(input.data() + index + 8U);
+        const __m256 x2 = _mm256_loadu_ps(input.data() + index + 16U);
+        const __m256 x3 = _mm256_loadu_ps(input.data() + index + 24U);
+        sum0 = _mm256_fmadd_ps(x0, x0, sum0);
+        sum1 = _mm256_fmadd_ps(x1, x1, sum1);
+        sum2 = _mm256_fmadd_ps(x2, x2, sum2);
+        sum3 = _mm256_fmadd_ps(x3, x3, sum3);
+    }
+    const __m256 combined = _mm256_add_ps(
+        _mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    return combined;
+}
+
+void scale_normalized_f32(
+    std::span<const float> input,
+    std::span<const float> weight,
+    float scale,
+    std::span<float> output) noexcept {
+    const __m256 scale_vector = _mm256_set1_ps(scale);
+    std::size_t index = 0;
+    for (; index + 7U < input.size(); index += 8U) {
+        const __m256 values = _mm256_loadu_ps(input.data() + index);
+        const __m256 weights = weight.empty()
+            ? _mm256_set1_ps(1.0F)
+            : _mm256_loadu_ps(weight.data() + index);
+        const __m256 normalized = _mm256_mul_ps(values, scale_vector);
+        _mm256_storeu_ps(output.data() + index, _mm256_mul_ps(normalized, weights));
+    }
+    for (; index < input.size(); ++index) {
+        const float normalized = input[index] * scale;
+        output[index] = normalized * (weight.empty() ? 1.0F : weight[index]);
+    }
+}
+
 inline __m256 exp_approx_ps(__m256 x) noexcept {
     const __m256 one = _mm256_set1_ps(1.0F);
     const __m256 half = _mm256_set1_ps(0.5F);
@@ -73,6 +126,48 @@ inline float sigmoid_scalar(float value) noexcept {
 }
 
 } // namespace
+
+
+void rms_norm_f32_avx2_fma(
+    std::span<const float> input,
+    std::span<const float> weight,
+    float epsilon,
+    std::span<float> output) {
+    if (input.size() != weight.size() || input.size() != output.size()
+        || !(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("RMSNorm AVX2 input dimensions or epsilon are invalid.");
+    }
+    if (input.empty()) return;
+
+    std::size_t index = 0;
+    __m256 vector_sum = sum_squares_32(input, index);
+    float sum_squares = horizontal_sum_ps(vector_sum);
+    for (; index < input.size(); ++index) {
+        sum_squares = std::fma(input[index], input[index], sum_squares);
+    }
+    const float mean_square = sum_squares / static_cast<float>(input.size());
+    const float scale = 1.0F / std::sqrt(mean_square + epsilon);
+    scale_normalized_f32(input, weight, scale, output);
+}
+
+void l2_normalize_f32_avx2_fma(
+    std::span<const float> input,
+    float epsilon,
+    std::span<float> output) {
+    if (input.size() != output.size() || !(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("L2-normalization AVX2 input dimensions or epsilon are invalid.");
+    }
+    if (input.empty()) return;
+
+    std::size_t index = 0;
+    __m256 vector_sum = sum_squares_32(input, index);
+    float sum_squares = horizontal_sum_ps(vector_sum);
+    for (; index < input.size(); ++index) {
+        sum_squares = std::fma(input[index], input[index], sum_squares);
+    }
+    const float inverse_norm = 1.0F / std::sqrt(sum_squares + epsilon);
+    scale_normalized_f32(input, {}, inverse_norm, output);
+}
 
 void silu_f32_avx2_fma(
     std::span<const float> input,
