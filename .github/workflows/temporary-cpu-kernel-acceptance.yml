@@ -65,6 +65,16 @@ jobs:
           else
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
           fi
+      - name: Build and benchmark pinned llama.cpp AVX2 baseline
+        shell: bash
+        run: |
+          python tools/benchmark_llama_cpp.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --threads 4 \
+            --prompt-tokens 13 \
+            --generation-tokens 9 \
+            --repetitions 5
       - name: Real HTTP daemon and sampled-generation acceptance
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
