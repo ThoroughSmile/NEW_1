@@ -162,8 +162,6 @@ void q6k_rows_q8k(
             const auto& activation = activations[block_index];
             if (activation.scale == 0.0F) continue;
 
-            const auto* ql = reinterpret_cast<const __m256i*>(packed.data());
-            const auto* qh = reinterpret_cast<const __m256i*>(packed.data() + 128U);
             const __m128i scales = _mm_loadu_si128(
                 reinterpret_cast<const __m128i*>(packed.data() + 192U));
             const __m256i activation_sums = _mm256_loadu_si256(
