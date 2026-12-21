@@ -394,12 +394,38 @@ void test_q6k_direct_matvec_matches_decoder() {
 
 
 void test_q6k_batched_q8_activation_projection_matches_reference() {
-    constexpr std::size_t batch_size = 3;
-    const auto model = make_q6k_model();
+    constexpr std::size_t columns = 4096U;
+    constexpr std::size_t rows = 1024U;
+    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t blocks_per_row = columns / 256U;
+    constexpr std::size_t row_bytes = blocks_per_row * 210U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q6.batched.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 14;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * row_bytes;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            append_q6k_row(model.tensor_storage,
+                static_cast<std::uint8_t>((row * 7U + block * 11U + 3U) & 0xffU));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
     inference::Qwen35WeightStore weights(model);
-    std::vector<float> input(256U * batch_size);
+    std::vector<float> input(columns * batch_size);
     std::uint32_t random = 0x91e10da5U;
-    for (std::size_t feature = 0; feature < 256U; ++feature) {
+    for (std::size_t feature = 0; feature < columns; ++feature) {
         for (std::size_t token = 0; token < batch_size; ++token) {
             random = random * 1664525U + 1013904223U;
             const auto signed_value =
@@ -409,17 +435,17 @@ void test_q6k_batched_q8_activation_projection_matches_reference() {
         }
     }
 
-    std::vector<float> output(2U * batch_size);
-    weights.linear("test.q6.weight", input, batch_size, output);
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q6.batched.weight", input, batch_size, output);
     const auto payload = model.tensor_payload(model.file.tensors.front());
-    std::vector<float> decoded(256U);
-    for (std::size_t row = 0; row < 2U; ++row) {
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
         inference::dequantize_ggml_to_f32(
-            14U, payload.subspan(row * 210U, 210U), decoded);
+            14U, payload.subspan(row * row_bytes, row_bytes), decoded);
         for (std::size_t token = 0; token < batch_size; ++token) {
             float expected = 0.0F;
             float absolute_dot_bound = 0.0F;
-            for (std::size_t feature = 0; feature < 256U; ++feature) {
+            for (std::size_t feature = 0; feature < columns; ++feature) {
                 const float product = decoded[feature]
                     * input[feature * batch_size + token];
                 expected += product;
@@ -427,7 +453,7 @@ void test_q6k_batched_q8_activation_projection_matches_reference() {
             }
             const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
             require(std::abs(output[row * batch_size + token] - expected) <= allowed_error,
-                    "Q6_K batched Q8_K projection matches the decoded reference within quantization error");
+                    "parallel multi-block Q6_K batched Q8_K projection matches the decoded reference");
         }
     }
     require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
