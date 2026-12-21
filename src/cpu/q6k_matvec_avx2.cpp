@@ -182,12 +182,11 @@ void q6k_rows(
         const __m256 total_low = _mm256_add_ps(sum_q1, sum_q2);
         const __m256 total_high = _mm256_add_ps(sum_q3, sum_q4);
         const __m256 total_vector = _mm256_add_ps(total_low, total_high);
-        const __m128 low_lanes = _mm256_castps256_ps128(total_vector);
-        const __m128 high_lanes = _mm256_extractf128_ps(total_vector, 1);
-        const __m128 sum_lanes = _mm_add_ps(low_lanes, high_lanes);
-        const __m128 pair_sums = _mm_hadd_ps(sum_lanes, sum_lanes);
-        const __m128 total_sum = _mm_hadd_ps(pair_sums, pair_sums);
-        output[row] = _mm_cvtss_f32(total_sum);
+        alignas(32) float lanes[8];
+        _mm256_store_ps(lanes, total_vector);
+        float total = 0.0F;
+        for (const float lane : lanes) total += lane;
+        output[row] = total;
     }
 }
 
