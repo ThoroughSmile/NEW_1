@@ -79,7 +79,7 @@ Qwen35Config Qwen35Config::from_gguf(const GGUFFile& file) {
     // Recent Qwen3.5 GGUF conversions may omit the explicit boolean layer map.
     // Match llama.cpp's compatibility rule: derive the hybrid layout from the
     // optional full-attention interval (default 4), and mark MTP blocks dense.
-    const recurrent = file.get_boolean_array(key("attention.recurrent_layers"));
+    const auto recurrent = file.get_boolean_array(key("attention.recurrent_layers"));
     config.recurrent_layers.reserve(static_cast<std::size_t>(config.block_count));
     if (recurrent) {
         if (recurrent->size() != config.total_block_count
