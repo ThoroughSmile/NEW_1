@@ -153,8 +153,8 @@ void q5k_rows(
                         input.data() + activation_base + chunk + 32U + i);
                     const __m256 w1 = _mm256_sub_ps(_mm256_mul_ps(q1, d1), m1);
                     const __m256 w2 = _mm256_sub_ps(_mm256_mul_ps(q2, d2), m2);
-                    active_low = _mm256_add_ps(active_low, _mm256_mul_ps(w1, x1));
-                    active_high = _mm256_add_ps(active_high, _mm256_mul_ps(w2, x2));
+                    active_low = _mm256_fmadd_ps(w1, x1, active_low);
+                    active_high = _mm256_fmadd_ps(w2, x2, active_high);
                 }
                 scale_index += 2;
                 mask1 = static_cast<std::uint8_t>(mask1 << 2U);
@@ -371,11 +371,10 @@ void q5k_rows_q8k_batched(
                         group_minimums[group_index] * activation_sum;
                 }
 
-                const __m256 scaled_dot = _mm256_mul_ps(
-                    _mm256_cvtepi32_ps(scaled_dot_lanes),
-                    _mm256_set1_ps(activation.scale * d));
                 __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
-                accumulated = _mm256_add_ps(accumulated, scaled_dot);
+                accumulated = _mm256_fmadd_ps(
+                    _mm256_set1_ps(activation.scale * d),
+                    _mm256_cvtepi32_ps(scaled_dot_lanes), accumulated);
                 _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
                 minimum_accumulators[token] +=
                     activation.scale * dmin * static_cast<float>(minimum_correction);
