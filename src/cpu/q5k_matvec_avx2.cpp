@@ -228,14 +228,12 @@ inline int horizontal_sum_i32_8(__m256i values) noexcept {
     return _mm_cvtsi128_si32(sum);
 }
 
-int q5k_q8k_dot_32(
+__m256i q5k_unpack_32(
     std::span<const std::byte> low_bits,
     std::span<const std::byte> high_bits,
     std::size_t quant_offset,
     std::uint8_t high_bit_mask,
-    bool high_nibble,
-    const QuantizedQ8KActivationBlock& activation,
-    std::size_t activation_offset) noexcept {
+    bool high_nibble) noexcept {
     const __m256i low = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(low_bits.data() + quant_offset));
     const __m256i high = _mm256_loadu_si256(
@@ -249,7 +247,13 @@ int q5k_q8k_dot_32(
         _mm256_and_si256(high, mask), _mm256_setzero_si256());
     const __m256i high_value = _mm256_andnot_si256(
         high_set, _mm256_set1_epi8(16));
-    const __m256i quantized = _mm256_or_si256(nibbles, high_value);
+    return _mm256_or_si256(nibbles, high_value);
+}
+
+int q5k_q8k_dot_32(
+    __m256i quantized,
+    const QuantizedQ8KActivationBlock& activation,
+    std::size_t activation_offset) noexcept {
     const __m256i input = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(activation.values.data() + activation_offset));
     const __m256i paired_products = _mm256_maddubs_epi16(quantized, input);
@@ -284,29 +288,37 @@ void q5k_rows_q8k_batched(
             const auto high_bits = packed.subspan(16U, 32U);
             const auto low_bits = packed.subspan(48U, 128U);
 
-            for (std::size_t token = 0; token < batch_size; ++token) {
-                const auto& activation = activations[token * blocks_per_row + block_index];
-                if (activation.scale == 0.0F) continue;
+            // Reconstruct each Q5 group once per row/block and reuse it
+            // for every activation column in the prompt batch.
+            for (int group = 0; group < 8; ++group) {
+                std::uint8_t scale = 0;
+                std::uint8_t minimum = 0;
+                q5_get_scale_min(group, scales, scale, minimum);
+                const std::size_t quant_offset =
+                    static_cast<std::size_t>(group / 2) * 32U;
+                const bool high_nibble = (group & 1) != 0;
+                const auto high_bit_mask = static_cast<std::uint8_t>(1U << group);
+                const __m256i quantized = q5k_unpack_32(
+                    low_bits, high_bits, quant_offset, high_bit_mask, high_nibble);
+                const float scaled_weight = d * static_cast<float>(scale);
+                const float scaled_minimum = dmin * static_cast<float>(minimum);
+                const std::size_t activation_offset =
+                    static_cast<std::size_t>(group) * 32U;
+                const std::size_t sum_offset = static_cast<std::size_t>(group) * 2U;
 
-                for (int group = 0; group < 8; ++group) {
-                    std::uint8_t scale = 0;
-                    std::uint8_t minimum = 0;
-                    q5_get_scale_min(group, scales, scale, minimum);
-                    const std::size_t quant_offset =
-                        static_cast<std::size_t>(group / 2) * 32U;
-                    const bool high_nibble = (group & 1) != 0;
-                    const auto high_bit_mask = static_cast<std::uint8_t>(1U << group);
+                for (std::size_t token = 0; token < batch_size; ++token) {
+                    const auto& activation =
+                        activations[token * blocks_per_row + block_index];
+                    if (activation.scale == 0.0F) continue;
                     const int dot = q5k_q8k_dot_32(
-                        low_bits, high_bits, quant_offset, high_bit_mask,
-                        high_nibble, activation, static_cast<std::size_t>(group) * 32U);
+                        quantized, activation, activation_offset);
                     const int activation_sum =
-                        static_cast<int>(activation.sums[static_cast<std::size_t>(group) * 2U])
-                        + static_cast<int>(activation.sums[static_cast<std::size_t>(group) * 2U + 1U]);
-
-                    const float scaled_dot = d * static_cast<float>(scale) * static_cast<float>(dot);
-                    const float scaled_minimum =
-                        dmin * static_cast<float>(minimum) * static_cast<float>(activation_sum);
-                    totals[token] += activation.scale * (scaled_dot - scaled_minimum);
+                        static_cast<int>(activation.sums[sum_offset])
+                        + static_cast<int>(activation.sums[sum_offset + 1U]);
+                    const float group_result =
+                        scaled_weight * static_cast<float>(dot)
+                        - scaled_minimum * static_cast<float>(activation_sum);
+                    totals[token] += activation.scale * group_result;
                 }
             }
         }
