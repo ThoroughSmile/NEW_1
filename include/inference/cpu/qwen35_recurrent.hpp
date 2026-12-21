@@ -11,6 +11,9 @@ struct Qwen35GatedDeltaState {
     std::size_t heads{0};
     std::size_t dimension{0};
     std::vector<float> values;
+    // Reused per-token scratch, sized once with the recurrent state.
+    std::vector<float> delta_scratch;
+    std::vector<float> decay_scratch;
 
     Qwen35GatedDeltaState(std::size_t head_count, std::size_t head_dimension);
     void reset() noexcept;

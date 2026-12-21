@@ -99,16 +99,8 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const std::size_t matrix_size = dimension * dimension;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
 
-    // Validate every decay before mutating recurrent state.
-    std::vector<float> decays(heads);
-    for (std::size_t head = 0; head < heads; ++head) {
-        decays[head] = std::exp(gate[head]);
-        if (!std::isfinite(decays[head])) {
-            throw std::invalid_argument("GDN gate produces a non-finite state decay.");
-        }
-    }
-
-    std::vector<float> delta(dimension);
+    const auto& decays = state.decay_scratch;
+    auto& delta = state.delta_scratch;
     for (std::size_t head = 0; head < heads; ++head) {
         float* matrix = state.values.data() + head * matrix_size;
         const float* q_head = q.data() + head * dimension;

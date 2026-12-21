@@ -49,7 +49,9 @@ Qwen35GatedDeltaState::Qwen35GatedDeltaState(
     std::size_t head_count, std::size_t head_dimension)
     : heads(head_count), dimension(head_dimension),
       values(checked_product(checked_product(head_count, head_dimension, "GDN state"),
-                             head_dimension, "GDN state"), 0.0F) {
+                             head_dimension, "GDN state"), 0.0F),
+      delta_scratch(head_dimension, 0.0F),
+      decay_scratch(head_count, 0.0F) {
     if (heads == 0 || dimension == 0) {
         throw std::invalid_argument("GDN state dimensions must be non-zero.");
     }
@@ -74,6 +76,8 @@ void qwen35_gated_delta_step_f32(
     const std::size_t vector_size = state.heads * state.dimension;
     const std::size_t state_size = checked_product(vector_size, state.dimension, "GDN state");
     if (state.values.size() != state_size
+        || state.delta_scratch.size() != state.dimension
+        || state.decay_scratch.size() != state.heads
         || q.size() != vector_size || k.size() != vector_size || v.size() != vector_size
         || output.size() != vector_size || gate.size() != state.heads || beta.size() != state.heads) {
         throw std::invalid_argument("GDN input, output or state dimensions do not match.");
@@ -96,13 +100,19 @@ void qwen35_gated_delta_step_f32(
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(state.dimension));
     const std::size_t matrix_size = state.dimension * state.dimension;
+    auto& delta = state.delta_scratch;
+    auto& decays = state.decay_scratch;
 
-    std::vector<float> delta(state.dimension);
+    // Validate all head decays before mutating any recurrent state.
     for (std::size_t head = 0; head < state.heads; ++head) {
-        const float decay = std::exp(gate[head]);
-        if (!std::isfinite(decay)) {
+        decays[head] = std::exp(gate[head]);
+        if (!std::isfinite(decays[head])) {
             throw std::invalid_argument("GDN gate produces a non-finite state decay.");
         }
+    }
+
+    for (std::size_t head = 0; head < state.heads; ++head) {
+        const float decay = decays[head];
         float* matrix = state.values.data() + head * matrix_size;
         const float* q_head = q.data() + head * state.dimension;
         const float* k_head = k.data() + head * state.dimension;
