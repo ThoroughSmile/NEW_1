@@ -158,6 +158,77 @@ void q8_rows(
     }
 }
 
+
+std::vector<QuantizedQ8ActivationBlock> quantize_q8_activations_batched(
+    std::span<const float> input,
+    std::size_t columns,
+    std::size_t batch_size) {
+    if (columns == 0 || columns % 32U != 0U || batch_size == 0
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size) {
+        throw std::invalid_argument("Q8_0 batched activation dimensions are invalid.");
+    }
+    const auto blocks_per_token = columns / 32U;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+        throw std::invalid_argument("Q8_0 activation block count overflows size_t.");
+    }
+    std::vector<QuantizedQ8ActivationBlock> activations(batch_size * blocks_per_token);
+    std::array<float, 32> activation_block{};
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t block = 0; block < blocks_per_token; ++block) {
+            const auto feature_offset = block * 32U;
+            for (std::size_t i = 0; i < 32U; ++i) {
+                const float value = input[(feature_offset + i) * batch_size + token];
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument("Q8_0 batched activation contains a non-finite value.");
+                }
+                activation_block[i] = value;
+            }
+            auto packed = quantize_q8_activations(activation_block);
+            activations[token * blocks_per_token + block] = packed.front();
+        }
+    }
+    return activations;
+}
+
+void q8_rows_batched(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const QuantizedQ8ActivationBlock> activations,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    constexpr std::size_t block_elements = 32U;
+    constexpr std::size_t block_bytes = 34U;
+    const auto weight_row_bytes = *ggml_storage_size_bytes(8, columns);
+    const auto blocks_per_token = columns / block_elements;
+    std::vector<float> totals(batch_size);
+
+    for (std::size_t row = row_begin; row < row_end; ++row) {
+        const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
+        std::fill(totals.begin(), totals.end(), 0.0F);
+
+        // Read each compressed weight block once, then reuse it across all
+        // prompt tokens rather than decoding the same Q8_0 block per token.
+        for (std::size_t block = 0; block < blocks_per_token; ++block) {
+            const auto packed = row_data.subspan(block * block_bytes, block_bytes);
+            const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
+            const auto weight_values = packed.subspan(2U, 32U);
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const auto& activation = activations[token * blocks_per_token + block];
+                if (activation.scale == 0.0F) continue;
+                const float dot = q8_integer_dot_32(weight_values, activation);
+                totals[token] += (weight_scale * activation.scale) * dot;
+            }
+        }
+
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            output[row * batch_size + token] = totals[token];
+        }
+    }
+}
+
 } // namespace
 
 void ggml_q8_0_matvec_f32_avx2(
@@ -183,5 +254,46 @@ void ggml_q8_0_matvec_f32_avx2(
 
     q8_rows(encoded, columns, activations, output, 0, rows);
 }
+
+
+void ggml_q8_0_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (rows == 0 || columns == 0 || columns % 32U != 0U || batch_size == 0
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q8_0 batched matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(8, rows * columns);
+    if (!required || encoded.size() != *required) {
+        throw std::invalid_argument("Q8_0 batched matrix payload size does not match its dimensions.");
+    }
+    const auto activations = quantize_q8_activations_batched(input, columns, batch_size);
+
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    // SSM output projections are often just under 2.5M weights. Running
+    // these through the four persistent workers avoids a serial bottleneck.
+    constexpr std::size_t parallel_threshold = 750'000U;
+    if (operations >= parallel_threshold && rows >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q8_rows_batched(encoded, columns, activations, batch_size, output, begin, end);
+        });
+        return;
+    }
+
+    q8_rows_batched(encoded, columns, activations, batch_size, output, 0, rows);
+}
+
 
 } // namespace inference
