@@ -9,6 +9,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -110,6 +111,18 @@ int main(int argc, char** argv) {
         const double tokens_per_second = decode_ms > 0.0
             ? static_cast<double>(output_tokens) * 1000.0 / decode_ms
             : 0.0;
+
+        std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> gguf_type_stats;
+        for (const auto& tensor : model->gguf().file.tensors) {
+            auto& stats = gguf_type_stats[tensor.ggml_type];
+            ++stats.first;
+            if (tensor.byte_size) stats.second += *tensor.byte_size;
+        }
+        for (const auto& [type, stats] : gguf_type_stats) {
+            std::cerr << "GGUF_TYPE_" << type << "_" << inference::get_ggml_type_name(type)
+                      << "_TENSORS=" << stats.first << '\\n'
+                      << "GGUF_TYPE_" << type << "_ENCODED_BYTES=" << stats.second << '\\n';
+        }
         std::cerr << std::fixed << std::setprecision(3)
                   << "MODEL_LOAD_MS=" << milliseconds(load_started, load_finished) << '\n'
                   << "CONTEXT_INIT_MS=" << milliseconds(context_started, context_finished) << '\n'
