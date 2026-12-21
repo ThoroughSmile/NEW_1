@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9._-]{1,80}$')]
-    [string]$Version = "0.1.0-preview.7",
+    [string]$Version = "0.1.0-preview.8",
     [string]$OutputDirectory = "",
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
