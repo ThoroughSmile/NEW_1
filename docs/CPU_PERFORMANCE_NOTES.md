@@ -23,6 +23,13 @@ both recurrent and full-attention layers.
 A process-wide CPU worker pool reuses a bounded set of worker threads across
 large projections. The calling thread participates in each dispatch.
 
+The AVX2 Q4_K and Q5_K dot products now use separate accumulators for
+alternating 64-value chunks, reducing the dependency depth of each partial
+sum. Q8_0 processes its four 8-value groups independently before combining
+the partial vectors. Q6_K similarly keeps one accumulator per quantized
+substream. These are arithmetic-order changes only; each kernel is checked
+against the reference dequantizer.
+
 ## Cache measurement
 
 On the verified Qwen3.5 0.8B Q4_K_M test model, the persistent decoded-weight
