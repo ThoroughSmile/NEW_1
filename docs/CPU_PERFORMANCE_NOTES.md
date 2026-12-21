@@ -1,0 +1,45 @@
+# CPU inference performance notes
+
+## Qwen3.5 0.8B Q4_K_M execution path
+
+The CPU runtime now has direct single-token matrix-vector paths for the model's
+main quantized weight formats:
+
+- Q4_K: portable scalar and AVX2 implementations.
+- Q5_K: portable scalar and AVX2 implementations.
+- Q6_K: portable scalar and AVX2 implementations.
+- Q8_0: portable scalar and AVX2 implementations.
+
+These paths operate directly on packed GGUF blocks. They do not retain full
+FP32 copies of those projection matrices. Multi-token prompt prefill uses
+bounded row tiles, so quantized weights are not expanded into a persistent
+model-sized FP32 cache.
+
+The Qwen3.5 prompt path batches projection work across the prompt, while
+recurrent convolution/state updates and causal attention KV updates are still
+applied in token order. Sequential-versus-batched layer equivalence tests cover
+both recurrent and full-attention layers.
+
+A process-wide CPU worker pool reuses a bounded set of worker threads across
+large projections. The calling thread participates in each dispatch.
+
+## Cache measurement
+
+On the verified Qwen3.5 0.8B Q4_K_M test model, the persistent decoded-weight
+cache fell from approximately 79.9 MB across 178 tensors to 4.35 MB across
+169 tensors after Q8_0 was moved to direct/bounded execution. The remaining
+cached tensors are F32 parameters. This is the decoded-weight cache size, not
+the model's total resident memory.
+
+## Benchmark methodology and limits
+
+The real-model benchmark loads the same verified Qwen3.5 0.8B Q4_K_M GGUF.
+It performs one warmup generation, then five identical greedy generations and
+reports median prefill and decode times plus their observed min/max values.
+Decode timing includes greedy logit selection and model forward passes, but
+excludes token-to-text conversion and console output.
+
+Hosted GitHub Actions runners have four logical processors in these runs.
+Measurements vary between separate hosted jobs, so comparisons should use
+repeated runs and should not be treated as a prediction of local laptop
+throughput. The target of 20 generated tokens/second has not yet been met.
