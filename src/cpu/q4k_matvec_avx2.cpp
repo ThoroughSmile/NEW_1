@@ -472,9 +472,7 @@ void q4k_rows_q8k_single(
                 const std::size_t low_index = pair * 2U;
                 const std::size_t high_index = low_index + 1U;
                 const int low_scale = group_scales[low_index];
-                const int low_minimum = group_minimums[low_index];
                 const int high_scale = group_scales[high_index];
-                const int high_minimum = group_minimums[high_index];
 
                 const auto low_dot = q4k_q8k_scaled_dot_lanes_32(
                     low_group, activation, low_index * 32U, static_cast<int>(low_scale));
