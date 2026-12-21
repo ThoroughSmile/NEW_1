@@ -34,6 +34,22 @@ inference::GGUFLoadedModel make_weights(){
  return m;
 }
 inference::Qwen35Config config(){inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;c.attention_head_count=8;c.attention_head_count_kv=2;c.attention_key_length=256;c.attention_value_length=256;c.rope_dimension_count=64;c.rope_frequency_base=1.0e7;c.recurrent_layers.assign(24,true);c.recurrent_layers[3]=false;return c;}
+void test_query_gate_projection_is_split_per_head(){
+ std::vector<float> interleaved{
+  1.0F,2.0F, 10.0F,20.0F,
+  3.0F,4.0F, 30.0F,40.0F
+ };
+ std::vector<float> q(4),g(4);
+ inference::qwen35_split_query_gate_f32(interleaved,2,2,q,g);
+ require(q==std::vector<float>({1.0F,2.0F,3.0F,4.0F}),
+         "Qwen3.5 queries are deinterleaved head by head");
+ require(g==std::vector<float>({10.0F,20.0F,30.0F,40.0F}),
+         "Qwen3.5 gates are deinterleaved head by head");
+ bool rejected=false;
+ try{inference::qwen35_split_query_gate_f32(interleaved,2,2,q,std::span<float>(g).first(3));}
+ catch(const std::invalid_argument&){rejected=true;}
+ require(rejected,"mismatched Q/G output dimensions are rejected");
+}
 void test_zero_weights_preserve_residual_and_cache_position(){
  auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(4);
  std::vector<float>x(1024),y(1024);for(std::size_t i=0;i<x.size();++i)x[i]=static_cast<float>(i%13)*.05F-.2F;
@@ -55,4 +71,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
