@@ -3,6 +3,8 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <bit>
 #include <cstdint>
 #include <immintrin.h>
@@ -174,6 +176,147 @@ void q5k_rows(
     }
 }
 
+
+struct QuantizedQ8KActivationBlock {
+    float scale{0.0F};
+    std::array<std::int8_t, 256> values{};
+    std::array<std::int16_t, 16> sums{};
+};
+
+std::vector<QuantizedQ8KActivationBlock> quantize_q8k_activations(
+    std::span<const float> input) {
+    constexpr std::size_t block_elements = 256U;
+    if (input.empty() || input.size() % block_elements != 0U) {
+        throw std::invalid_argument("Q5_K Q8_K activation input must contain complete 256-value blocks.");
+    }
+    std::vector<QuantizedQ8KActivationBlock> blocks(input.size() / block_elements);
+    for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        auto& block = blocks[block_index];
+        const auto source = input.subspan(block_index * block_elements, block_elements);
+        float signed_max = 0.0F;
+        float absolute_max = 0.0F;
+        for (const float value : source) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Q5_K activation contains a non-finite value.");
+            }
+            const float absolute = std::abs(value);
+            if (absolute > absolute_max) {
+                absolute_max = absolute;
+                signed_max = value;
+            }
+        }
+        if (absolute_max == 0.0F) continue;
+
+        const float inverse_scale = -127.0F / signed_max;
+        block.scale = 1.0F / inverse_scale;
+        for (std::size_t i = 0; i < block_elements; ++i) {
+            const int quantized = std::clamp(
+                static_cast<int>(std::nearbyint(inverse_scale * source[i])), -127, 127);
+            block.values[i] = static_cast<std::int8_t>(quantized);
+            block.sums[i / 16U] = static_cast<std::int16_t>(
+                static_cast<int>(block.sums[i / 16U]) + quantized);
+        }
+    }
+    return blocks;
+}
+
+inline int horizontal_sum_i32_8(__m256i values) noexcept {
+    __m128i sum = _mm_add_epi32(
+        _mm256_castsi256_si128(values), _mm256_extracti128_si256(values, 1));
+    sum = _mm_hadd_epi32(sum, sum);
+    sum = _mm_hadd_epi32(sum, sum);
+    return _mm_cvtsi128_si32(sum);
+}
+
+int q5k_q8k_dot_32(
+    std::span<const std::byte> low_bits,
+    std::span<const std::byte> high_bits,
+    std::size_t quant_offset,
+    std::uint8_t high_bit_mask,
+    bool high_nibble,
+    const QuantizedQ8KActivationBlock& activation,
+    std::size_t activation_offset) noexcept {
+    const __m256i low = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(low_bits.data() + quant_offset));
+    const __m256i high = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(high_bits.data()));
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+    const __m256i nibbles = high_nibble
+        ? _mm256_and_si256(_mm256_srli_epi16(low, 4), nibble_mask)
+        : _mm256_and_si256(low, nibble_mask);
+    const __m256i mask = _mm256_set1_epi8(static_cast<char>(high_bit_mask));
+    const __m256i high_set = _mm256_cmpeq_epi8(
+        _mm256_and_si256(high, mask), _mm256_setzero_si256());
+    const __m256i high_value = _mm256_andnot_si256(
+        high_set, _mm256_set1_epi8(16));
+    const __m256i quantized = _mm256_or_si256(nibbles, high_value);
+    const __m256i input = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(activation.values.data() + activation_offset));
+    const __m256i paired_products = _mm256_maddubs_epi16(quantized, input);
+    const __m256i pair_sums = _mm256_madd_epi16(
+        paired_products, _mm256_set1_epi16(1));
+    return horizontal_sum_i32_8(pair_sums);
+}
+
+void q5k_rows_q8k_batched(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const QuantizedQ8KActivationBlock> activations,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    constexpr std::size_t block_elements = 256U;
+    constexpr std::size_t block_bytes = 176U;
+    const auto weight_row_bytes = *ggml_storage_size_bytes(13, columns);
+    const auto blocks_per_row = columns / block_elements;
+    std::vector<float> totals(batch_size);
+
+    for (std::size_t row = row_begin; row < row_end; ++row) {
+        const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
+        std::fill(totals.begin(), totals.end(), 0.0F);
+
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
+            const float d = q5_half_to_float(q5_u16(packed, 0U));
+            const float dmin = q5_half_to_float(q5_u16(packed, 2U));
+            const auto scales = packed.subspan(4U, 12U);
+            const auto high_bits = packed.subspan(16U, 32U);
+            const auto low_bits = packed.subspan(48U, 128U);
+
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const auto& activation = activations[token * blocks_per_row + block_index];
+                if (activation.scale == 0.0F) continue;
+
+                for (int group = 0; group < 8; ++group) {
+                    std::uint8_t scale = 0;
+                    std::uint8_t minimum = 0;
+                    q5_get_scale_min(group, scales, scale, minimum);
+                    const std::size_t quant_offset =
+                        static_cast<std::size_t>(group / 2) * 32U;
+                    const bool high_nibble = (group & 1) != 0;
+                    const auto high_bit_mask = static_cast<std::uint8_t>(1U << group);
+                    const int dot = q5k_q8k_dot_32(
+                        low_bits, high_bits, quant_offset, high_bit_mask,
+                        high_nibble, activation, static_cast<std::size_t>(group) * 32U);
+                    const int activation_sum =
+                        static_cast<int>(activation.sums[static_cast<std::size_t>(group) * 2U])
+                        + static_cast<int>(activation.sums[static_cast<std::size_t>(group) * 2U + 1U]);
+
+                    const float scaled_dot = d * static_cast<float>(scale) * static_cast<float>(dot);
+                    const float scaled_minimum =
+                        dmin * static_cast<float>(minimum) * static_cast<float>(activation_sum);
+                    totals[token] += activation.scale * (scaled_dot - scaled_minimum);
+                }
+            }
+        }
+
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            output[row * batch_size + token] = totals[token];
+        }
+    }
+}
+
 } // namespace
 
 void ggml_q5_k_matvec_f32_avx2(
@@ -198,5 +341,60 @@ void ggml_q5_k_matvec_f32_avx2(
 
     q5k_rows(encoded, columns, input, output, 0, rows);
 }
+
+
+void ggml_q5_k_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (rows == 0 || columns == 0 || columns % 256U != 0U || batch_size == 0
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q5_K batched matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(13, rows * columns);
+    if (!required || encoded.size() != *required) {
+        throw std::invalid_argument("Q5_K batched matrix payload size does not match its dimensions.");
+    }
+
+    const auto blocks_per_row = columns / 256U;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+        throw std::invalid_argument("Q5_K activation batch size overflows size_t.");
+    }
+    std::vector<QuantizedQ8KActivationBlock> activations(batch_size * blocks_per_row);
+    std::vector<float> activation_column(columns);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float value = input[feature * batch_size + token];
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Q5_K batched input contains a non-finite activation.");
+            }
+            activation_column[feature] = value;
+        }
+        const auto packed = quantize_q8k_activations(activation_column);
+        std::copy(packed.begin(), packed.end(),
+                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
+    }
+
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    if (operations >= 2'500'000U && rows >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q5k_rows_q8k_batched(encoded, columns, activations, batch_size, output, begin, end);
+        });
+        return;
+    }
+
+    q5k_rows_q8k_batched(encoded, columns, activations, batch_size, output, 0, rows);
+}
+
 
 } // namespace inference
