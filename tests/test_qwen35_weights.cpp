@@ -224,7 +224,7 @@ void test_q8_0_direct_matvec_matches_decoder_and_stays_quantized() {
     inference::ggml_q8_0_matvec_f32(
         model.tensor_payload(model.file.tensors.front()), 2, 256, half_input, expected_half);
     for (std::size_t row = 0; row < 2; ++row) {
-        require(std::abs(batched_output[row * 2] - expected[row]) < 2e-3F
+        require(std::abs(batched_output[row * 2] - expected_output[row]) < 2e-3F
                     && std::abs(batched_output[row * 2 + 1] - expected_half[row]) < 2e-3F,
                 "Q8_0 batched tiled projection matches scalar reference");
     }
