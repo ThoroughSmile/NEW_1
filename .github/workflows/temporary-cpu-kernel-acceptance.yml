@@ -2,7 +2,7 @@ name: Temporary CPU kernel acceptance
 
 on:
   push:
-    branches: [main]
+    branches: [main, perf/top-k-sampling]
 
 permissions:
   contents: read
