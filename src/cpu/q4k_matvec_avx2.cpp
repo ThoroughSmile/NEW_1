@@ -562,47 +562,30 @@ void q4k_rows_q8k_batched_token_tiles(
                     const __m256i group_minimum =
                         _mm256_set1_epi16(static_cast<short>(group_minimums[group]));
 
-                    for (std::size_t chunk = 0; chunk < 4U; ++chunk) {
-                        const __m256i q4_low = _mm256_set1_epi32(
+                    const auto dot_chunk = [&](std::size_t chunk) noexcept {
+                        const __m256i q4_values = _mm256_set1_epi32(
                             static_cast<int>(q4_patterns[group][chunk]));
-                        const auto low_offset = (group * 8U + chunk) * 32U;
-                        const __m256i q8_low = _mm256_loadu_si256(
+                        const auto activation_offset =
+                            (group * 8U + chunk) * 32U;
+                        const __m256i q8_values = _mm256_loadu_si256(
                             reinterpret_cast<const __m256i*>(
-                                activation.values.data() + low_offset));
-                        const __m256i low_products =
-                            _mm256_maddubs_epi16(q4_low, q8_low);
-                        const __m256i low_dot = _mm256_madd_epi16(
-                            low_products, group_scale);
+                                activation.values.data() + activation_offset));
+                        const __m256i paired_products =
+                            _mm256_maddubs_epi16(q4_values, q8_values);
+                        return _mm256_madd_epi16(paired_products, group_scale);
+                    };
 
-                        const __m256i q4_high = _mm256_set1_epi32(
-                            static_cast<int>(q4_patterns[group][chunk + 4U]));
-                        const __m256i q8_high = _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(
-                                activation.values.data() + low_offset + 128U));
-                        const __m256i high_products =
-                            _mm256_maddubs_epi16(q4_high, q8_high);
-                        const __m256i high_dot = _mm256_madd_epi16(
-                            high_products, group_scale);
-
-                        switch (chunk) {
-                            case 0U:
-                                dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, low_dot);
-                                dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, high_dot);
-                                break;
-                            case 1U:
-                                dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, low_dot);
-                                dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, high_dot);
-                                break;
-                            case 2U:
-                                dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, low_dot);
-                                dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, high_dot);
-                                break;
-                            default:
-                                dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, low_dot);
-                                dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, high_dot);
-                                break;
-                        }
-                    }
+                    // Explicit chunk assignments avoid a branch inside the
+                    // accumulation loop. Each chain receives two independent
+                    // chunks and can execute while the other chains are pending.
+                    dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, dot_chunk(0U));
+                    dot_lanes_0 = _mm256_add_epi32(dot_lanes_0, dot_chunk(4U));
+                    dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, dot_chunk(1U));
+                    dot_lanes_1 = _mm256_add_epi32(dot_lanes_1, dot_chunk(5U));
+                    dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, dot_chunk(2U));
+                    dot_lanes_2 = _mm256_add_epi32(dot_lanes_2, dot_chunk(6U));
+                    dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, dot_chunk(3U));
+                    dot_lanes_3 = _mm256_add_epi32(dot_lanes_3, dot_chunk(7U));
 
                     const __m256i paired_sums = _mm256_loadu_si256(
                         reinterpret_cast<const __m256i*>(
