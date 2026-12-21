@@ -1,4 +1,4 @@
-name: Temporary CPU kernel acceptance
+name: CPU inference engine acceptance
 
 on:
   push:
