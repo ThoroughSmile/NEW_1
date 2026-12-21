@@ -33,6 +33,14 @@ vector multiplications in the inner loop. The operation order changes, but the
 packed quantized values do not; the Q6_K direct-projection test compares the
 result with the reference dequantizer.
 
+The AVX2 Q4_K projection accumulates the quantized dot product and input
+sum separately for each 32-value scale group, then applies the group as
+`d * dot(q, x) - dmin * minimum * sum(x)`. This is algebraically equivalent
+to applying `d * q - dmin * minimum` to every weight before multiplying by
+the input, but avoids repeating both scale multiplications for each element.
+A multi-superblock reference test includes nonzero minimum scales and compares
+the direct projection with the reference dequantizer.
+
 ## Per-projection profiling
 
 The opt-in profiling build records elapsed wall time for each linear projection,
@@ -67,6 +75,11 @@ decode costs. The tied Q6_K `token_embd.weight` output projection was the
 single most expensive projection. The grouped-scale Q6_K change reduced that
 projection's measured time on the Linux runner; Windows measurements varied
 with the hosted CPU allocation, so no fixed cross-platform speedup is claimed.
+The subsequent Q4_K scale-group accumulation change also reduced the Q4_K
+share of decode time in the Intel Linux-hosted profile. Windows showed a
+smaller relative change. The profiler and benchmark are retained for diagnosis;
+the temporary workflow used to collect the full-model profile is removed after
+each acceptance run.
 
 Hosted GitHub Actions runners have four logical processors in these runs.
 Measurements vary between separate hosted jobs, so comparisons should use
