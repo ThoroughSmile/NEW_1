@@ -63,7 +63,10 @@ def stop_tree(process: subprocess.Popen[Any]) -> None:
 
 def run() -> int:
     parser = argparse.ArgumentParser(description="Load the selected Qwen3.5 GGUF and generate a real response.")
-    parser.add_argument("--server-executable", required=True, type=pathlib.Path)
+    server_group = parser.add_mutually_exclusive_group(required=True)
+    server_group.add_argument("--server-executable", type=pathlib.Path)
+    server_group.add_argument("--server-script", type=pathlib.Path)
+    parser.add_argument("--python-executable", type=pathlib.Path, default=pathlib.Path(sys.executable))
     parser.add_argument("--daemon-executable", required=True, type=pathlib.Path)
     parser.add_argument("--model-path", required=True, type=pathlib.Path)
     parser.add_argument("--context-length", type=int, default=10240)
@@ -71,11 +74,24 @@ def run() -> int:
     parser.add_argument("--generation-timeout", type=float, default=300.0)
     args = parser.parse_args()
 
-    server = args.server_executable.resolve(strict=True)
+    if args.server_executable is not None:
+        server = args.server_executable.resolve(strict=True)
+        if not server.is_file():
+            raise SystemExit("Select an existing server executable.")
+        server_command = [str(server)]
+        server_working_directory = server.parent
+    else:
+        server_script = args.server_script.resolve(strict=True)
+        python_executable = args.python_executable.resolve(strict=True)
+        if not server_script.is_file() or not python_executable.is_file():
+            raise SystemExit("Select an existing server script and Python executable.")
+        server_command = [str(python_executable), str(server_script)]
+        server_working_directory = server_script.parent
+
     daemon = args.daemon_executable.resolve(strict=True)
     model = args.model_path.resolve(strict=True)
-    if not server.is_file() or not daemon.is_file() or not model.is_file():
-        raise SystemExit("Select existing server, daemon, and GGUF files.")
+    if not daemon.is_file() or not model.is_file():
+        raise SystemExit("Select an existing daemon and GGUF model file.")
     if model.suffix.casefold() != ".gguf" or model.stat().st_size < 50 * 1024 * 1024:
         raise SystemExit("Select the complete Qwen3.5 0.8B GGUF file, not a folder or partial download.")
     with model.open("rb") as source:
@@ -92,14 +108,14 @@ def run() -> int:
     with tempfile.TemporaryDirectory(prefix="qwen35-model-acceptance-") as temporary:
         log_path = pathlib.Path(temporary) / "runtime.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
-            command = [
-                str(server), "--daemon", str(daemon), "--model", str(model),
+            command = server_command + [
+                "--daemon", str(daemon), "--model", str(model),
                 "--model-id", "qwen3.5-0.8b-acceptance", "--host", "127.0.0.1",
                 "--port", str(port), "--max-context", str(args.context_length),
             ]
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             process = subprocess.Popen(
-                command, cwd=str(server.parent), stdin=subprocess.DEVNULL,
+                command, cwd=str(server_working_directory), stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, shell=False,
                 creationflags=flags, start_new_session=(os.name != "nt"),
             )
@@ -132,36 +148,54 @@ def run() -> int:
                 ):
                     raise RuntimeError(f"Loaded model was not in the runtime inventory: {inventory}")
 
-                print("Model loaded. Sending one real generation request...")
-                generation_started = time.monotonic()
-                status, result = request(port, "POST", "/v1/chat/completions", {
-                    "model": "qwen3.5-0.8b-acceptance",
-                    "messages": [{"role": "user", "content": "Reply with exactly the single word HELLO."}],
-                    "max_tokens": 8, "temperature": 0.0, "top_p": 1.0, "top_k": 10, "seed": 123,
-                }, timeout=args.generation_timeout)
-                generation_seconds = time.monotonic() - generation_started
-                if status != 200:
-                    raise RuntimeError(f"Real generation returned HTTP {status}: {result}")
-                choices = result.get("choices")
-                content = choices[0].get("message", {}).get("content") if choices else None
-                usage = result.get("usage", {})
-                if not isinstance(content, str) or not content.strip():
-                    raise RuntimeError(f"Real model returned empty text: {result}")
-                if "hello" not in content.casefold():
-                    raise RuntimeError(
-                        "Real model loaded but failed the basic response-quality check. "
-                        f"Expected HELLO in the response, received: {content!r}"
+                print("Model loaded. Exercising greedy and top-k/top-p sampled HTTP generation...")
+                cases = (
+                    ("greedy", {
+                        "model": "qwen3.5-0.8b-acceptance",
+                        "messages": [{"role": "user", "content": "Reply with exactly the single word HELLO."}],
+                        "max_tokens": 8, "temperature": 0.0, "top_p": 1.0, "top_k": 10, "seed": 123,
+                    }, True),
+                    ("top_k_40", {
+                        "model": "qwen3.5-0.8b-acceptance",
+                        "messages": [{"role": "user", "content": "Reply with a short greeting."}],
+                        "max_tokens": 8, "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 456,
+                    }, False),
+                )
+                for label, payload, require_hello in cases:
+                    generation_started = time.monotonic()
+                    status, result = request(
+                        port, "POST", "/v1/chat/completions", payload,
+                        timeout=args.generation_timeout,
                     )
-                if not isinstance(usage.get("prompt_tokens"), int) or usage["prompt_tokens"] < 1:
-                    raise RuntimeError(f"Missing valid prompt-token usage: {usage}")
-                if not isinstance(usage.get("completion_tokens"), int) or usage["completion_tokens"] < 1:
-                    raise RuntimeError(f"Missing valid generated-token usage: {usage}")
+                    generation_seconds = time.monotonic() - generation_started
+                    if status != 200:
+                        raise RuntimeError(f"{label} HTTP generation returned {status}: {result}")
+                    choices = result.get("choices")
+                    content = choices[0].get("message", {}).get("content") if choices else None
+                    usage = result.get("usage", {})
+                    if not isinstance(content, str) or not content.strip():
+                        raise RuntimeError(f"{label} generation returned empty text: {result}")
+                    if require_hello and "hello" not in content.casefold():
+                        raise RuntimeError(
+                            "Greedy model response failed the basic quality check. "
+                            f"Expected HELLO, received: {content!r}"
+                        )
+                    if not isinstance(usage.get("prompt_tokens"), int) or usage["prompt_tokens"] < 1:
+                        raise RuntimeError(f"{label} response has invalid prompt-token usage: {usage}")
+                    if not isinstance(usage.get("completion_tokens"), int) or usage["completion_tokens"] < 1:
+                        raise RuntimeError(f"{label} response has invalid completion-token usage: {usage}")
+                    tokens_per_second = usage["completion_tokens"] / generation_seconds if generation_seconds > 0 else 0.0
+                    print(
+                        f"HTTP_{label.upper()}_SECONDS={generation_seconds:.3f}; "
+                        f"OUTPUT_TOKENS_PER_SECOND={tokens_per_second:.3f}; "
+                        f"PROMPT_TOKENS={usage['prompt_tokens']}; "
+                        f"COMPLETION_TOKENS={usage['completion_tokens']}; "
+                        f"RESPONSE={content.strip()}"
+                    )
 
-                print("REAL QWEN MODEL LOAD + GENERATION: PASSED")
+                print("REAL QWEN MODEL LOAD + GREEDY/SAMPLED HTTP GENERATION: PASSED")
                 print(f"Model: {model.name}")
-                print(f"Load: {load_seconds:.1f}s; generation: {generation_seconds:.1f}s")
-                print(f"Tokens: {usage['prompt_tokens']} prompt, {usage['completion_tokens']} generated")
-                print(f"Response: {content.strip()}")
+                print(f"Load: {load_seconds:.1f}s")
                 return 0
             finally:
                 stop_tree(process)
