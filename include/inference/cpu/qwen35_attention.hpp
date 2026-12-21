@@ -30,6 +30,12 @@ struct Qwen35FullAttentionLayerState {
     std::vector<float> gated;
     std::vector<float> projected;
     std::vector<float> after_attention;
+    // Reuse RoPE frequency powers across tokens and one angle table across
+    // every query/key head at the current position.
+    double rope_frequency_base{0.0};
+    std::vector<double> rope_frequencies;
+    std::vector<float> rope_cosine;
+    std::vector<float> rope_sine;
     Qwen35FeedForwardScratch feed_forward;
 
     Qwen35FullAttentionLayerState(
