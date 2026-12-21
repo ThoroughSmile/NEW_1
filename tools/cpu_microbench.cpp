@@ -1,4 +1,5 @@
 #include "inference/cpu/cpu_backend.hpp"
+#include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/matmul_f32.hpp"
 
 #include <algorithm>
@@ -87,12 +88,14 @@ int main() {
     inference::CpuBackend backend;
     const auto devices = backend.enumerate_devices();
     const auto& cpu = devices.front();
+    const auto capabilities = inference::detect_cpu_capabilities();
 
     std::cout << "# cpu_vendor=" << cpu.vendor
               << ", architecture=" << cpu.architecture
               << ", logical_processors=" << cpu.logical_processors
               << ", avx2=" << inference::to_string(cpu.features.cpu_avx2)
               << ", fma=" << inference::to_string(cpu.features.cpu_fma)
+              << ", f16c=" << inference::to_string(capabilities.f16c)
               << ", avx512f=" << inference::to_string(cpu.features.cpu_avx512f)
               << ", kernel=runtime_dispatched_f32_matmul, warmup=2, samples=9\n";
     std::cout << "case,phase,rows,reduction,columns,median_us,p90_us,min_us,gflops\n";
