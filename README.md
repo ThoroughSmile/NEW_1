@@ -50,7 +50,7 @@ The output directory contains an extracted `package-<platform>-<version>` folder
 On Windows, run the repeatable native build, test and package script from PowerShell:
 
 ```powershell
-.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.8
+.\tools\build_windows_runtime.ps1 -Version 0.1.0-preview.9
 
 The Windows package build also launches the frozen `inference_server.exe` with a compiled test daemon and verifies health, model inventory, and a chat completion. The combined Workspace release build then loads the selected real Qwen3.5 0.8B GGUF and generates a response before it creates the installer.
 ```
