@@ -77,6 +77,30 @@ void run_feed_forward(
 
 } // namespace
 
+float qwen35_ssm_decay_gate_f32(float alpha, float dt_bias, float gguf_ssm_a) {
+    if (!std::isfinite(alpha) || !std::isfinite(dt_bias)
+        || !std::isfinite(gguf_ssm_a) || gguf_ssm_a >= 0.0F) {
+        throw std::invalid_argument(
+            "Qwen3.5 GGUF ssm_a must be a finite, negative -exp(A_log) value.");
+    }
+
+    const float shifted_alpha = alpha + dt_bias;
+    if (!std::isfinite(shifted_alpha)) {
+        throw std::invalid_argument("Qwen3.5 alpha + dt_bias is non-finite.");
+    }
+
+    const float softplus_alpha = shifted_alpha > 20.0F
+        ? shifted_alpha
+        : shifted_alpha < -20.0F
+            ? std::exp(shifted_alpha)
+            : std::log1p(std::exp(shifted_alpha));
+    const float gate = gguf_ssm_a * softplus_alpha;
+    if (!std::isfinite(gate)) {
+        throw std::invalid_argument("Qwen3.5 Gated DeltaNet decay gate is non-finite.");
+    }
+    return gate;
+}
+
 Qwen35RecurrentLayerState::Qwen35RecurrentLayerState()
     : delta(16, 128), convolution(6144, 4) {}
 
@@ -179,22 +203,13 @@ void qwen35_recurrent_block_step_f32(
             std::span<float>(k).subspan(offset, head_dimension));
     }
 
-    std::vector<float> beta(heads), gate(heads), shifted_alpha(heads);
+    std::vector<float> beta(heads), gate(heads);
     for (std::size_t head = 0; head < heads; ++head) {
         beta[head] = 1.0F / (1.0F + std::exp(-beta_alpha[head]));
-        shifted_alpha[head] = beta_alpha[heads + head] + dt_bias[head];
-        const float a_log = a[head];
-        const float decay_rate = std::exp(a_log);
-        if (!std::isfinite(decay_rate)) {
-            throw GGUFError("Qwen3.5 ssm_a log parameter produces a non-finite decay rate.");
-        }
-        const float softplus_alpha = shifted_alpha[head] > 20.0F
-            ? shifted_alpha[head]
-            : shifted_alpha[head] < -20.0F
-                ? std::exp(shifted_alpha[head])
-                : std::log1p(std::exp(shifted_alpha[head]));
-        // GGUF ssm_a stores A_log. Gated DeltaNet uses -exp(A_log) * softplus(dt).
-        gate[head] = -decay_rate * softplus_alpha;
+        // Qwen3.5 GGUF conversion already writes ssm_a = -exp(A_log).
+        // Match the reference path: gate = ssm_a * softplus(alpha + dt_bias).
+        gate[head] = qwen35_ssm_decay_gate_f32(
+            beta_alpha[heads + head], dt_bias[head], a[head]);
     }
 
     std::vector<float> recurrent_output(q.size());
