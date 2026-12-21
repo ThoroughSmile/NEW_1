@@ -1,6 +1,7 @@
 #include "inference/model/dequantize.hpp"
 
 #include "inference/cpu/cpu_features.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -8,7 +9,6 @@
 #include <immintrin.h>
 #include <limits>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 namespace inference {
@@ -110,30 +110,19 @@ void ggml_q8_0_matvec_f32_avx2(
     std::span<float> output) {
     validate_q8_matvec(encoded, rows, columns, input, output);
 
-    static const CpuCapabilities capabilities = detect_cpu_capabilities();
-    const auto available_threads = std::max<std::uint32_t>(1, capabilities.logical_processors);
-    const auto thread_count = rows * columns >= 16'000'000U
-        ? std::min<std::size_t>(8, std::min<std::size_t>(available_threads, rows))
-        : 1U;
-    const auto rows_per_thread = (rows + thread_count - 1U) / thread_count;
-    if (thread_count == 1) {
-        q8_rows(encoded, columns, input, output, 0, rows);
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    if (operations >= 2'500'000U && rows >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q8_rows(encoded, columns, input, output, begin, end);
+        });
         return;
     }
 
-    std::vector<std::jthread> workers;
-    workers.reserve(thread_count - 1U);
-    for (std::size_t worker = 1; worker < thread_count; ++worker) {
-        const auto begin = worker * rows_per_thread;
-        const auto end = std::min(rows, begin + rows_per_thread);
-        if (begin < end) {
-            workers.emplace_back([&, begin, end] {
-                q8_rows(encoded, columns, input, output, begin, end);
-            });
-        }
-    }
-    q8_rows(encoded, columns, input, output, 0, std::min(rows, rows_per_thread));
-    for (auto& worker : workers) worker.join();
+    q8_rows(encoded, columns, input, output, 0, rows);
 }
 
 } // namespace inference

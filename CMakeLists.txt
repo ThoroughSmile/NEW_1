@@ -77,10 +77,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
             src/cpu/matmul_f32_avx2_fma.cpp
             src/cpu/q4k_matvec_avx2.cpp
             src/cpu/q6k_matvec_avx2.cpp
-            src/cpu/q8_0_matvec_avx2.cpp
-            src/cpu/q4k_matvec_avx2_fma.cpp
-            src/cpu/q6k_matvec_avx2_fma.cpp
-            src/cpu/q8_0_matvec_avx2_fma.cpp)
+            src/cpu/q8_0_matvec_avx2.cpp)
         set(INFERENCE_HAS_AVX2_KERNEL 1)
         if(MSVC)
             set_source_files_properties(
@@ -89,9 +86,6 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 src/cpu/q4k_matvec_avx2.cpp
                 src/cpu/q6k_matvec_avx2.cpp
                 src/cpu/q8_0_matvec_avx2.cpp
-                src/cpu/q4k_matvec_avx2_fma.cpp
-                src/cpu/q6k_matvec_avx2_fma.cpp
-                src/cpu/q8_0_matvec_avx2_fma.cpp
                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         else()
             set_source_files_properties(
@@ -101,12 +95,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 src/cpu/q6k_matvec_avx2.cpp
                 src/cpu/q8_0_matvec_avx2.cpp
                 PROPERTIES COMPILE_OPTIONS "-mavx2")
-            set_source_files_properties(
-                src/cpu/matmul_f32_avx2_fma.cpp
-                src/cpu/q4k_matvec_avx2_fma.cpp
-                src/cpu/q6k_matvec_avx2_fma.cpp
-                src/cpu/q8_0_matvec_avx2_fma.cpp
-                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+            set_source_files_properties(src/cpu/matmul_f32_avx2_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         endif()
     endif()
 endif()
@@ -128,6 +117,7 @@ add_library(inference_core
     src/model/qwen35_weights.cpp
     src/cpu/cpu_features.cpp
     src/cpu/cpu_backend.cpp
+    src/cpu/cpu_thread_pool.cpp
     src/cpu/matmul_f32.cpp
     src/cpu/sampling.cpp
     src/cpu/matmul_f32_dispatch.cpp
@@ -185,6 +175,16 @@ if(INFERENCE_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_runtime.py
         )
     endif()
+    add_executable(inference_cpu_thread_pool_tests tests/test_cpu_thread_pool.cpp)
+    target_link_libraries(inference_cpu_thread_pool_tests PRIVATE inference::core)
+    target_compile_features(inference_cpu_thread_pool_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_cpu_thread_pool_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_cpu_thread_pool_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_cpu_thread_pool_tests COMMAND inference_cpu_thread_pool_tests)
+
     add_executable(inference_core_tests tests/test_core.cpp)
     target_link_libraries(inference_core_tests PRIVATE inference::core)
     target_compile_features(inference_core_tests PRIVATE cxx_std_20)
