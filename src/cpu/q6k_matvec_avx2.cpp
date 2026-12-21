@@ -258,9 +258,10 @@ void q6k_rows_q8k_batched(
     const __m256i bits_4_5 = _mm256_set1_epi8(0x30);
     const __m256i bits_6_7 = _mm256_set1_epi8(static_cast<char>(0xc0));
 
+    std::vector<std::array<float, 8>> accumulators(batch_size);
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
-        std::vector<std::array<float, 8>> accumulators(batch_size);
+        for (auto& accumulator : accumulators) accumulator.fill(0.0F);
 
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
             const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
