@@ -333,4 +333,62 @@ void ggml_q4_k_matvec_f32(
     }
 }
 
+void ggml_q6_k_matvec_f32(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output) {
+    constexpr std::size_t block_elements = 256;
+    constexpr std::size_t block_bytes = 210;
+    if (rows == 0 || columns == 0 || columns % block_elements != 0
+        || input.size() != columns || output.size() != rows
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q6_K matrix-vector dimensions are invalid.");
+    }
+    const auto expected_bytes = ggml_storage_size_bytes(14, rows * columns);
+    const auto row_bytes = ggml_storage_size_bytes(14, columns);
+    if (!expected_bytes || !row_bytes || encoded.size() != *expected_bytes) {
+        throw std::invalid_argument("Q6_K matrix-vector payload size does not match its dimensions.");
+    }
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto row_data = encoded.subspan(row * *row_bytes, *row_bytes);
+        float total = 0.0F;
+        for (std::size_t block = 0; block < columns / block_elements; ++block) {
+            const auto packed = row_data.subspan(block * block_bytes, block_bytes);
+            const auto ql = packed.subspan(0, 128);
+            const auto qh = packed.subspan(128, 64);
+            const auto scales = packed.subspan(192, 16);
+            const float d = half_to_float(u16(packed, 208));
+            const auto activation_base = block * block_elements;
+
+            for (std::size_t half = 0; half < 2; ++half) {
+                const auto ql_offset = half * 64;
+                const auto qh_offset = half * 32;
+                const auto scale_offset = half * 8;
+                const auto output_offset = half * 128;
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const auto low0 = u8(ql, ql_offset + i);
+                    const auto low1 = u8(ql, ql_offset + 32 + i);
+                    const auto high = u8(qh, qh_offset + i);
+                    const int q1 = static_cast<int>((low0 & 0x0fU) | ((high & 0x03U) << 4U)) - 32;
+                    const int q2 = static_cast<int>((low1 & 0x0fU) | ((high & 0x0cU) << 2U)) - 32;
+                    const int q3 = static_cast<int>((low0 >> 4U) | (high & 0x30U)) - 32;
+                    const int q4 = static_cast<int>((low1 >> 4U) | ((high & 0xc0U) >> 2U)) - 32;
+                    const float s1 = d * static_cast<float>(signed_byte(u8(scales, scale_offset + i / 16)));
+                    const float s2 = d * static_cast<float>(signed_byte(u8(scales, scale_offset + 2 + i / 16)));
+                    const float s3 = d * static_cast<float>(signed_byte(u8(scales, scale_offset + 4 + i / 16)));
+                    const float s4 = d * static_cast<float>(signed_byte(u8(scales, scale_offset + 6 + i / 16)));
+                    total += input[activation_base + output_offset + i] * (s1 * static_cast<float>(q1));
+                    total += input[activation_base + output_offset + 32 + i] * (s2 * static_cast<float>(q2));
+                    total += input[activation_base + output_offset + 64 + i] * (s3 * static_cast<float>(q3));
+                    total += input[activation_base + output_offset + 96 + i] * (s4 * static_cast<float>(q4));
+                }
+            }
+        }
+        output[row] = total;
+    }
+}
+
 } // namespace inference

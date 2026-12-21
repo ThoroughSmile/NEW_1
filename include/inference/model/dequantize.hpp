@@ -34,4 +34,18 @@ void ggml_q4_k_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+void ggml_q6_k_matvec_f32(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
+void ggml_q6_k_matvec_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
 } // namespace inference
