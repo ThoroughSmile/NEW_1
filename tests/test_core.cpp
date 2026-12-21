@@ -64,6 +64,43 @@ void test_optimized_matmul_matches_reference_with_tails() {
     }
 }
 
+
+void test_optimized_matmul_single_token_decode_path() {
+    constexpr std::size_t rows = 13;
+    constexpr std::size_t reduction = 257;
+    constexpr std::size_t lhs_stride = 263;
+    constexpr std::size_t output_stride = 2;
+
+    std::vector<float> lhs(rows * lhs_stride, -77.0F);
+    std::vector<float> rhs(reduction);
+    std::vector<float> expected(rows * output_stride, -99.0F);
+    std::vector<float> actual(rows * output_stride, -99.0F);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t column = 0; column < reduction; ++column) {
+            lhs[row * lhs_stride + column] =
+                static_cast<float>((row * 17U + column * 5U) % 41U) / 23.0F - 0.7F;
+        }
+    }
+    for (std::size_t column = 0; column < reduction; ++column) {
+        rhs[column] = static_cast<float>((column * 7U) % 29U) / 19.0F - 0.4F;
+    }
+
+    const inference::ConstMatrixViewF32 a{lhs.data(), rows, reduction, lhs_stride};
+    const inference::ConstMatrixViewF32 b{rhs.data(), reduction, 1, 1};
+    inference::matmul_f32_reference(
+        a, b, {expected.data(), rows, 1, output_stride});
+    inference::matmul_f32_optimized(
+        a, b, {actual.data(), rows, 1, output_stride});
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        require(std::fabs(actual[row * output_stride] - expected[row * output_stride]) < 2e-4F,
+                "single-token GEMV matches the reference for non-vector-aligned dimensions");
+        require(actual[row * output_stride + 1] == -99.0F,
+                "single-token GEMV preserves output row padding");
+    }
+}
+
 void test_optimized_matmul_parallel_shape() {
     // This workload crosses the dispatcher threshold and exercises row-parallel execution.
     constexpr std::size_t rows = 64, reduction = 512, columns = 128;
@@ -702,6 +739,7 @@ int main() {
     try {
         test_reference_matmul();
         test_optimized_matmul_matches_reference_with_tails();
+        test_optimized_matmul_single_token_decode_path();
         test_optimized_matmul_parallel_shape();
         test_empty_matmul_shapes_are_safe();
         test_matmul_rejects_invalid_dimensions();

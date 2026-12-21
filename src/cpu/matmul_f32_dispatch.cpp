@@ -21,9 +21,19 @@ void matmul_f32_avx2(
     ConstMatrixViewF32 rhs,
     MatrixViewF32 output
 );
+void matmul_f32_avx2_gemv(
+    ConstMatrixViewF32 lhs,
+    ConstMatrixViewF32 rhs,
+    MatrixViewF32 output
+);
 #endif
 #if INFERENCE_HAS_AVX2_FMA_KERNEL
 void matmul_f32_avx2_fma(
+    ConstMatrixViewF32 lhs,
+    ConstMatrixViewF32 rhs,
+    MatrixViewF32 output
+);
+void matmul_f32_avx2_fma_gemv(
     ConstMatrixViewF32 lhs,
     ConstMatrixViewF32 rhs,
     MatrixViewF32 output
@@ -42,6 +52,30 @@ void execute_rows(
     bool use_fma
 ) {
     const auto row_count = row_end - row_begin;
+    if (rhs.columns == 1 && rhs.row_stride == 1) {
+#if INFERENCE_HAS_AVX2_FMA_KERNEL
+        if (use_fma) {
+            matmul_f32_avx2_fma_gemv(
+                {lhs.data + row_begin * lhs.row_stride, row_count,
+                 lhs.columns, lhs.row_stride},
+                rhs,
+                {output.data + row_begin * output.row_stride, row_count,
+                 output.columns, output.row_stride});
+            return;
+        }
+#endif
+#if INFERENCE_HAS_AVX2_KERNEL
+        if (use_avx2) {
+            matmul_f32_avx2_gemv(
+                {lhs.data + row_begin * lhs.row_stride, row_count,
+                 lhs.columns, lhs.row_stride},
+                rhs,
+                {output.data + row_begin * output.row_stride, row_count,
+                 output.columns, output.row_stride});
+            return;
+        }
+#endif
+    }
     ConstMatrixViewF32 lhs_part{
         lhs.data + row_begin * lhs.row_stride,
         row_count,
@@ -92,7 +126,7 @@ void matmul_f32_optimized(
         return;
     }
 
-    const auto capabilities = detect_cpu_capabilities();
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
 #if INFERENCE_HAS_AVX2_KERNEL
     const bool use_avx2 = capabilities.avx2 == FeatureSupport::Supported;
 #else

@@ -98,10 +98,10 @@ int main() {
     std::cout << "case,phase,rows,reduction,columns,median_us,p90_us,min_us,gflops\n";
 
     const BenchmarkCase cases[] = {
-        {"decode_small", "decode", 1, 256, 512},
-        {"decode_wide", "decode", 1, 1024, 2048},
-        {"prefill_medium", "prefill", 32, 512, 1024},
-        {"prefill_large", "prefill", 64, 512, 1024}
+        {"decode_small", "decode", 512, 1024, 1},
+        {"decode_wide", "decode", 2048, 1024, 1},
+        {"prefill_medium", "prefill", 1024, 1024, 32},
+        {"prefill_large", "prefill", 2048, 1024, 32}
     };
 
     for (const auto& test_case : cases) {
