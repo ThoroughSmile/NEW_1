@@ -59,7 +59,8 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
-        && capabilities.fma == FeatureSupport::Supported) {
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
         rms_norm_f32_avx2_fma(input, weight, epsilon, output);
         return;
     }
@@ -88,7 +89,8 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
-        && capabilities.fma == FeatureSupport::Supported) {
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
         l2_normalize_f32_avx2_fma(input, epsilon, output);
         return;
     }
