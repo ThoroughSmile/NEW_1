@@ -82,3 +82,4 @@ jobs:
               --model-path Qwen3.5-0.8B-Q4_K_M.gguf \
               --context-length 4096
           fi
+
