@@ -10,6 +10,10 @@
 
 namespace inference {
 
+// GGUF stores Qwen3.5 ssm_a as the already transformed -exp(A_log) value.
+// The Gated DeltaNet decay gate is ssm_a * softplus(alpha + dt_bias).
+float qwen35_ssm_decay_gate_f32(float alpha, float dt_bias, float gguf_ssm_a);
+
 struct Qwen35RecurrentLayerState {
     Qwen35GatedDeltaState delta;
     Qwen35ConvState convolution;
