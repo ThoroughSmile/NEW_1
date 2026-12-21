@@ -211,18 +211,25 @@ void Qwen35WeightStore::linear(
 
         const auto payload = model_.tensor_payload(*descriptor);
 
-        if (batch_size == 1 && descriptor->ggml_type == 8) {
+        if (descriptor->ggml_type == 8) {
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
             if (capabilities.avx2 == FeatureSupport::Supported) {
-                ggml_q8_0_matvec_f32_avx2(
-                    payload, output_features, input_features, input, output);
+                if (batch_size == 1) {
+                    ggml_q8_0_matvec_f32_avx2(
+                        payload, output_features, input_features, input, output);
+                } else {
+                    ggml_q8_0_matmul_f32_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                }
                 return;
             }
 #endif
-            ggml_q8_0_matvec_f32(
-                payload, output_features, input_features, input, output);
-            return;
+            if (batch_size == 1) {
+                ggml_q8_0_matvec_f32(
+                    payload, output_features, input_features, input, output);
+                return;
+            }
         }
 
         if (descriptor->ggml_type == 12) {
