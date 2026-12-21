@@ -7,6 +7,7 @@
 #include <cmath>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <immintrin.h>
 #include <limits>
 #include <stdexcept>
@@ -264,6 +265,35 @@ void q5k_unpack_pair_32(
     high_group = _mm256_or_si256(high_nibble, high_high);
 }
 
+void q5k_unpack_scale_min(
+    std::span<const std::byte> packed,
+    std::array<int, 8>& group_scales,
+    std::array<int, 8>& group_minimums) noexcept {
+    constexpr std::uint32_t mask_6 = 0x3f3f3f3fU;
+    constexpr std::uint32_t mask_4 = 0x0f0f0f0fU;
+    constexpr std::uint32_t mask_2 = 0x03030303U;
+    std::uint32_t words[4]{};
+    std::memcpy(words, packed.data(), 12U);
+    words[3] = ((words[2] >> 4U) & mask_4)
+        | (((words[1] >> 6U) & mask_2) << 4U);
+    const std::uint32_t aux = words[1] & mask_6;
+    words[1] = (words[2] & mask_4)
+        | (((words[0] >> 6U) & mask_2) << 4U);
+    words[2] = aux;
+    words[0] &= mask_6;
+
+    const __m128i packed_values = _mm_set_epi32(
+        static_cast<int>(words[3]), static_cast<int>(words[2]),
+        static_cast<int>(words[1]), static_cast<int>(words[0]));
+    const __m256i unpacked = _mm256_cvtepu8_epi16(packed_values);
+    alignas(32) std::uint16_t values[16]{};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(values), unpacked);
+    for (std::size_t i = 0; i < 8U; ++i) {
+        group_scales[i] = static_cast<int>(values[i]);
+        group_minimums[i] = static_cast<int>(values[i + 8U]);
+    }
+}
+
 void q5k_prepare_groups(
     std::span<const std::byte> low_bits,
     std::span<const std::byte> high_bits,
@@ -276,14 +306,7 @@ void q5k_prepare_groups(
             low_bits, high_bits, pair * 32U, pair,
             quantized_groups[pair * 2U], quantized_groups[pair * 2U + 1U]);
     }
-    for (int group = 0; group < 8; ++group) {
-        std::uint8_t scale = 0;
-        std::uint8_t minimum = 0;
-        q5_get_scale_min(group, scales, scale, minimum);
-        const auto index = static_cast<std::size_t>(group);
-        group_scales[index] = static_cast<int>(scale);
-        group_minimums[index] = static_cast<int>(minimum);
-    }
+    q5k_unpack_scale_min(scales, group_scales, group_minimums);
 }
 
 __m256i q5k_q8k_scaled_dot_lanes_32(
@@ -405,6 +428,9 @@ void q5k_rows_q8k_single(
             const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
             const auto [d, dmin] = q5_half_pair_to_float(packed);
             const auto scales = packed.subspan(4U, 12U);
+            std::array<int, 8> group_scales{};
+            std::array<int, 8> group_minimums{};
+            q5k_unpack_scale_min(scales, group_scales, group_minimums);
             const auto high_bits = packed.subspan(16U, 32U);
             const auto low_bits = packed.subspan(48U, 128U);
 
@@ -419,10 +445,10 @@ void q5k_rows_q8k_single(
                     low_bits, high_bits, pair * 32U, pair, low_group, high_group);
                 const std::size_t low_index = pair * 2U;
                 const std::size_t high_index = low_index + 1U;
-                std::uint8_t low_scale = 0, low_minimum = 0;
-                std::uint8_t high_scale = 0, high_minimum = 0;
-                q5_get_scale_min(static_cast<int>(low_index), scales, low_scale, low_minimum);
-                q5_get_scale_min(static_cast<int>(high_index), scales, high_scale, high_minimum);
+                const int low_scale = group_scales[low_index];
+                const int low_minimum = group_minimums[low_index];
+                const int high_scale = group_scales[high_index];
+                const int high_minimum = group_minimums[high_index];
 
                 const auto low_dot = q5k_q8k_scaled_dot_lanes_32(
                     low_group, activation, low_index * 32U, static_cast<int>(low_scale));
