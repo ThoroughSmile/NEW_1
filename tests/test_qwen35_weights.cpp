@@ -113,7 +113,8 @@ void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
     weights.linear("test.q4.weight", input, 1, output);
     require(std::abs(output[0] - 384.0F) < 1e-3F
                 && std::abs(output[1] - 896.0F) < 1e-3F,
-            "Q4_K direct matrix-vector projection");
+            "Q4_K direct matrix-vector projection got "
+                + std::to_string(output[0]) + ", " + std::to_string(output[1]));
 
     std::vector<float> batched_input(256 * 2);
     for (std::size_t i = 0; i < 256; ++i) {
