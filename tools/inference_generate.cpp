@@ -110,6 +110,12 @@ int main(int argc, char** argv) {
             || prompt_tokens.size() > first_release_context - decode_steps) {
             throw std::length_error("Prompt plus requested generation exceeds the 4096-token first-release context.");
         }
+        std::cerr << "PROMPT_TOKEN_IDS=";
+        for (std::size_t i = 0; i < prompt_tokens.size(); ++i) {
+            if (i) std::cerr << ',';
+            std::cerr << prompt_tokens[i];
+        }
+        std::cerr << '\n';
 
         struct GenerationSample {
             double prefill_ms{};
@@ -137,7 +143,9 @@ int main(int argc, char** argv) {
             const auto decode_started = Clock::now();
             sample.output_tokens.reserve(decode_steps);
             for (std::size_t generated = 0; generated < decode_steps; ++generated) {
-                const auto next = greedy_token(logits);
+                const auto next = benchmark_forward_steps > 0
+                    ? prompt_tokens[generated % prompt_tokens.size()]
+                    : greedy_token(logits);
                 if (benchmark_forward_steps == 0
                     && model->tokenizer().is_end_of_turn(next)) {
                     break;

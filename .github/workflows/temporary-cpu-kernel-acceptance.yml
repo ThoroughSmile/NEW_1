@@ -53,19 +53,27 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_engine.log
           else
-            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9
+            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_engine.log
           fi
       - name: Build and benchmark pinned llama.cpp AVX2 baseline
         if: contains(github.event.head_commit.message, '[fullmodel]')
         shell: bash
         run: |
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("short_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          ids = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", log, flags=re.MULTILINE)
+          if not ids:
+              raise SystemExit("Custom engine did not emit prompt token IDs.")
+          pathlib.Path("short_prompt_token_ids.txt").write_text(ids[-1] + "\n", encoding="utf-8")
+          PY
           python tools/benchmark_llama_cpp.py \
             --model Qwen3.5-0.8B-Q4_K_M.gguf \
             --work-dir llama-cpp-baseline \
+            --token-ids-file short_prompt_token_ids.txt \
             --threads 4 \
-            --prompt-tokens 13 \
             --generation-tokens 9 \
             --repetitions 5
       - name: Long-context Qwen3.5 generation benchmark
@@ -97,12 +105,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PROMPT_TOKENS=$(cat long_context_prompt_tokens.txt)
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("long_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          ids = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", log, flags=re.MULTILINE)
+          if not ids:
+              raise SystemExit("Long-context custom run did not emit prompt token IDs.")
+          pathlib.Path("long_prompt_token_ids.txt").write_text(ids[-1] + "\n", encoding="utf-8")
+          PY
           python tools/benchmark_llama_cpp.py \
             --model Qwen3.5-0.8B-Q4_K_M.gguf \
             --work-dir llama-cpp-baseline \
+            --token-ids-file long_prompt_token_ids.txt \
             --threads 4 \
-            --prompt-tokens "$PROMPT_TOKENS" \
             --generation-tokens 9 \
             --repetitions 5 \
             --reuse-existing
