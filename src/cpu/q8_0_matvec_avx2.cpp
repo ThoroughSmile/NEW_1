@@ -124,7 +124,7 @@ inline float horizontal_sum_8(__m256 values) noexcept {
     return _mm_cvtss_f32(sum);
 }
 
-float q8_integer_dot_32(
+__m256i q8_integer_dot_lanes_32(
     std::span<const std::byte> weight_quantized,
     const QuantizedQ8ActivationBlock& activation) noexcept {
     const __m256i weight = _mm256_loadu_si256(
@@ -144,8 +144,14 @@ float q8_integer_dot_32(
 
     const __m256i dot_low = _mm256_madd_epi16(weight_low, input_low);
     const __m256i dot_high = _mm256_madd_epi16(weight_high, input_high);
-    const __m256i dot = _mm256_add_epi32(dot_low, dot_high);
-    return horizontal_sum_8(_mm256_cvtepi32_ps(dot));
+    return _mm256_add_epi32(dot_low, dot_high);
+}
+
+float q8_integer_dot_32(
+    std::span<const std::byte> weight_quantized,
+    const QuantizedQ8ActivationBlock& activation) noexcept {
+    return horizontal_sum_8(_mm256_cvtepi32_ps(
+        q8_integer_dot_lanes_32(weight_quantized, activation)));
 }
 
 void q8_rows(
@@ -161,16 +167,20 @@ void q8_rows(
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * row_bytes, row_bytes);
-        float total = 0.0F;
+        __m256 accumulated_lanes = _mm256_setzero_ps();
         for (std::size_t block = 0; block < columns / block_elements; ++block) {
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
             const auto& activation = activations[block];
             if (activation.scale == 0.0F) continue;
             const float weight_scale = q8_half_to_float(q8_u16(packed, 0));
-            const float dot = q8_integer_dot_32(packed.subspan(2U, 32U), activation);
-            total += (weight_scale * activation.scale) * dot;
+            const __m256i dot_lanes =
+                q8_integer_dot_lanes_32(packed.subspan(2U, 32U), activation);
+            const __m256 scaled_dot = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(dot_lanes),
+                _mm256_set1_ps(weight_scale * activation.scale));
+            accumulated_lanes = _mm256_add_ps(accumulated_lanes, scaled_dot);
         }
-        output[row] = total;
+        output[row] = horizontal_sum_8(accumulated_lanes);
     }
 }
 
@@ -219,11 +229,11 @@ void q8_rows_batched(
     constexpr std::size_t block_bytes = 34U;
     const auto weight_row_bytes = *ggml_storage_size_bytes(8, columns);
     const auto blocks_per_token = columns / block_elements;
-    std::vector<float> totals(batch_size);
+    std::vector<std::array<float, 8>> dot_accumulators(batch_size);
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
-        std::fill(totals.begin(), totals.end(), 0.0F);
+        for (auto& lanes : dot_accumulators) lanes.fill(0.0F);
 
         // Read each compressed weight block once, then reuse it across all
         // prompt tokens rather than decoding the same Q8_0 block per token.
@@ -234,13 +244,20 @@ void q8_rows_batched(
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation = activations[token * blocks_per_token + block];
                 if (activation.scale == 0.0F) continue;
-                const float dot = q8_integer_dot_32(weight_values, activation);
-                totals[token] += (weight_scale * activation.scale) * dot;
+                const __m256i dot_lanes =
+                    q8_integer_dot_lanes_32(weight_values, activation);
+                const __m256 scaled_dot = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(dot_lanes),
+                    _mm256_set1_ps(weight_scale * activation.scale));
+                __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
+                accumulated = _mm256_add_ps(accumulated, scaled_dot);
+                _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
             }
         }
 
         for (std::size_t token = 0; token < batch_size; ++token) {
-            output[row * batch_size + token] = totals[token];
+            output[row * batch_size + token] =
+                horizontal_sum_8(_mm256_loadu_ps(dot_accumulators[token].data()));
         }
     }
 }
