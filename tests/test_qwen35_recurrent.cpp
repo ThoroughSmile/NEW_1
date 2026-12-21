@@ -184,6 +184,17 @@ void test_wide_ssm_convolution_matches_scalar_reference() {
             near(actual.values[i], expected.values[i], 0.0F,
                  "wide SSM convolution history matches scalar reference");
         }
+        require(actual.kernel_weights_cached,
+                "AVX2 SSM convolution caches its transformed kernel weights once");
+        require(actual.packed_kernel_weights.size() == weights.size(),
+                "AVX2 SSM convolution stores one tap-major copy of its kernel");
+        for (std::size_t tap = 0; tap < kernel_size; ++tap) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                near(actual.packed_kernel_weights[tap * channels + channel],
+                     weights[channel * kernel_size + tap], 0.0F,
+                     "cached SSM convolution tap-major kernel matches GGUF weight order");
+            }
+        }
     }
 }
 
