@@ -18,6 +18,87 @@ void near(float actual, float expected, float tolerance, const std::string& mess
         throw std::runtime_error(message + ": expected " + std::to_string(expected)
                                  + ", got " + std::to_string(actual));
 }
+void scalar_gdn_reference(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> gate,
+    std::span<const float> beta,
+    inference::Qwen35GatedDeltaState& state,
+    std::span<float> output) {
+    const auto dimension = state.dimension;
+    const auto matrix_size = dimension * dimension;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(dimension));
+    std::vector<float> delta(dimension);
+    for (std::size_t head = 0; head < state.heads; ++head) {
+        const float decay = std::exp(gate[head]);
+        float* matrix = state.values.data() + head * matrix_size;
+        const float* q_head = q.data() + head * dimension;
+        const float* k_head = k.data() + head * dimension;
+        const float* v_head = v.data() + head * dimension;
+        float* out_head = output.data() + head * dimension;
+        for (float& value : std::span<float>(matrix, matrix_size)) value *= decay;
+        for (std::size_t column = 0; column < dimension; ++column) {
+            const float* state_column = matrix + column * dimension;
+            float predicted = 0.0F;
+            for (std::size_t row = 0; row < dimension; ++row) {
+                predicted += state_column[row] * k_head[row];
+            }
+            delta[column] = (v_head[column] - predicted) * beta[head];
+        }
+        for (std::size_t column = 0; column < dimension; ++column) {
+            float* state_column = matrix + column * dimension;
+            for (std::size_t row = 0; row < dimension; ++row) {
+                state_column[row] += k_head[row] * delta[column];
+            }
+        }
+        for (std::size_t column = 0; column < dimension; ++column) {
+            const float* state_column = matrix + column * dimension;
+            float value = 0.0F;
+            for (std::size_t row = 0; row < dimension; ++row) {
+                value += state_column[row] * q_head[row];
+            }
+            out_head[column] = value * scale;
+        }
+    }
+}
+
+void test_gdn_wide_state_matches_scalar_reference() {
+    constexpr std::size_t heads = 2;
+    constexpr std::size_t dimension = 128;
+    const std::size_t vector_size = heads * dimension;
+    inference::Qwen35GatedDeltaState actual(heads, dimension);
+    inference::Qwen35GatedDeltaState expected(heads, dimension);
+    for (std::size_t i = 0; i < actual.values.size(); ++i) {
+        actual.values[i] = static_cast<float>(static_cast<int>(i % 37U) - 18) * 0.0007F;
+    }
+    expected.values = actual.values;
+
+    std::vector<float> q(vector_size), k(vector_size), v(vector_size);
+    for (std::size_t i = 0; i < vector_size; ++i) {
+        q[i] = static_cast<float>(static_cast<int>(i % 23U) - 11) * 0.012F;
+        k[i] = static_cast<float>(static_cast<int>(i % 19U) - 9) * 0.009F;
+        v[i] = static_cast<float>(static_cast<int>(i % 29U) - 14) * 0.015F;
+    }
+    const std::array<float, heads> gate{-0.08F, 0.04F};
+    const std::array<float, heads> beta{0.23F, 0.71F};
+    std::vector<float> actual_output(vector_size), expected_output(vector_size);
+
+    for (std::size_t step = 0; step < 4; ++step) {
+        scalar_gdn_reference(q, k, v, gate, beta, expected, expected_output);
+        inference::qwen35_gated_delta_step_f32(
+            q, k, v, gate, beta, actual, actual_output);
+        for (std::size_t i = 0; i < vector_size; ++i) {
+            near(actual_output[i], expected_output[i], 3e-5F,
+                 "wide GDN output matches scalar reference");
+        }
+        for (std::size_t i = 0; i < actual.values.size(); ++i) {
+            near(actual.values[i], expected.values[i], 3e-5F,
+                 "wide GDN state matches scalar reference");
+        }
+    }
+}
+
 void test_gdn_single_head_update_and_decay() {
     inference::Qwen35GatedDeltaState state(1, 2);
     const std::array<float, 2> q{1.0F, 0.0F}, k{1.0F, 0.0F}, v{2.0F, 3.0F};
@@ -74,4 +155,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_gdn_single_head_update_and_decay();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
