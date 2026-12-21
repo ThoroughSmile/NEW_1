@@ -374,7 +374,7 @@ void q4k_rows_q8k_batched(
 
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation =
-                    activations[token * blocks_per_row + block_index];
+                    activations[block_index * batch_size + token];
                 if (activation.scale == 0.0F) continue;
 
                 __m256i scaled_dot_lanes = _mm256_setzero_si256();
@@ -559,6 +559,10 @@ void ggml_q4_k_matmul_f32_avx2(
         return;
     }
 
+    // Store blocks in block-major, then token-major order. The projection
+    // consumes one weight block across all prompt tokens, so this makes its
+    // activation reads a forward stream instead of a stride of the full
+    // input width between adjacent tokens.
     std::vector<float> activation_column(columns);
     for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t feature = 0; feature < columns; ++feature) {
@@ -569,8 +573,9 @@ void ggml_q4_k_matmul_f32_avx2(
             activation_column[feature] = value;
         }
         const auto packed = quantize_q8k_activations(activation_column);
-        std::copy(packed.begin(), packed.end(),
-                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            activations[block * batch_size + token] = packed[block];
+        }
     }
 
     auto& pool = CpuThreadPool::instance();
