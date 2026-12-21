@@ -143,8 +143,7 @@ void process_request(
         throw std::length_error("Prompt plus requested completion exceeds the daemon context limit.");
     }
 
-    std::vector<float> logits;
-    for (const auto token : prompt_tokens) logits = context.forward_token(token);
+    std::vector<float> logits = context.forward_tokens(prompt_tokens);
 
     std::mt19937_64 random(seed);
     std::size_t generated = 0;

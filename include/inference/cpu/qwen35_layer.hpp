@@ -33,4 +33,14 @@ void qwen35_recurrent_block_step_f32(
     Qwen35RecurrentLayerState& state,
     std::span<float> output);
 
+
+void qwen35_recurrent_block_prefill_f32(
+    Qwen35WeightStore& weights,
+    const Qwen35Config& config,
+    std::size_t layer_index,
+    std::span<const float> hidden,
+    std::size_t batch_size,
+    Qwen35RecurrentLayerState& state,
+    std::span<float> output);
+
 } // namespace inference

@@ -88,6 +88,46 @@ void run_feed_forward(
     add_residual(residual, down, output);
 }
 
+
+void run_feed_forward_batch(
+    Qwen35WeightStore& weights,
+    std::size_t layer_index,
+    const Qwen35Config& config,
+    std::span<const float> residual,
+    std::size_t batch_size,
+    std::span<float> output) {
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
+    const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
+    if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
+        || ffn > std::numeric_limits<std::size_t>::max() / batch_size
+        || residual.size() != embedding * batch_size
+        || output.size() != embedding * batch_size) {
+        throw std::invalid_argument("Batched feed-forward spans have incompatible dimensions.");
+    }
+    const auto name = [&](const char* base, const char* suffix = nullptr) {
+        return tensor_name(layer_index, base, suffix);
+    };
+    const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
+    std::vector<float> normalized(embedding * batch_size);
+    std::vector<float> residual_column(embedding), normalized_column(embedding);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            residual_column[feature] = residual[feature * batch_size + token];
+        }
+        rms_norm_f32(residual_column, norm_weight, 1.0e-6F, normalized_column);
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            normalized[feature * batch_size + token] = normalized_column[feature];
+        }
+    }
+    std::vector<float> gate(ffn * batch_size), up(ffn * batch_size), activated(ffn * batch_size);
+    weights.linear(name("ffn_gate", "weight"), normalized, batch_size, gate);
+    weights.linear(name("ffn_up", "weight"), normalized, batch_size, up);
+    swiglu_f32(gate, up, activated);
+    std::vector<float> down(embedding * batch_size);
+    weights.linear(name("ffn_down", "weight"), activated, batch_size, down);
+    for (std::size_t i = 0; i < output.size(); ++i) output[i] = residual[i] + down[i];
+}
+
 } // namespace
 
 Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
@@ -268,6 +308,173 @@ void qwen35_full_attention_block_step_f32(
     add_residual(hidden, projected, after_attention);
     run_feed_forward(weights, layer_index, config, after_attention, output);
     state.position += 1U;
+}
+
+
+void qwen35_full_attention_block_prefill_f32(
+    Qwen35WeightStore& weights,
+    const Qwen35Config& config,
+    std::size_t layer_index,
+    std::span<const float> hidden,
+    std::size_t batch_size,
+    Qwen35FullAttentionLayerState& state,
+    std::span<float> output) {
+    if (layer_index >= config.block_count
+        || layer_index >= config.recurrent_layers.size()
+        || config.recurrent_layers[layer_index]) {
+        throw std::invalid_argument("Requested Qwen3.5 block is not a valid full-attention layer.");
+    }
+    if (config.embedding_length != 1024
+        || config.attention_head_count != 8
+        || config.attention_head_count_kv != 2
+        || config.attention_key_length != 256
+        || config.attention_value_length != 256
+        || config.rope_dimension_count != 64) {
+        throw std::invalid_argument("Qwen3.5 full-attention config is outside the supported 0.8B profile.");
+    }
+
+    constexpr std::size_t query_heads = 8;
+    constexpr std::size_t kv_heads = 2;
+    constexpr std::size_t head_dimension = 256;
+    constexpr std::size_t query_and_gate_size = query_heads * head_dimension * 2U;
+    constexpr std::size_t kv_size = kv_heads * head_dimension;
+    constexpr std::size_t qkv_size = query_and_gate_size + 2U * kv_size;
+    constexpr std::size_t embedding = 1024;
+
+    if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
+        || qkv_size > std::numeric_limits<std::size_t>::max() / batch_size
+        || hidden.size() != embedding * batch_size || output.size() != embedding * batch_size) {
+        throw std::invalid_argument("Qwen3.5 attention prefill spans have incompatible dimensions.");
+    }
+    if (state.max_context == 0 || state.position > state.max_context
+        || batch_size > state.max_context - state.position
+        || state.kv_heads != kv_heads || state.head_dimension != head_dimension) {
+        throw std::length_error("Qwen3.5 full-attention KV cache cannot fit the prefill batch.");
+    }
+    const auto expected_cache = checked_product(
+        checked_product(state.max_context, kv_heads, "KV cache"), head_dimension, "KV cache");
+    if (state.keys.size() != expected_cache || state.values.size() != expected_cache) {
+        throw std::invalid_argument("Qwen3.5 KV cache storage does not match its declared dimensions.");
+    }
+
+    const auto name = [&](const char* base, const char* suffix = nullptr) {
+        return tensor_name(layer_index, base, suffix);
+    };
+    const auto& norm_weight = weights.tensor(name("attn_norm", "weight")).values;
+    std::vector<float> normalized(embedding * batch_size);
+    std::vector<float> hidden_column(embedding), normalized_column(embedding);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            hidden_column[feature] = hidden[feature * batch_size + token];
+        }
+        rms_norm_f32(hidden_column, norm_weight, 1.0e-6F, normalized_column);
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            normalized[feature * batch_size + token] = normalized_column[feature];
+        }
+    }
+
+    std::vector<float> qkv_all(qkv_size * batch_size);
+    if (weights.has_tensor(name("attn_qkv", "weight"))) {
+        weights.linear(name("attn_qkv", "weight"), normalized, batch_size, qkv_all);
+    } else {
+        const auto query_gate_size = query_and_gate_size;
+        std::vector<float> query_gate_all(query_gate_size * batch_size);
+        std::vector<float> key_all(kv_size * batch_size), value_all(kv_size * batch_size);
+        weights.linear(name("attn_q", "weight"), normalized, batch_size, query_gate_all);
+        weights.linear(name("attn_k", "weight"), normalized, batch_size, key_all);
+        weights.linear(name("attn_v", "weight"), normalized, batch_size, value_all);
+        std::copy(query_gate_all.begin(), query_gate_all.end(), qkv_all.begin());
+        std::copy(key_all.begin(), key_all.end(),
+                  qkv_all.begin() + static_cast<std::ptrdiff_t>(query_gate_size * batch_size));
+        std::copy(value_all.begin(), value_all.end(),
+                  qkv_all.begin() + static_cast<std::ptrdiff_t>((query_gate_size + kv_size) * batch_size));
+    }
+
+    const auto& q_norm_weight = weights.tensor(name("attn_q_norm", "weight")).values;
+    const auto& k_norm_weight = weights.tensor(name("attn_k_norm", "weight")).values;
+    if (q_norm_weight.size() != head_dimension || k_norm_weight.size() != head_dimension) {
+        throw GGUFError("Qwen3.5 attention Q/K norm weights must match the head dimension.");
+    }
+
+    std::vector<float> qkv(qkv_size);
+    std::vector<float> queries(query_heads * head_dimension), gates(query_heads * head_dimension);
+    std::vector<float> keys(kv_size), values(kv_size);
+    std::vector<float> attended(query_heads * head_dimension);
+    std::vector<float> scores, probabilities;
+    std::vector<float> gated_all(query_heads * head_dimension * batch_size);
+    const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
+    constexpr std::size_t queries_per_kv_head = query_heads / kv_heads;
+
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < qkv_size; ++feature) {
+            qkv[feature] = qkv_all[feature * batch_size + token];
+        }
+        qwen35_split_query_gate_f32(
+            std::span<const float>(qkv).first(query_and_gate_size),
+            query_heads, head_dimension, queries, gates);
+        std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
+        std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
+
+        const auto position = state.position;
+        for (std::size_t head = 0; head < query_heads; ++head) {
+            auto query = std::span<float>(queries).subspan(head * head_dimension, head_dimension);
+            rms_norm_f32(query, q_norm_weight, 1.0e-6F, query);
+            apply_text_rope(query, static_cast<std::size_t>(config.rope_dimension_count),
+                            position, config.rope_frequency_base);
+        }
+        for (std::size_t head = 0; head < kv_heads; ++head) {
+            auto key = std::span<float>(keys).subspan(head * head_dimension, head_dimension);
+            rms_norm_f32(key, k_norm_weight, 1.0e-6F, key);
+            apply_text_rope(key, static_cast<std::size_t>(config.rope_dimension_count),
+                            position, config.rope_frequency_base);
+        }
+
+        const auto cache_base = position * kv_heads * head_dimension;
+        std::copy(keys.begin(), keys.end(),
+                  state.keys.begin() + static_cast<std::ptrdiff_t>(cache_base));
+        std::copy(values.begin(), values.end(),
+                  state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
+
+        std::fill(attended.begin(), attended.end(), 0.0F);
+        scores.resize(position + 1U);
+        probabilities.resize(position + 1U);
+        for (std::size_t head = 0; head < query_heads; ++head) {
+            const auto kv_head = head / queries_per_kv_head;
+            const auto query = std::span<const float>(queries)
+                .subspan(head * head_dimension, head_dimension);
+            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
+                const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
+                float score = 0.0F;
+                for (std::size_t d = 0; d < head_dimension; ++d) score += query[d] * key[d];
+                scores[key_position] = score * score_scale;
+            }
+            softmax_f32(scores, probabilities);
+            auto output_head = std::span<float>(attended)
+                .subspan(head * head_dimension, head_dimension);
+            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
+                const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
+                const float probability = probabilities[key_position];
+                for (std::size_t d = 0; d < head_dimension; ++d) {
+                    output_head[d] += probability * value[d];
+                }
+            }
+        }
+        sigmoid_f32(gates, gates);
+        for (std::size_t i = 0; i < gated_all.size() / batch_size; ++i) {
+            gated_all[i * batch_size + token] = attended[i] * gates[i];
+        }
+        state.position += 1U;
+    }
+
+    std::vector<float> projected(embedding * batch_size);
+    weights.linear(name("attn_output", "weight"), gated_all, batch_size, projected);
+    std::vector<float> after_attention(embedding * batch_size);
+    for (std::size_t i = 0; i < after_attention.size(); ++i) {
+        after_attention[i] = hidden[i] + projected[i];
+    }
+    run_feed_forward_batch(weights, layer_index, config, after_attention, batch_size, output);
 }
 
 } // namespace inference

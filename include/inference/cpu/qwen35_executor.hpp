@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace inference {
@@ -25,6 +26,11 @@ public:
     Qwen35ExecutionContext& operator=(Qwen35ExecutionContext&&) = delete;
 
     [[nodiscard]] std::vector<float> forward_token(std::uint32_t token_id);
+
+    // Processes a prompt as one batched projection pass while applying
+    // recurrent and causal-attention state updates in token order.
+    [[nodiscard]] std::vector<float> forward_tokens(std::span<const std::uint32_t> token_ids);
+
     void reset() noexcept;
 
     [[nodiscard]] std::size_t position() const noexcept { return position_; }

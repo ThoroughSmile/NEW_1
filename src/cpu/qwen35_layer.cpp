@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -73,6 +74,55 @@ void run_feed_forward(
     std::vector<float> down(static_cast<std::size_t>(config.embedding_length));
     weights.linear(down_name, activated, 1, down);
     add_residual(residual, down, output);
+}
+
+
+void run_feed_forward_batch(
+    Qwen35WeightStore& weights,
+    std::size_t layer_index,
+    const Qwen35Config& config,
+    std::span<const float> residual,
+    std::size_t batch_size,
+    std::span<float> output) {
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
+    const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
+    if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
+        || ffn > std::numeric_limits<std::size_t>::max() / batch_size
+        || residual.size() != embedding * batch_size
+        || output.size() != embedding * batch_size) {
+        throw std::invalid_argument("Batched feed-forward spans have incompatible dimensions.");
+    }
+
+    const auto norm_name = tensor_name(layer_index, "post_attention_norm", "weight");
+    const auto gate_name = tensor_name(layer_index, "ffn_gate", "weight");
+    const auto up_name = tensor_name(layer_index, "ffn_up", "weight");
+    const auto down_name = tensor_name(layer_index, "ffn_down", "weight");
+    const auto& norm_weight = weights.tensor(norm_name).values;
+
+    std::vector<float> normalized(embedding * batch_size);
+    std::vector<float> residual_column(embedding), normalized_column(embedding);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            residual_column[feature] = residual[feature * batch_size + token];
+        }
+        rms_norm_f32(residual_column, norm_weight, 1.0e-6F, normalized_column);
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            normalized[feature * batch_size + token] = normalized_column[feature];
+        }
+    }
+
+    std::vector<float> gate(ffn * batch_size);
+    std::vector<float> up(ffn * batch_size);
+    std::vector<float> activated(ffn * batch_size);
+    weights.linear(gate_name, normalized, batch_size, gate);
+    weights.linear(up_name, normalized, batch_size, up);
+    swiglu_f32(gate, up, activated);
+
+    std::vector<float> down(embedding * batch_size);
+    weights.linear(down_name, activated, batch_size, down);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        output[i] = residual[i] + down[i];
+    }
 }
 
 } // namespace
@@ -237,6 +287,157 @@ void qwen35_recurrent_block_step_f32(
     std::vector<float> after_attention(embedding);
     add_residual(hidden, projected, after_attention);
     run_feed_forward(weights, layer_index, config, after_attention, output);
+}
+
+
+void qwen35_recurrent_block_prefill_f32(
+    Qwen35WeightStore& weights,
+    const Qwen35Config& config,
+    std::size_t layer_index,
+    std::span<const float> hidden,
+    std::size_t batch_size,
+    Qwen35RecurrentLayerState& state,
+    std::span<float> output) {
+    require_layer_config(config, layer_index);
+    constexpr std::size_t qkv_size = 6144;
+    constexpr std::size_t gate_size = 2048;
+    constexpr std::size_t heads = 16;
+    constexpr std::size_t head_dimension = 128;
+    constexpr std::size_t beta_alpha_size = 32;
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
+
+    if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
+        || (qkv_size + gate_size) > std::numeric_limits<std::size_t>::max() / batch_size
+        || hidden.size() != embedding * batch_size
+        || output.size() != embedding * batch_size) {
+        throw std::invalid_argument("Qwen3.5 recurrent prefill spans have incompatible dimensions.");
+    }
+    if (state.delta.heads != heads || state.delta.dimension != head_dimension
+        || state.convolution.channels != qkv_size || state.convolution.kernel_size != 4) {
+        throw std::invalid_argument("Qwen3.5 recurrent prefill state has incompatible dimensions.");
+    }
+
+    const auto name = [&](const char* base, const char* suffix = nullptr) {
+        return tensor_name(layer_index, base, suffix);
+    };
+    const auto& attention_norm = weights.tensor(name("attn_norm", "weight")).values;
+    std::vector<float> normalized(embedding * batch_size);
+    std::vector<float> hidden_column(embedding), normalized_column(embedding);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            hidden_column[feature] = hidden[feature * batch_size + token];
+        }
+        rms_norm_f32(hidden_column, attention_norm, 1.0e-6F, normalized_column);
+        for (std::size_t feature = 0; feature < embedding; ++feature) {
+            normalized[feature * batch_size + token] = normalized_column[feature];
+        }
+    }
+
+    const auto fused_projection_name = name("attn_qkv_gate", "weight");
+    const auto qkv_projection_name = name("attn_qkv", "weight");
+    const auto z_projection_name = name("attn_gate", "weight");
+    std::vector<float> qkv_all(qkv_size * batch_size);
+    std::vector<float> z_all(gate_size * batch_size);
+    if (weights.has_tensor(fused_projection_name)) {
+        std::vector<float> fused((qkv_size + gate_size) * batch_size);
+        weights.linear(fused_projection_name, normalized, batch_size, fused);
+        std::copy_n(fused.begin(), qkv_size * batch_size, qkv_all.begin());
+        std::copy_n(fused.begin() + static_cast<std::ptrdiff_t>(qkv_size * batch_size),
+                    gate_size * batch_size, z_all.begin());
+    } else {
+        weights.linear(qkv_projection_name, normalized, batch_size, qkv_all);
+        weights.linear(z_projection_name, normalized, batch_size, z_all);
+    }
+
+    std::vector<float> beta_alpha_all(beta_alpha_size * batch_size);
+    const auto beta_alpha_name = name("ssm_beta_alpha", "weight");
+    if (weights.has_tensor(beta_alpha_name)) {
+        weights.linear(beta_alpha_name, normalized, batch_size, beta_alpha_all);
+    } else {
+        std::vector<float> beta_all(heads * batch_size);
+        std::vector<float> alpha_all(heads * batch_size);
+        weights.linear(name("ssm_beta", "weight"), normalized, batch_size, beta_all);
+        weights.linear(name("ssm_alpha", "weight"), normalized, batch_size, alpha_all);
+        std::copy(beta_all.begin(), beta_all.end(), beta_alpha_all.begin());
+        std::copy(alpha_all.begin(), alpha_all.end(),
+                  beta_alpha_all.begin() + static_cast<std::ptrdiff_t>(heads * batch_size));
+    }
+
+    const auto& convolution = weights.tensor(name("ssm_conv1d", "weight")).values;
+    const auto& dt_bias = weights.tensor(name("ssm_dt", "bias")).values;
+    const auto& a = weights.tensor(name("ssm_a")).values;
+    const auto& recurrent_norm = weights.tensor(name("ssm_norm", "weight")).values;
+    if (dt_bias.size() != heads || a.size() != heads
+        || recurrent_norm.size() != head_dimension) {
+        throw GGUFError("Qwen3.5 recurrent prefill state weights have incompatible dimensions.");
+    }
+
+    std::vector<float> qkv(qkv_size), z(gate_size), convolved(qkv_size);
+    std::vector<float> beta_alpha(beta_alpha_size);
+    std::vector<float> q(qkv_size / 3), k(qkv_size / 3), v(qkv_size / 3);
+    std::vector<float> beta(heads), gate(heads), recurrent_output(q.size());
+    std::vector<float> normalized_head(head_dimension), gated_head(head_dimension);
+    std::vector<float> gated_all(gate_size * batch_size);
+
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < qkv_size; ++feature) {
+            qkv[feature] = qkv_all[feature * batch_size + token];
+        }
+        for (std::size_t feature = 0; feature < gate_size; ++feature) {
+            z[feature] = z_all[feature * batch_size + token];
+        }
+        for (std::size_t feature = 0; feature < beta_alpha_size; ++feature) {
+            beta_alpha[feature] = beta_alpha_all[feature * batch_size + token];
+        }
+
+        qwen35_ssm_conv_step_f32(qkv, convolution, state.convolution, convolved);
+        silu_f32(convolved, convolved);
+        std::copy_n(convolved.begin(), q.size(), q.begin());
+        std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size()),
+                    k.size(), k.begin());
+        std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size() + k.size()),
+                    v.size(), v.begin());
+
+        for (std::size_t head = 0; head < heads; ++head) {
+            const auto offset = head * head_dimension;
+            l2_normalize_f32(
+                std::span<const float>(q).subspan(offset, head_dimension),
+                1.0e-6F,
+                std::span<float>(q).subspan(offset, head_dimension));
+            l2_normalize_f32(
+                std::span<const float>(k).subspan(offset, head_dimension),
+                1.0e-6F,
+                std::span<float>(k).subspan(offset, head_dimension));
+            beta[head] = 1.0F / (1.0F + std::exp(-beta_alpha[head]));
+            gate[head] = qwen35_ssm_decay_gate_f32(
+                beta_alpha[heads + head], dt_bias[head], a[head]);
+        }
+
+        qwen35_gated_delta_step_f32(
+            q, k, v, gate, beta, state.delta, recurrent_output);
+
+        for (std::size_t head = 0; head < heads; ++head) {
+            const auto offset = head * head_dimension;
+            const auto recurrent_head = std::span<const float>(recurrent_output)
+                .subspan(offset, head_dimension);
+            rms_norm_f32(recurrent_head, recurrent_norm, 1.0e-6F, normalized_head);
+            const auto z_head = std::span<const float>(z).subspan(offset, head_dimension);
+            silu_f32(z_head, gated_head);
+            for (std::size_t i = 0; i < head_dimension; ++i) {
+                gated_all[(offset + i) * batch_size + token] =
+                    normalized_head[i] * gated_head[i];
+            }
+        }
+    }
+
+    std::vector<float> projected(embedding * batch_size);
+    weights.linear(name("ssm_out", "weight"), gated_all, batch_size, projected);
+    std::vector<float> after_attention(embedding * batch_size);
+    for (std::size_t i = 0; i < after_attention.size(); ++i) {
+        after_attention[i] = hidden[i] + projected[i];
+    }
+    run_feed_forward_batch(
+        weights, layer_index, config, after_attention, batch_size, output);
 }
 
 } // namespace inference
