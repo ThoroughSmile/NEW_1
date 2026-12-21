@@ -128,6 +128,74 @@ inline float sigmoid_scalar(float value) noexcept {
 } // namespace
 
 
+
+void softmax_f32_avx2_fma(
+    std::span<const float> input,
+    float maximum,
+    std::span<float> output) {
+    if (input.size() != output.size() || !std::isfinite(maximum)) {
+        throw std::invalid_argument("Softmax AVX2 input/output or maximum is invalid.");
+    }
+    const __m256 max_vector = _mm256_set1_ps(maximum);
+    const __m256 negative_infinity = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    const __m256 zero = _mm256_setzero_ps();
+    __m256 sum0 = zero;
+    __m256 sum1 = zero;
+    __m256 sum2 = zero;
+    __m256 sum3 = zero;
+    std::size_t index = 0;
+    for (; index + 31U < input.size(); index += 32U) {
+        const __m256 x0 = _mm256_loadu_ps(input.data() + index);
+        const __m256 x1 = _mm256_loadu_ps(input.data() + index + 8U);
+        const __m256 x2 = _mm256_loadu_ps(input.data() + index + 16U);
+        const __m256 x3 = _mm256_loadu_ps(input.data() + index + 24U);
+        const __m256 e0 = _mm256_blendv_ps(
+            exp_approx_ps(_mm256_sub_ps(x0, max_vector)),
+            zero, _mm256_cmp_ps(x0, negative_infinity, _CMP_EQ_OQ));
+        const __m256 e1 = _mm256_blendv_ps(
+            exp_approx_ps(_mm256_sub_ps(x1, max_vector)),
+            zero, _mm256_cmp_ps(x1, negative_infinity, _CMP_EQ_OQ));
+        const __m256 e2 = _mm256_blendv_ps(
+            exp_approx_ps(_mm256_sub_ps(x2, max_vector)),
+            zero, _mm256_cmp_ps(x2, negative_infinity, _CMP_EQ_OQ));
+        const __m256 e3 = _mm256_blendv_ps(
+            exp_approx_ps(_mm256_sub_ps(x3, max_vector)),
+            zero, _mm256_cmp_ps(x3, negative_infinity, _CMP_EQ_OQ));
+        _mm256_storeu_ps(output.data() + index, e0);
+        _mm256_storeu_ps(output.data() + index + 8U, e1);
+        _mm256_storeu_ps(output.data() + index + 16U, e2);
+        _mm256_storeu_ps(output.data() + index + 24U, e3);
+        sum0 = _mm256_add_ps(sum0, e0);
+        sum1 = _mm256_add_ps(sum1, e1);
+        sum2 = _mm256_add_ps(sum2, e2);
+        sum3 = _mm256_add_ps(sum3, e3);
+    }
+
+    const __m256 combined = _mm256_add_ps(
+        _mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    double sum = static_cast<double>(horizontal_sum_ps(combined));
+    for (; index < input.size(); ++index) {
+        const float value = input[index] == -std::numeric_limits<float>::infinity()
+            ? 0.0F : std::exp(input[index] - maximum);
+        output[index] = value;
+        sum += value;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        throw std::runtime_error("SIMD softmax encountered an invalid exponential sum.");
+    }
+
+    const float inverse_sum = static_cast<float>(1.0 / sum);
+    const __m256 inverse_vector = _mm256_set1_ps(inverse_sum);
+    index = 0;
+    for (; index + 7U < output.size(); index += 8U) {
+        const __m256 values = _mm256_loadu_ps(output.data() + index);
+        _mm256_storeu_ps(output.data() + index, _mm256_mul_ps(values, inverse_vector));
+    }
+    for (; index < output.size(); ++index) {
+        output[index] *= inverse_sum;
+    }
+}
+
 void rms_norm_f32_avx2_fma(
     std::span<const float> input,
     std::span<const float> weight,
