@@ -288,11 +288,13 @@ void q4k_rows_q8k_batched(
     constexpr std::size_t block_bytes = 144U;
     const auto weight_row_bytes = *ggml_storage_size_bytes(12, columns);
     const auto blocks_per_row = columns / block_elements;
-    std::vector<float> totals(batch_size);
+    std::vector<std::array<float, 8>> dot_accumulators(batch_size);
+    std::vector<float> minimum_accumulators(batch_size);
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
-        std::fill(totals.begin(), totals.end(), 0.0F);
+        for (auto& lanes : dot_accumulators) lanes.fill(0.0F);
+        std::fill(minimum_accumulators.begin(), minimum_accumulators.end(), 0.0F);
 
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
             const auto packed = row_data.subspan(block_index * block_bytes, block_bytes);
@@ -332,16 +334,21 @@ void q4k_rows_q8k_batched(
                         group_minimums[group_index] * activation_sum;
                 }
 
-                const int scaled_dot = horizontal_sum_i32_8(scaled_dot_lanes);
-                const float block_result =
-                    d * static_cast<float>(scaled_dot)
-                    - dmin * static_cast<float>(minimum_correction);
-                totals[token] += activation.scale * block_result;
+                const __m256 scaled_dot = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(scaled_dot_lanes),
+                    _mm256_set1_ps(activation.scale * d));
+                __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
+                accumulated = _mm256_add_ps(accumulated, scaled_dot);
+                _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
+                minimum_accumulators[token] +=
+                    activation.scale * dmin * static_cast<float>(minimum_correction);
             }
         }
 
         for (std::size_t token = 0; token < batch_size; ++token) {
-            output[row * batch_size + token] = totals[token];
+            const __m256 lanes = _mm256_loadu_ps(dot_accumulators[token].data());
+            output[row * batch_size + token] =
+                horizontal_sum_8(lanes) - minimum_accumulators[token];
         }
     }
 }
@@ -414,6 +421,15 @@ void q4k_rows_q8k_single(
         }
         output[row] = total;
     }
+}
+
+
+inline float horizontal_sum_8(__m256 values) noexcept {
+    __m128 sum = _mm_add_ps(
+        _mm256_castps256_ps128(values), _mm256_extractf128_ps(values, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
+    return _mm_cvtss_f32(sum);
 }
 
 
