@@ -4,6 +4,10 @@ on:
   push:
     branches: [main, perf/top-k-sampling]
 
+concurrency:
+  group: cpu-inference-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -21,7 +25,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Restore model and llama.cpp benchmark cache
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: |
@@ -35,7 +39,7 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Download and verify Qwen3.5 0.8B Q4_K_M
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           if [ ! -s Qwen3.5-0.8B-Q4_K_M.gguf ]; then
@@ -59,7 +63,7 @@ jobs:
           print(f"Verified model bytes={model.stat().st_size}, sha256={actual}")
           PY
       - name: Real Qwen3.5 model timing and per-kernel profiling
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -68,7 +72,7 @@ jobs:
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_engine.log
           fi
       - name: Build and benchmark pinned llama.cpp AVX2 baseline
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           python - <<'PY'
@@ -92,7 +96,7 @@ jobs:
             --repetitions 5 \
             "${REUSE_ARGS[@]}"
       - name: Long-context Qwen3.5 generation benchmark
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -116,7 +120,7 @@ jobs:
           echo "LONG_CONTEXT_PROMPT_TOKENS=$PROMPT_TOKENS"
           printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
       - name: Matched long-context llama.cpp benchmark
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
