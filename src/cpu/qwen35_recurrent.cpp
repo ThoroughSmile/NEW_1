@@ -127,14 +127,16 @@ void qwen35_gated_delta_step_f32(
         float* out_head = output.data() + head * state.dimension;
 
         // The reference stores S transposed so each output column is contiguous:
-        // matrix[column * D + row] == S[row][column].
-        for (float& value : std::span<float>(matrix, matrix_size)) value *= decay;
-
+        // matrix[column * D + row] == S[row][column]. Apply decay during the
+        // prediction read, then fuse decay with the in-place rank-one update.
+        // This preserves the per-element arithmetic while avoiding a separate
+        // full-matrix scale read/write pass.
         for (std::size_t column = 0; column < state.dimension; ++column) {
             const float* state_column = matrix + column * state.dimension;
             float predicted = 0.0F;
             for (std::size_t row = 0; row < state.dimension; ++row) {
-                predicted += state_column[row] * k_head[row];
+                const float decayed = state_column[row] * decay;
+                predicted += decayed * k_head[row];
             }
             delta[column] = (v_head[column] - predicted) * beta[head];
         }
@@ -143,7 +145,9 @@ void qwen35_gated_delta_step_f32(
             float* state_column = matrix + column * state.dimension;
             const float amount = delta[column];
             for (std::size_t row = 0; row < state.dimension; ++row) {
-                state_column[row] += k_head[row] * amount;
+                const float decayed = state_column[row] * decay;
+                const float update = k_head[row] * amount;
+                state_column[row] = decayed + update;
             }
         }
 
