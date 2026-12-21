@@ -27,8 +27,11 @@ The AVX2 Q4_K and Q5_K dot products now use separate accumulators for
 alternating 64-value chunks, reducing the dependency depth of each partial
 sum. Q8_0 processes its four 8-value groups independently before combining
 the partial vectors. Q6_K similarly keeps one accumulator per quantized
-substream. These are arithmetic-order changes only; each kernel is checked
-against the reference dequantizer.
+substream. Its AVX2 dot product also combines the two adjacent 8-value
+fragments that share a 16-value scale before applying that scale, reducing
+vector multiplications in the inner loop. The operation order changes, but the
+packed quantized values do not; the Q6_K direct-projection test compares the
+result with the reference dequantizer.
 
 ## Per-projection profiling
 
@@ -58,6 +61,12 @@ It performs one warmup generation, then five identical greedy generations and
 reports median prefill and decode times plus their observed min/max values.
 Decode timing includes greedy logit selection and model forward passes, but
 excludes token-to-text conversion and console output.
+
+The first per-projection profile identified Q6_K and Q4_K as the largest
+decode costs. The tied Q6_K `token_embd.weight` output projection was the
+single most expensive projection. The grouped-scale Q6_K change reduced that
+projection's measured time on the Linux runner; Windows measurements varied
+with the hosted CPU allocation, so no fixed cross-platform speedup is claimed.
 
 Hosted GitHub Actions runners have four logical processors in these runs.
 Measurements vary between separate hosted jobs, so comparisons should use
