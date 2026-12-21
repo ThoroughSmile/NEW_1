@@ -386,6 +386,74 @@ inference::GGUFLoadedModel make_q5k_model() {
     return model;
 }
 
+void test_q5k_parallel_q8_activation_integer_dot_matches_reference() {
+    constexpr std::size_t rows = 1024U;
+    constexpr std::size_t columns = 4096U;
+    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t blocks_per_row = columns / 256U;
+    constexpr std::size_t row_bytes = blocks_per_row * 176U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q5.parallel.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 13;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * row_bytes;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            append_q5k_row(
+                model.tensor_storage,
+                static_cast<std::uint8_t>((row * 11U + block * 17U + 5U) & 0xffU));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns * batch_size);
+    std::uint32_t random = 0x16180339U;
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            random = random * 1664525U + 1013904223U;
+            const auto signed_value =
+                static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+            input[feature * batch_size + token] =
+                static_cast<float>(signed_value) / 32768.0F;
+        }
+    }
+
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q5.parallel.weight", input, batch_size, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            13U, payload.subspan(row * row_bytes, row_bytes), decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product =
+                    decoded[feature] * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+            require(std::abs(output[row * batch_size + token] - expected) <= allowed_error,
+                    "parallel multi-block Q5_K Q8_K integer dot matches decoded reference within quantization error");
+        }
+    }
+    require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
+            "parallel Q5_K integer-dot projection keeps the quantized weights compressed");
+}
+
 void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
     const auto model = make_q5k_model();
     inference::Qwen35WeightStore weights(model);
@@ -407,8 +475,13 @@ void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
             .subspan(row * 176U, 176U);
         inference::dequantize_ggml_to_f32(13, row_payload, decoded);
         for (std::size_t i = 0; i < 256; ++i) expected[row] += decoded[i] * input[i];
-        require(std::abs(output[row] - expected[row]) < 2e-3F,
-                "Q5_K AVX2/direct matrix-vector projection matches reference decoder");
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t i = 0; i < 256; ++i) {
+            absolute_dot_bound += std::abs(decoded[i] * input[i]);
+        }
+        require(std::abs(output[row] - expected[row])
+                    <= 0.012F * absolute_dot_bound + 0.01F,
+                "Q5_K Q8_K integer-dot projection stays within quantization error");
         require(std::abs(scalar_output[row] - expected[row]) < 2e-3F,
                 "portable scalar Q5_K matrix-vector projection matches reference decoder");
     }
@@ -426,9 +499,17 @@ void test_q5k_direct_matvec_matches_decoder_and_stays_quantized() {
     std::vector<float> batched_output(2 * 2);
     weights.linear("test.q5.weight", batched_input, 2, batched_output);
     for (std::size_t row = 0; row < 2; ++row) {
-        require(std::abs(batched_output[row * 2] - expected[row]) < 2e-3F
-                    && std::abs(batched_output[row * 2 + 1] - expected_half[row]) < 2e-3F,
-                "Q5_K tiled batched projection matches scalar reference");
+        float absolute_dot_bound = 0.0F;
+        float absolute_half_dot_bound = 0.0F;
+        for (std::size_t i = 0; i < 256; ++i) {
+            absolute_dot_bound += std::abs(decoded[i] * input[i]);
+            absolute_half_dot_bound += std::abs(decoded[i] * half_input[i]);
+        }
+        require(std::abs(batched_output[row * 2] - expected[row])
+                    <= 0.012F * absolute_dot_bound + 0.01F
+                    && std::abs(batched_output[row * 2 + 1] - expected_half[row])
+                    <= 0.012F * absolute_half_dot_bound + 0.01F,
+                "Q5_K batched Q8_K integer-dot projection matches the scalar reference within quantization error");
     }
     require(weights.cached_tensor_count() == 0 && weights.decoded_bytes() == 0,
             "Q5_K projection does not materialize a full FP32 tensor");
@@ -855,6 +936,7 @@ int main() {
     try {
         test_q8_0_parallel_q8_activation_integer_dot_matches_reference();
         test_q8_0_direct_matvec_matches_decoder_and_stays_quantized();
+        test_q5k_parallel_q8_activation_integer_dot_matches_reference();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
         test_q6k_batched_q8_activation_projection_matches_reference();
