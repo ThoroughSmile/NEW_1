@@ -904,6 +904,42 @@ void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
 }
 
 
+void test_q4k_large_prefill_uses_bounded_f32_gemm() {
+    const auto model = make_q4k_model();
+    constexpr std::size_t batch_size = 16U;
+    std::vector<float> input(256U * batch_size);
+    for (std::size_t feature = 0; feature < 256U; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            input[feature * batch_size + token] =
+                0.25F * static_cast<float>(token + 1U);
+        }
+    }
+
+    std::vector<float> output(2U * batch_size);
+    inference::Qwen35WeightStore cached_weights(model);
+    cached_weights.linear("test.q4.weight", input, batch_size, output);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        const float scale = 0.25F * static_cast<float>(token + 1U);
+        require(std::abs(output[token] - 384.0F * scale) < 1e-3F
+                    && std::abs(output[batch_size + token] - 896.0F * scale) < 1e-3F,
+                "Q4_K large-batch F32 GEMM matches the decoded quantized-weight result");
+    }
+    require(cached_weights.cached_tensor_count() == 1
+                && cached_weights.decoded_bytes() == 512U * sizeof(float),
+            "Q4_K large-batch prefill caches the decoded tensor within the weight budget");
+
+    inference::Qwen35WeightStore limited_weights(model, 8U);
+    std::vector<float> limited_output(2U * batch_size);
+    limited_weights.linear("test.q4.weight", input, batch_size, limited_output);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        require(std::abs(limited_output[token] - output[token]) < 1e-3F
+                    && std::abs(limited_output[batch_size + token] - output[batch_size + token]) < 1e-3F,
+                "Q4_K large-batch quantized fallback matches F32 GEMM when cache budget is exhausted");
+    }
+    require(limited_weights.cached_tensor_count() == 0 && limited_weights.decoded_bytes() == 0,
+            "Q4_K large-batch fallback respects the decoded weight memory limit");
+}
+
 void test_q5k_q6k_projections_use_bounded_scratch() {
     for (const std::uint32_t type : {13U, 14U}) {
         inference::GGUFLoadedModel model;
@@ -1013,6 +1049,7 @@ int main() {
         test_q4k_parallel_q8_activation_integer_dot_matches_reference();
         test_q4k_direct_matvec_matches_decoder_with_minimums();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
+        test_q4k_large_prefill_uses_bounded_f32_gemm();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();
