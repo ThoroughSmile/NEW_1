@@ -98,27 +98,24 @@ jobs:
           cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
           cmake -S q8-tile-source -B q8-tile-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
           cmake --build q8-tile-build --config Release --parallel 4 --target inference_generate
-      - name: Benchmark previous-best and Q8-tile revisions
+      - name: Benchmark previous-best and Q8-tile revisions on short context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_best.log
           ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1 9 2>&1 | tee short_context_q8_tile.log
-          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_best.log
-          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_q8_tile.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
               text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              found = re.findall(r"^PROMPT_TOKEN_IDS=(\\d+(?:,\\d+)*)$", text, flags=re.MULTILINE)
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
               if not found:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
-          for context in ("short_context", "long_context"):
-              expected = ids(f"{context}_engine.log")
-              if ids(f"{context}_best.log") != expected or ids(f"{context}_q8_tile.log") != expected:
-                  raise SystemExit(f"{context} prompt tokens differ across revisions")
-              print(f"{context.upper()}_PROMPT_TOKEN_IDS_MATCH=1")
+          expected = ids("short_context_engine.log")
+          if ids("short_context_best.log") != expected or ids("short_context_q8_tile.log") != expected:
+              raise SystemExit("Short-prompt token IDs differ across revisions")
+          print("SHORT_PROMPT_TOKEN_IDS_MATCH=1")
           PY
       - name: Build and benchmark pinned llama.cpp AVX2 baseline
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
@@ -168,6 +165,25 @@ jobs:
           )
           echo "LONG_CONTEXT_PROMPT_TOKENS=$PROMPT_TOKENS"
           printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
+      - name: Benchmark previous-best and Q8-tile revisions on long context
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_best.log
+          ./q8-tile-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | tee long_context_q8_tile.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+          expected = ids("long_context_engine.log")
+          if ids("long_context_best.log") != expected or ids("long_context_q8_tile.log") != expected:
+              raise SystemExit("Long-prompt token IDs differ across revisions")
+          print("LONG_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
       - name: Matched long-context llama.cpp benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
