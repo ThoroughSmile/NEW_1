@@ -99,6 +99,12 @@ The portable scalar implementation remains the fallback. A repeated
 two-head, 128-dimensional reference test compares both outputs and updated
 state against an independent scalar implementation.
 
+Gated DeltaNet state objects also retain their per-token delta and decay
+scratch buffers, avoiding two heap allocations for each recurrent update.
+Decay factors are validated and populated before runtime dispatch, so both
+the AVX2 implementation and portable scalar fallback use the same validated
+scratch values.
+
 
 The first full-model run with the AVX2 recurrent-state path completed on
 both Linux and Windows with all native tests passing and deterministic greedy
