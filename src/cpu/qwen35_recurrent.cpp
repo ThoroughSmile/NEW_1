@@ -57,7 +57,8 @@ Qwen35GatedDeltaState::Qwen35GatedDeltaState(
       values(checked_product(checked_product(head_count, head_dimension, "GDN state"),
                              head_dimension, "GDN state"), 0.0F),
       delta_scratch(head_dimension, 0.0F),
-      decay_scratch(head_count, 0.0F) {
+      decay_scratch(head_count, 0.0F),
+      scaled_key_scratch(head_dimension, 0.0F) {
     if (heads == 0 || dimension == 0) {
         throw std::invalid_argument("GDN state dimensions must be non-zero.");
     }
