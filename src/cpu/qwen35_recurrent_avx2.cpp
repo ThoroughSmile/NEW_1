@@ -36,16 +36,16 @@ float scaled_dot_product_avx2(
         const __m256 l1 = _mm256_mul_ps(_mm256_loadu_ps(left + index + 8U), factor);
         const __m256 l2 = _mm256_mul_ps(_mm256_loadu_ps(left + index + 16U), factor);
         const __m256 l3 = _mm256_mul_ps(_mm256_loadu_ps(left + index + 24U), factor);
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(l0, _mm256_loadu_ps(right + index)));
-        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(l1, _mm256_loadu_ps(right + index + 8U)));
-        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(l2, _mm256_loadu_ps(right + index + 16U)));
-        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(l3, _mm256_loadu_ps(right + index + 24U)));
+        sum0 = _mm256_fmadd_ps(l0, _mm256_loadu_ps(right + index), sum0);
+        sum1 = _mm256_fmadd_ps(l1, _mm256_loadu_ps(right + index + 8U), sum1);
+        sum2 = _mm256_fmadd_ps(l2, _mm256_loadu_ps(right + index + 16U), sum2);
+        sum3 = _mm256_fmadd_ps(l3, _mm256_loadu_ps(right + index + 24U), sum3);
     }
     for (; index + 7U < count; index += 8U) {
         const __m256 left_scaled = _mm256_mul_ps(
             _mm256_loadu_ps(left + index), factor);
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(
-            left_scaled, _mm256_loadu_ps(right + index)));
+        sum0 = _mm256_fmadd_ps(
+            left_scaled, _mm256_loadu_ps(right + index), sum0);
     }
 
     const __m256 total = _mm256_add_ps(
@@ -68,23 +68,23 @@ float dot_product_avx2(
     std::size_t index = 0;
 
     for (; index + 31U < count; index += 32U) {
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(
+        sum0 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index),
-            _mm256_loadu_ps(right + index)));
-        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index), sum0);
+        sum1 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 8U),
-            _mm256_loadu_ps(right + index + 8U)));
-        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index + 8U), sum1);
+        sum2 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 16U),
-            _mm256_loadu_ps(right + index + 16U)));
-        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index + 16U), sum2);
+        sum3 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 24U),
-            _mm256_loadu_ps(right + index + 24U)));
+            _mm256_loadu_ps(right + index + 24U), sum3);
     }
     for (; index + 7U < count; index += 8U) {
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(
+        sum0 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index),
-            _mm256_loadu_ps(right + index)));
+            _mm256_loadu_ps(right + index), sum0);
     }
 
     const __m256 total = _mm256_add_ps(
@@ -110,8 +110,8 @@ void update_state_column(
         const __m256 state = _mm256_loadu_ps(state_column + index);
         const __m256 key_values = _mm256_loadu_ps(key + index);
         const __m256 decayed = _mm256_mul_ps(state, decay_factor);
-        const __m256 update = _mm256_mul_ps(key_values, update_factor);
-        _mm256_storeu_ps(state_column + index, _mm256_add_ps(decayed, update));
+        const __m256 updated = _mm256_fmadd_ps(key_values, update_factor, decayed);
+        _mm256_storeu_ps(state_column + index, updated);
     }
     for (; index < count; ++index) {
         const float decayed = state_column[index] * decay;
@@ -187,7 +187,7 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
             const float* tap_weights = kernel_weights.data() + tap * channels + channel;
             const __m256 x = _mm256_loadu_ps(activation);
             const __m256 weights = _mm256_loadu_ps(tap_weights);
-            sum = _mm256_add_ps(sum, _mm256_mul_ps(x, weights));
+            sum = _mm256_fmadd_ps(x, weights, sum);
         }
         _mm256_storeu_ps(output.data() + channel, sum);
     }
