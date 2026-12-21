@@ -58,6 +58,52 @@ void test_simd_activation_accuracy_and_tails() {
     }
 }
 
+
+void test_simd_normalization_accuracy_and_tails() {
+    constexpr std::size_t count = 1031;
+    std::array<float, count> input{};
+    std::array<float, count> weight{};
+    std::array<float, count> rms_output{};
+    std::array<float, count> l2_output{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const int value = static_cast<int>((i * 37U) % 211U) - 105;
+        input[i] = static_cast<float>(value) / 91.0F;
+        weight[i] = 0.25F + static_cast<float>((i * 19U) % 101U) / 113.0F;
+    }
+
+    double rms_squares = 0.0;
+    double l2_squares = 0.0;
+    for (float value : input) {
+        rms_squares += static_cast<double>(value) * value;
+        l2_squares += static_cast<double>(value) * value;
+    }
+    const double rms_mean = rms_squares / static_cast<double>(count);
+    const float rms_scale = static_cast<float>(1.0 / std::sqrt(rms_mean + 1.0e-6));
+    const float l2_scale = static_cast<float>(1.0 / std::sqrt(l2_squares + 1.0e-12));
+
+    inference::rms_norm_f32(input, weight, 1.0e-6F, rms_output);
+    inference::l2_normalize_f32(input, 1.0e-12F, l2_output);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float expected_rms = input[i] * rms_scale * weight[i];
+        const float expected_l2 = input[i] * l2_scale;
+        near(rms_output[i], expected_rms, 2.0e-5F,
+             "SIMD RMSNorm agrees with the double-precision scalar reference");
+        near(l2_output[i], expected_l2, 2.0e-5F,
+             "SIMD L2 normalization agrees with the double-precision scalar reference");
+    }
+
+    auto in_place_rms = input;
+    inference::rms_norm_f32(in_place_rms, weight, 1.0e-6F, in_place_rms);
+    auto in_place_l2 = input;
+    inference::l2_normalize_f32(in_place_l2, 1.0e-12F, in_place_l2);
+    for (std::size_t i = 0; i < count; ++i) {
+        near(in_place_rms[i], rms_output[i], 2.0e-5F,
+             "SIMD RMSNorm supports in-place operation");
+        near(in_place_l2[i], l2_output[i], 2.0e-5F,
+             "SIMD L2 normalization supports in-place operation");
+    }
+}
+
 void test_softmax(){std::array<float,3>x{1000,1001,999},y{};inference::softmax_f32(x,y);float d=1+std::exp(-1.F)+std::exp(-2.F);near(y[0],std::exp(-1.F)/d,1e-6F,"softmax 0");near(y[1],1/d,1e-6F,"softmax 1");std::array<float,3>masked{-INFINITY,-INFINITY,-INFINITY};inference::softmax_f32(masked,y);require(y==std::array<float,3>{0,0,0},"all masked row");}
 void test_invalid(){bool fail=false;try{std::array<float,2>x{1,2};std::array<float,1>w{1};std::array<float,2>y{};inference::rms_norm_f32(x,w,1e-6F,y);}catch(const std::invalid_argument&){fail=true;}require(fail,"shape mismatch");}
 void test_norm_validation_preserves_output() {
@@ -94,4 +140,4 @@ void test_l2_validation_preserves_output() {
             "L2 normalization validates input before writing output");
 }
 }
-int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_softmax();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
