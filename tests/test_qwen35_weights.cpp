@@ -775,9 +775,16 @@ void test_q4k_direct_matvec_matches_decoder_with_minimums() {
         for (std::size_t i = 0; i < input.size(); ++i) {
             absolute_dot_bound += std::abs(decoded[i] * input[i]);
         }
-        require(std::abs(output[row] - expected)
-                    <= 0.012F * absolute_dot_bound + 0.01F,
-                "Q4_K Q8_K integer-dot projection stays within quantization error with nonzero minima");
+        const float actual_error = std::abs(output[row] - expected);
+        const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+        if (actual_error > allowed_error) {
+            throw std::runtime_error(
+                "Q4_K Q8_K integer-dot mismatch row=" + std::to_string(row)
+                + " actual=" + std::to_string(output[row])
+                + " expected=" + std::to_string(expected)
+                + " error=" + std::to_string(actual_error)
+                + " allowed=" + std::to_string(allowed_error));
+        }
         require(std::abs(scalar_output[row] - expected) < 2e-2F,
                 "Q4_K portable scalar matrix-vector projection matches decoder with nonzero minima");
     }
