@@ -49,36 +49,45 @@ std::uint32_t sample_logits_f32(
         return best_token;
     }
 
-    std::vector<std::pair<float, std::uint32_t>> candidates;
-    candidates.reserve(logits.size());
-    for (std::size_t i = 0; i < logits.size(); ++i) {
-        if (std::isnan(logits[i]) || logits[i] == std::numeric_limits<float>::infinity()) {
-            throw std::invalid_argument("Logit vector contains NaN or positive infinity.");
-        }
-        if (logits[i] != -std::numeric_limits<float>::infinity()) {
-            if (i > std::numeric_limits<std::uint32_t>::max()) {
-                throw std::invalid_argument("Vocabulary index exceeds the supported token ID range.");
-            }
-            candidates.emplace_back(logits[i], static_cast<std::uint32_t>(i));
-        }
-    }
-    if (candidates.empty()) throw std::invalid_argument("All logits are negative infinity.");
-
     const auto descending = [](const auto& left, const auto& right) {
         if (left.first != right.first) return left.first > right.first;
         return left.second < right.second;
     };
-    if (config.top_k != 0 && candidates.size() > config.top_k) {
-        // The chat server commonly asks for a small top-k (for example, 40)
-        // from a vocabulary with hundreds of thousands of tokens. Select and
-        // sort only the retained prefix instead of sorting the whole vocabulary.
-        const auto middle = candidates.begin()
-            + static_cast<std::ptrdiff_t>(config.top_k);
-        std::partial_sort(candidates.begin(), middle, candidates.end(), descending);
-        candidates.resize(config.top_k);
-    } else {
-        std::sort(candidates.begin(), candidates.end(), descending);
+
+    const bool bounded_top_k = config.top_k != 0 && config.top_k < logits.size();
+    std::vector<std::pair<float, std::uint32_t>> candidates;
+    candidates.reserve(bounded_top_k ? config.top_k : logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        const float value = logits[i];
+        if (std::isnan(value) || value == std::numeric_limits<float>::infinity()) {
+            throw std::invalid_argument("Logit vector contains NaN or positive infinity.");
+        }
+        if (value == -std::numeric_limits<float>::infinity()) continue;
+        if (i > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("Vocabulary index exceeds the supported token ID range.");
+        }
+
+        const std::pair<float, std::uint32_t> candidate{
+            value, static_cast<std::uint32_t>(i)};
+        if (!bounded_top_k) {
+            candidates.push_back(candidate);
+        } else if (candidates.size() < config.top_k) {
+            candidates.push_back(candidate);
+            // With this ordering, the heap root is the worst retained
+            // candidate, making it cheap to reject lower-ranked vocabulary
+            // entries as they are scanned.
+            std::push_heap(candidates.begin(), candidates.end(), descending);
+        } else if (descending(candidate, candidates.front())) {
+            std::pop_heap(candidates.begin(), candidates.end(), descending);
+            candidates.back() = candidate;
+            std::push_heap(candidates.begin(), candidates.end(), descending);
+        }
     }
+    if (candidates.empty()) throw std::invalid_argument("All logits are negative infinity.");
+
+    // At most top_k entries remain for the common sampled chat path. The
+    // unbounded top-p path still sorts all finite candidates as required.
+    std::sort(candidates.begin(), candidates.end(), descending);
 
     const double maximum = static_cast<double>(candidates.front().first);
     std::vector<double> probabilities;
