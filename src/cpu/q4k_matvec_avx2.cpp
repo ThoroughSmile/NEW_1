@@ -216,8 +216,8 @@ std::vector<QuantizedQ8KActivationBlock> quantize_q8k_activations(
 inline int horizontal_sum_i32_8(__m256i values) noexcept {
     __m128i sum = _mm_add_epi32(
         _mm256_castsi256_si128(values), _mm256_extracti128_si256(values, 1));
-    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2)));
-    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    sum = _mm_hadd_epi32(sum, sum);
+    sum = _mm_hadd_epi32(sum, sum);
     return _mm_cvtsi128_si32(sum);
 }
 
