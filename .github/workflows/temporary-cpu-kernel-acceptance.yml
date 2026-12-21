@@ -65,3 +65,20 @@ jobs:
           else
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
           fi
+      - name: Real HTTP daemon and sampled-generation acceptance
+        if: contains(github.event.head_commit.message, '[fullmodel]')
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python tools/validate_real_model.py \
+              --server-script tools/inference_server.py \
+              --daemon-executable build/Release/inference_daemon.exe \
+              --model-path Qwen3.5-0.8B-Q4_K_M.gguf \
+              --context-length 4096
+          else
+            python tools/validate_real_model.py \
+              --server-script tools/inference_server.py \
+              --daemon-executable build/inference_daemon \
+              --model-path Qwen3.5-0.8B-Q4_K_M.gguf \
+              --context-length 4096
+          fi
