@@ -14,6 +14,8 @@ struct Qwen35GatedDeltaState {
     // Reused per-token scratch, sized once with the recurrent state.
     std::vector<float> delta_scratch;
     std::vector<float> decay_scratch;
+    // Per-head reusable workspace for the Gated DeltaNet decayed key vector.
+    std::vector<float> scaled_key_scratch;
 
     Qwen35GatedDeltaState(std::size_t head_count, std::size_t head_dimension);
     void reset() noexcept;
@@ -35,6 +37,10 @@ struct Qwen35ConvState {
     std::size_t kernel_size{0};
     // Chronological history: [kernel_size - 1, channels].
     std::vector<float> values;
+    // Immutable channel-major GGUF kernel weights are transposed once into
+    // tap-major order for contiguous AVX2 loads.
+    std::vector<float> packed_kernel_weights;
+    bool kernel_weights_cached{false};
 
     Qwen35ConvState(std::size_t channel_count, std::size_t kernel);
     void reset() noexcept;

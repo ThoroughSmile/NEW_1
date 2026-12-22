@@ -178,11 +178,23 @@ void test_wide_ssm_convolution_matches_scalar_reference() {
         inference::qwen35_ssm_conv_step_f32(input, weights, actual, actual_output);
         for (std::size_t channel = 0; channel < channels; ++channel) {
             near(actual_output[channel], expected_output[channel], 2e-6F,
-                 "wide SSM convolution output matches scalar reference");
+                 "wide SSM convolution output matches scalar reference at step="
+                     + std::to_string(step) + " channel=" + std::to_string(channel));
         }
         for (std::size_t i = 0; i < actual.values.size(); ++i) {
             near(actual.values[i], expected.values[i], 0.0F,
                  "wide SSM convolution history matches scalar reference");
+        }
+        require(actual.kernel_weights_cached,
+                "AVX2 SSM convolution caches its transformed kernel weights once");
+        require(actual.packed_kernel_weights.size() == weights.size(),
+                "AVX2 SSM convolution stores one tap-major copy of its kernel");
+        for (std::size_t tap = 0; tap < kernel_size; ++tap) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                near(actual.packed_kernel_weights[tap * channels + channel],
+                     weights[channel * kernel_size + tap], 0.0F,
+                     "cached SSM convolution tap-major kernel matches GGUF weight order");
+            }
         }
     }
 }

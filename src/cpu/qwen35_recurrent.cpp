@@ -57,7 +57,8 @@ Qwen35GatedDeltaState::Qwen35GatedDeltaState(
       values(checked_product(checked_product(head_count, head_dimension, "GDN state"),
                              head_dimension, "GDN state"), 0.0F),
       delta_scratch(head_dimension, 0.0F),
-      decay_scratch(head_count, 0.0F) {
+      decay_scratch(head_count, 0.0F),
+      scaled_key_scratch(head_dimension, 0.0F) {
     if (heads == 0 || dimension == 0) {
         throw std::invalid_argument("GDN state dimensions must be non-zero.");
     }
@@ -108,6 +109,7 @@ void qwen35_gated_delta_step_f32(
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
         && state.dimension >= 8U && state.dimension % 8U == 0U) {
         qwen35_gated_delta_step_f32_avx2_unchecked(
             q, k, v, beta, state, output);
@@ -127,14 +129,16 @@ void qwen35_gated_delta_step_f32(
         float* out_head = output.data() + head * state.dimension;
 
         // The reference stores S transposed so each output column is contiguous:
-        // matrix[column * D + row] == S[row][column].
-        for (float& value : std::span<float>(matrix, matrix_size)) value *= decay;
-
+        // matrix[column * D + row] == S[row][column]. Apply decay during the
+        // prediction read, then fuse decay with the in-place rank-one update.
+        // This preserves the per-element arithmetic while avoiding a separate
+        // full-matrix scale read/write pass.
         for (std::size_t column = 0; column < state.dimension; ++column) {
             const float* state_column = matrix + column * state.dimension;
             float predicted = 0.0F;
             for (std::size_t row = 0; row < state.dimension; ++row) {
-                predicted += state_column[row] * k_head[row];
+                const float decayed = state_column[row] * decay;
+                predicted += decayed * k_head[row];
             }
             delta[column] = (v_head[column] - predicted) * beta[head];
         }
@@ -143,7 +147,9 @@ void qwen35_gated_delta_step_f32(
             float* state_column = matrix + column * state.dimension;
             const float amount = delta[column];
             for (std::size_t row = 0; row < state.dimension; ++row) {
-                state_column[row] += k_head[row] * amount;
+                const float decayed = state_column[row] * decay;
+                const float update = k_head[row] * amount;
+                state_column[row] = decayed + update;
             }
         }
 
@@ -188,21 +194,33 @@ void qwen35_ssm_conv_step_f32(
         throw std::invalid_argument("SSM convolution input, kernel or state dimensions do not match.");
     }
     require_finite(input, "SSM convolution input");
-    require_finite(kernel_weights, "SSM convolution kernel");
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
         && state.channels >= 8U
         && state.kernel_size <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
         && state.channels <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
             / state.kernel_size) {
+        if (!state.kernel_weights_cached) {
+            require_finite(kernel_weights, "SSM convolution kernel");
+            state.packed_kernel_weights.resize(kernel_elements);
+            for (std::size_t tap = 0; tap < state.kernel_size; ++tap) {
+                for (std::size_t channel = 0; channel < state.channels; ++channel) {
+                    state.packed_kernel_weights[tap * state.channels + channel] =
+                        kernel_weights[channel * state.kernel_size + tap];
+                }
+            }
+            state.kernel_weights_cached = true;
+        }
         qwen35_ssm_conv_step_f32_avx2_unchecked(
-            input, kernel_weights, state, output);
+            input, state.packed_kernel_weights, state, output);
         return;
     }
 #endif
 
+    require_finite(kernel_weights, "SSM convolution kernel");
     for (std::size_t channel = 0; channel < state.channels; ++channel) {
         float sum = 0.0F;
         for (std::size_t tap = 0; tap + 1 < state.kernel_size; ++tap) {

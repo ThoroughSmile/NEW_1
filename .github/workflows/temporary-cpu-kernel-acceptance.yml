@@ -1,8 +1,12 @@
-name: Temporary CPU kernel acceptance
+name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate]
+
+concurrency:
+  group: cpu-inference-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -20,27 +24,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore model and llama.cpp benchmark cache
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            Qwen3.5-0.8B-Q4_K_M.gguf
+            llama-cpp-baseline
+          key: cpu-inference-${{ runner.os }}-qwen035-q4km-fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526-llama-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+      - name: Restore incremental CMake build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: cpu-inference-cmake-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'include/**', 'src/**', 'tests/**') }}
+          restore-keys: |
+            cpu-inference-cmake-${{ runner.os }}-
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Decode and prefill microbench
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_cpu_microbench.exe
-          else
-            ./build/inference_cpu_microbench
-          fi
       - name: Download and verify Qwen3.5 0.8B Q4_K_M
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
-          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
-            --output Qwen3.5-0.8B-Q4_K_M.gguf \
-            https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          if [ ! -s Qwen3.5-0.8B-Q4_K_M.gguf ]; then
+            curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+              --output Qwen3.5-0.8B-Q4_K_M.gguf \
+              https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          fi
           python - <<'PY'
           import hashlib
           from pathlib import Path
@@ -57,11 +70,242 @@ jobs:
           print(f"Verified model bytes={model.stat().st_size}, sha256={actual}")
           PY
       - name: Real Qwen3.5 model timing and per-kernel profiling
-        if: contains(github.event.head_commit.message, '[fullmodel]')
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine.log
           else
-            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 10
+            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine.log
           fi
+      - name: Checkout prior best-known engine
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: 67328c53b006b53a3b0af47fa670feea52f2ef29
+          path: previous-best-source
+      - name: Restore protected-best CMake build cache
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: previous-best-build
+          key: cpu-inference-protected-best-${{ runner.os }}-67328c53b006b53a3b0af47fa670feea52f2ef29-avx2-v1
+      - name: Build protected-best reference snapshot
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S previous-best-source -B previous-best-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
+      - name: Benchmark protected best and repeat candidate on short context
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_best.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine_repeat.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+          expected = ids("short_context_engine.log")
+          if ids("short_context_best.log") != expected or ids("short_context_engine_repeat.log") != expected:
+              raise SystemExit("Short-prompt token IDs differ across revisions")
+          print("SHORT_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+      - name: Build and benchmark pinned llama.cpp AVX2 baseline
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("short_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          ids = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", log, flags=re.MULTILINE)
+          if not ids:
+              raise SystemExit("Custom engine did not emit prompt token IDs.")
+          pathlib.Path("short_prompt_token_ids.txt").write_text(ids[-1] + "\n", encoding="utf-8")
+          PY
+          REUSE_ARGS=()
+          if [ -d llama-cpp-baseline/llama.cpp/.git ] && [ -d llama-cpp-baseline/llama.cpp/build ]; then
+            REUSE_ARGS+=(--reuse-existing)
+          fi
+          python tools/benchmark_llama_cpp.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file short_prompt_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 \
+            "${REUSE_ARGS[@]}" 2>&1 | tee short_context_llama_cpp.log
+      - name: Long-context Qwen3.5 generation benchmark
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            GENERATOR="./build/Release/inference_generate.exe"
+          else
+            GENERATOR="./build/inference_generate"
+          fi
+          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_engine.log
+          PROMPT_TOKENS=$(python - <<'PY'
+          import pathlib
+          import re
+
+          log = pathlib.Path("long_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          matches = re.findall(r"^PROMPT_TOKENS=(\d+)$", log, flags=re.MULTILINE)
+          if not matches:
+              raise SystemExit("Long-context engine run did not report PROMPT_TOKENS.")
+          print(matches[-1])
+          PY
+          )
+          echo "LONG_CONTEXT_PROMPT_TOKENS=$PROMPT_TOKENS"
+          printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
+      - name: Benchmark protected best and repeat candidate on long context
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_best.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_engine_repeat.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+          expected = ids("long_context_engine.log")
+          if ids("long_context_best.log") != expected or ids("long_context_engine_repeat.log") != expected:
+              raise SystemExit("Long-prompt token IDs differ across revisions")
+          print("LONG_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+      - name: Matched long-context llama.cpp benchmark
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("long_context_engine.log").read_text(encoding="utf-8", errors="replace")
+          ids = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", log, flags=re.MULTILINE)
+          if not ids:
+              raise SystemExit("Long-context custom run did not emit prompt token IDs.")
+          pathlib.Path("long_prompt_token_ids.txt").write_text(ids[-1] + "\n", encoding="utf-8")
+          PY
+          python tools/benchmark_llama_cpp.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file long_prompt_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 \
+            --reuse-existing 2>&1 | tee long_context_llama_cpp.log
+      - name: Score candidate by the affected phase and against matched llama.cpp
+        if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          import pathlib
+          import re
+
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          message = event.get("head_commit", {}).get("message", "")
+          scope = "prefill" if "[prefill]" in message else (
+              "decode" if "[decode]" in message else "all"
+          )
+
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(
+                  rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE
+              )
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+
+          prefill_ratios = []
+          decode_ratios = []
+          llama_ratios = []
+          for context in ("short_context", "long_context"):
+              reference = f"{context}_best.log"
+              first = f"{context}_engine.log"
+              repeat = f"{context}_engine_repeat.log"
+              llama_log = f"{context}_llama_cpp.log"
+
+              candidate_prefill = (
+                  metric(first, "PREFILL_MS") + metric(repeat, "PREFILL_MS")
+              ) / 2.0
+              candidate_decode = (
+                  metric(first, "MODEL_DECODE_TOKENS_PER_SECOND")
+                  + metric(repeat, "MODEL_DECODE_TOKENS_PER_SECOND")
+              ) / 2.0
+              prefill_ratio = metric(reference, "PREFILL_MS") / candidate_prefill
+              decode_ratio = candidate_decode / metric(
+                  reference, "MODEL_DECODE_TOKENS_PER_SECOND"
+              )
+              prefill_ratios.append(prefill_ratio)
+              decode_ratios.append(decode_ratio)
+              print(
+                  f"{context.upper()}_PREFILL_VS_BEST={prefill_ratio * 100:.2f}% "
+                  f"{context.upper()}_DECODE_VS_BEST={decode_ratio * 100:.2f}%"
+              )
+
+              llama_prefill = metric(llama_log, "LLAMA_CPP_MATCHED_PREFILL_MS")
+              llama_decode = metric(
+                  llama_log, "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND"
+              )
+              llama_ratios.extend((
+                  llama_prefill / candidate_prefill,
+                  candidate_decode / llama_decode,
+              ))
+
+          def geomean(values):
+              return math.prod(values) ** (1.0 / len(values))
+
+          all_ratios = [value for pair in zip(prefill_ratios, decode_ratios) for value in pair]
+          all_score = geomean(all_ratios)
+          all_worst = min(all_ratios)
+          prefill_score = geomean(prefill_ratios)
+          prefill_worst = min(prefill_ratios)
+          decode_score = geomean(decode_ratios)
+          decode_worst = min(decode_ratios)
+          llama_score = geomean(llama_ratios)
+          llama_worst = min(llama_ratios)
+
+          print(f"CANDIDATE_VS_BEST_SCORE={all_score * 100:.2f}%")
+          print(f"WORST_METRIC_VS_BEST={all_worst * 100:.2f}%")
+          print(f"PREFILL_ONLY_VS_BEST_SCORE={prefill_score * 100:.2f}%")
+          print(f"PREFILL_WORST_VS_BEST={prefill_worst * 100:.2f}%")
+          print(f"DECODE_ONLY_VS_BEST_SCORE={decode_score * 100:.2f}%")
+          print(f"DECODE_WORST_VS_BEST={decode_worst * 100:.2f}%")
+
+          if scope == "prefill":
+              target_score, target_worst = prefill_score, prefill_worst
+              other_worst = decode_worst
+          elif scope == "decode":
+              target_score, target_worst = decode_score, decode_worst
+              other_worst = prefill_worst
+          else:
+              target_score, target_worst = all_score, all_worst
+              other_worst = 1.0
+
+          print(f"PERFORMANCE_SCOPE={scope}")
+          print(f"TARGETED_VS_BEST_SCORE={target_score * 100:.2f}%")
+          print(f"TARGETED_WORST_VS_BEST={target_worst * 100:.2f}%")
+          print(f"OTHER_PHASE_WORST_VS_BEST={other_worst * 100:.2f}%")
+          print(f"CANDIDATE_VS_LLAMA_CPP_SCORE={llama_score * 100:.2f}%")
+          print(f"WORST_METRIC_VS_LLAMA_CPP={llama_worst * 100:.2f}%")
+
+          if target_score >= 1.03 and target_worst >= 0.97 and other_worst >= 0.90:
+              print("PERFORMANCE_DECISION=KEEP_CANDIDATE")
+          else:
+              print("PERFORMANCE_DECISION=REVERT_CANDIDATE")
+          PY

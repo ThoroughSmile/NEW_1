@@ -1,12 +1,14 @@
 #pragma once
 
 #include "inference/cpu/qwen35_recurrent.hpp"
+#include "inference/cpu/qwen35_scratch.hpp"
 #include "inference/model/qwen35_config.hpp"
 #include "inference/model/qwen35_weights.hpp"
 
 #include <cstddef>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace inference {
 
@@ -17,6 +19,24 @@ float qwen35_ssm_decay_gate_f32(float alpha, float dt_bias, float gguf_ssm_a);
 struct Qwen35RecurrentLayerState {
     Qwen35GatedDeltaState delta;
     Qwen35ConvState convolution;
+
+    std::vector<float> normalized;
+    std::vector<float> qkv;
+    std::vector<float> z;
+    std::vector<float> fused;
+    std::vector<float> convolved;
+    std::vector<float> beta_alpha;
+    std::vector<float> beta_projection;
+    std::vector<float> alpha_projection;
+    std::vector<float> beta;
+    std::vector<float> gate;
+    std::vector<float> recurrent_output;
+    std::vector<float> gated;
+    std::vector<float> normalized_head;
+    std::vector<float> gated_head;
+    std::vector<float> projected;
+    std::vector<float> after_attention;
+    Qwen35FeedForwardScratch feed_forward;
 
     Qwen35RecurrentLayerState();
     void reset() noexcept;

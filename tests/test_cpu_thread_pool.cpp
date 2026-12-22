@@ -56,7 +56,7 @@ void test_exception_is_returned_to_caller_and_pool_recovers() {
 void test_repeated_dispatch_reuses_the_same_pool() {
     auto& pool = inference::CpuThreadPool::instance();
     const auto concurrency = pool.concurrency();
-    require(concurrency >= 1 && concurrency <= 8, "worker count is bounded");
+    require(concurrency >= 1 && concurrency <= 4, "worker count is capped at four threads");
     for (unsigned repetition = 0; repetition < 20; ++repetition) {
         std::atomic<unsigned> sum{0};
         pool.parallel_for(1024, 16, [&](std::size_t begin, std::size_t end) {

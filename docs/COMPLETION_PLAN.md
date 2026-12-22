@@ -6,7 +6,7 @@ This document is the authoritative checklist for the first usable engine release
 
 - One supported model family and size: Qwen3.5 0.8B text generation.
 - Model format: GGUF, with the quantization types actually supported by the current decoder.
-- Execution: CPU only for model inference. The Vulkan F32 backend remains diagnostic and is not connected to the Qwen graph.
+- Execution: CPU only for model inference, with a four-thread maximum for the first-release low-power laptop target. The Vulkan F32 backend remains diagnostic and is not connected to the Qwen graph.
 - Context ceiling: 4096 tokens.
 - Interface: local loopback OpenAI-compatible `/v1/chat/completions`, with streaming.
 - Target package: Windows x64 first; Linux CPU build remains a CI target.
@@ -31,24 +31,26 @@ The integration code has passed the Workspace backend suite and frontend build o
 ## Required release gates
 
 ### Gate 1 — Reproducible build and tests
-- [ ] CMake configure/build succeeds on Windows x64 in CPU-only mode.
-- [ ] CMake configure/build succeeds on Linux in CPU-only mode.
-- [ ] All CTest tests pass on both platforms.
+- [x] CMake configure/build succeeds on Windows x64 in CPU-only mode (latest full-model CI run).
+- [x] CMake configure/build succeeds on Linux in CPU-only mode (latest full-model CI run).
+- [x] All 18 CTest tests pass on both platforms (latest full-model CI run).
 - [ ] A Vulkan-enabled build compiles the shader and passes its conditional correctness tests on a real Vulkan-capable runner. This is a separate backend gate, not a prerequisite for CPU model inference.
 - [ ] CI failures are actionable and include logs; a job that fails before running steps is not evidence of a source failure or a pass.
-- [ ] Restore NEW_1 Actions runner allocation: recent Linux and Windows jobs have runner_id 0, no steps, and no logs, so no native C++ build or package has been verified.
+- [x] GitHub Actions runner allocation is operational: the latest Windows and Linux full-model jobs completed configure, Release build, CTest, and Qwen3.5 model generation successfully.
 
 ### Gate 2 — Real-model correctness
-- [ ] Load the exact Qwen3.5 0.8B GGUF target and record its metadata, tensor inventory, quantization types, and tokenizer metadata.
+- [x] Load the exact Qwen3.5 0.8B GGUF target in Windows and Linux Release CI; verify its SHA-256, enumerate tensor quantization types, and complete deterministic generation.
 - [ ] Compare decoded tensor blocks with an independent reference for every target quantization type.
 - [ ] Compare prompt token IDs and per-layer/intermediate values or final logits against a trusted reference runtime on fixed prompts.
 - [ ] Specifically validate Gated DeltaNet log-A decay, recurrent state updates, attention/RoPE, normalization, output projection, and stop-token behavior.
 - [ ] Compare deterministic greedy and seeded-sampling generations on fixed prompts. Record mismatches rather than treating plausible-looking text as proof.
 
 ### Gate 3 — Daemon and HTTP contract
-- [ ] Verify one model load, multiple sequential requests, stream and non-stream responses, cancellation/connection loss behavior, and graceful shutdown.
+- [x] Verify one model load, sequential greedy and sampled non-streaming HTTP requests, and a sampled SSE response using the real Qwen model on Windows and Linux.
+- [ ] Verify cancellation/connection-loss behavior, daemon crash/restart, graceful shutdown, and stream disconnection recovery.
 - [ ] Verify Workspace request fields and generation options are either honored or explicitly reported unsupported.
-- [ ] Verify prompt/completion token counts and measured first-token/decode timings are correct.
+- [x] Record prompt/completion token counts, CLI decode speed, and real-model SSE time-to-first-token plus end-to-end request time.
+- [ ] Add an independent steady-state decode measurement for the HTTP path and compare request timing against the CLI reference.
 - [ ] Test invalid input, oversized bodies, malformed protocol frames, daemon crash/restart, and port conflicts.
 
 ### Gate 4 — Portable Windows package
@@ -68,8 +70,8 @@ The implementation is in the application source and its backend/frontend CI test
 - [ ] Pass the existing Workspace chat, cancellation, and basic settings tests with each live runtime.
 
 ### Gate 6 — Matched performance evaluation
-- [ ] Benchmark the same GGUF, prompt, context, output limit, quantization, and hardware against llama.cpp CPU.
-- [ ] Record model load time, prompt processing rate, time to first token, steady decode tokens/sec, end-to-end latency, memory use, and variance.
+- [ ] Benchmark the same GGUF, prompt/context depth, output count, quantization, four-thread AVX2 build, and hardware against the pinned llama.cpp CPU baseline.
+- [ ] Record model load time, prompt processing rate, time to first token, steady decode tokens/sec, end-to-end latency, memory use, and variance for both runtimes.
 - [ ] Keep the native engine selectable as experimental until correctness is established; performance improvements are not assumed.
 - [ ] Only implement optimizations that address a measured bottleneck and preserve correctness.
 

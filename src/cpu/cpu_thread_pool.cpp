@@ -13,7 +13,9 @@ CpuThreadPool& CpuThreadPool::instance() {
 
 CpuThreadPool::CpuThreadPool() {
     const auto detected = std::max(1U, std::thread::hardware_concurrency());
-    const auto total_threads = std::min<std::size_t>(8, detected);
+    // Keep the first-release CPU runtime aligned with the four-thread target
+    // used for low-power laptop inference and the llama.cpp comparison.
+    const auto total_threads = std::min<std::size_t>(4, detected);
     workers_.reserve(total_threads > 0 ? total_threads - 1 : 0);
     try {
         for (std::size_t i = 1; i < total_threads; ++i) {

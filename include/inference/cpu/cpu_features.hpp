@@ -14,6 +14,7 @@ struct CpuCapabilities {
 
     FeatureSupport avx2{FeatureSupport::Unknown};
     FeatureSupport fma{FeatureSupport::Unknown};
+    FeatureSupport f16c{FeatureSupport::Unknown};
     FeatureSupport avx512f{FeatureSupport::Unknown};
     FeatureSupport neon{FeatureSupport::Unknown};
     FeatureSupport sve{FeatureSupport::Unknown};

@@ -32,6 +32,15 @@ void ggml_q8_0_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+// Q8_0 weights × a feature-major batch of Q8-quantized activation columns.
+void ggml_q8_0_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output);
+
 // Fused Q5_K matrix-vector projection over contiguous GGUF output rows.
 void ggml_q5_k_matvec_f32(
     std::span<const std::byte> encoded,
@@ -44,6 +53,15 @@ void ggml_q5_k_matvec_f32_avx2(
     std::size_t rows,
     std::size_t columns,
     std::span<const float> input,
+    std::span<float> output);
+
+// Q5_K weights × a feature-major batch of Q8_K-quantized activation columns.
+void ggml_q5_k_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
     std::span<float> output);
 
 // Fused Q4_K matrix-vector projection over contiguous GGUF output rows.
@@ -61,6 +79,27 @@ void ggml_q4_k_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+void ggml_q4_k_repack_rows_interleaved8_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked);
+void ggml_q4_k_matvec_interleaved8_f32_avx2(
+    std::span<const std::byte> interleaved,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
+// Q4_K weights × a feature-major batch of Q8_K-quantized activation columns.
+void ggml_q4_k_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output);
+
 // Fused Q6_K matrix-vector projection over contiguous GGUF output rows.
 void ggml_q6_k_matvec_f32(
     std::span<const std::byte> encoded,
@@ -74,6 +113,15 @@ void ggml_q6_k_matvec_f32_avx2(
     std::size_t rows,
     std::size_t columns,
     std::span<const float> input,
+    std::span<float> output);
+
+// Q6_K weights × a feature-major batch of Q8_K-quantized activation columns.
+void ggml_q6_k_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
     std::span<float> output);
 
 } // namespace inference

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inference/cpu/qwen35_scratch.hpp"
 #include "inference/model/qwen35_config.hpp"
 #include "inference/model/qwen35_weights.hpp"
 
@@ -19,6 +20,24 @@ struct Qwen35FullAttentionLayerState {
     std::vector<float> keys;
     std::vector<float> values;
 
+    std::vector<float> normalized;
+    std::vector<float> qkv;
+    std::vector<float> queries;
+    std::vector<float> gates;
+    std::vector<float> attended;
+    std::vector<float> scores;
+    std::vector<float> probabilities;
+    std::vector<float> gated;
+    std::vector<float> projected;
+    std::vector<float> after_attention;
+    // Reuse RoPE frequency powers across tokens and one angle table across
+    // every query/key head at the current position.
+    double rope_frequency_base{0.0};
+    std::vector<double> rope_frequencies;
+    std::vector<float> rope_cosine;
+    std::vector<float> rope_sine;
+    Qwen35FeedForwardScratch feed_forward;
+
     Qwen35FullAttentionLayerState(
         std::size_t context_limit = 4096,
         std::size_t key_value_heads = 2,
@@ -34,6 +53,16 @@ void qwen35_split_query_gate_f32(
     std::size_t head_dimension,
     std::span<float> queries,
     std::span<float> gates);
+
+// CPU-dispatched full-attention primitives. AVX2/FMA is selected when available;
+// portable scalar implementations remain available for other CPU architectures.
+float qwen35_attention_dot_f32(
+    std::span<const float> query,
+    std::span<const float> key);
+void qwen35_attention_weighted_accumulate_f32(
+    std::span<float> output,
+    std::span<const float> value,
+    float probability);
 
 // Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
 // The text-only MRoPE position coordinates are equal, so its configured

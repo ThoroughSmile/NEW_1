@@ -1,4 +1,22 @@
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_features.hpp"
+
+#ifndef INFERENCE_HAS_AVX2_KERNEL
+#define INFERENCE_HAS_AVX2_KERNEL 0
+#endif
+
+#if INFERENCE_HAS_AVX2_KERNEL
+namespace inference {
+void rms_norm_f32_avx2_fma(
+    std::span<const float>, std::span<const float>, float, std::span<float>);
+void l2_normalize_f32_avx2_fma(std::span<const float>, float, std::span<float>);
+void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
+void softmax_f32_avx2_fma(std::span<const float>, float, std::span<float>);
+void sigmoid_f32_avx2_fma(std::span<const float>, std::span<float>);
+void swiglu_f32_avx2_fma(
+    std::span<const float>, std::span<const float>, std::span<float>);
+}
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +49,6 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
     require_equal_sizes(input.size(), output.size(), "RMSNorm output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("RMSNorm epsilon must be a finite positive value.");
     if (input.empty()) return;
-    double sum_squares = 0.0;
     for (std::size_t i = 0; i < input.size(); ++i) {
         if (!std::isfinite(input[i])) {
             throw std::invalid_argument("RMSNorm input contains a non-finite value.");
@@ -39,6 +56,18 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
         if (!std::isfinite(weight[i])) {
             throw std::invalid_argument("RMSNorm weight contains a non-finite value.");
         }
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
+        rms_norm_f32_avx2_fma(input, weight, epsilon, output);
+        return;
+    }
+#endif
+    double sum_squares = 0.0;
+    for (std::size_t i = 0; i < input.size(); ++i) {
         sum_squares += static_cast<double>(input[i]) * input[i];
     }
     const double mean_square = sum_squares / static_cast<double>(input.size());
@@ -57,22 +86,47 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
     require_equal_sizes(input.size(), output.size(), "L2-normalization output");
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("L2-normalization epsilon must be finite and positive.");
     if (input.empty()) return;
+    require_finite(input, "L2-normalization input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
+        l2_normalize_f32_avx2_fma(input, epsilon, output);
+        return;
+    }
+#endif
     double sum_squares = 0.0;
     for (float value : input) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("L2-normalization input contains a non-finite value.");
-        }
         sum_squares += static_cast<double>(value) * value;
     }
     const float inverse_norm = static_cast<float>(1.0 / std::sqrt(sum_squares + static_cast<double>(epsilon)));
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * inverse_norm;
 }
 void silu_f32(std::span<const float> input, std::span<float> output) {
-    require_equal_sizes(input.size(), output.size(), "SiLU output"); require_finite(input, "SiLU input");
+    require_equal_sizes(input.size(), output.size(), "SiLU output");
+    require_finite(input, "SiLU input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        silu_f32_avx2_fma(input, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * sigmoid_value(input[i]);
 }
 void sigmoid_f32(std::span<const float> input, std::span<float> output) {
-    require_equal_sizes(input.size(), output.size(), "sigmoid output"); require_finite(input, "sigmoid input");
+    require_equal_sizes(input.size(), output.size(), "sigmoid output");
+    require_finite(input, "sigmoid input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        sigmoid_f32_avx2_fma(input, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = sigmoid_value(input[i]);
 }
 void softplus_f32(std::span<const float> input, std::span<float> output) {
@@ -80,8 +134,18 @@ void softplus_f32(std::span<const float> input, std::span<float> output) {
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = softplus_value(input[i]);
 }
 void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::span<float> output) {
-    require_equal_sizes(gate.size(), up.size(), "SwiGLU up"); require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
-    require_finite(gate, "SwiGLU gate"); require_finite(up, "SwiGLU up");
+    require_equal_sizes(gate.size(), up.size(), "SwiGLU up");
+    require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
+    require_finite(gate, "SwiGLU gate");
+    require_finite(up, "SwiGLU up");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported) {
+        swiglu_f32_avx2_fma(gate, up, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < gate.size(); ++i) output[i] = (gate[i] * sigmoid_value(gate[i])) * up[i];
 }
 void softmax_f32(std::span<const float> input, std::span<float> output) {
@@ -98,6 +162,15 @@ void softmax_f32(std::span<const float> input, std::span<float> output) {
         return;
     }
     if (maximum == -std::numeric_limits<float>::infinity()) { std::fill(output.begin(), output.end(), 0.0F); return; }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && input.size() >= 32U) {
+        softmax_f32_avx2_fma(input, maximum, output);
+        return;
+    }
+#endif
     double sum = 0.0;
     for (std::size_t i = 0; i < input.size(); ++i) {
         const double value = input[i] == -std::numeric_limits<float>::infinity() ? 0.0 : std::exp(static_cast<double>(input[i] - maximum));

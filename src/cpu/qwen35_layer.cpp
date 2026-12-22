@@ -55,27 +55,28 @@ void run_feed_forward(
     std::size_t layer_index,
     const Qwen35Config& config,
     std::span<const float> residual,
-    std::span<float> output) {
+    std::span<float> output,
+    Qwen35FeedForwardScratch& scratch) {
     const auto norm_name = tensor_name(layer_index, "post_attention_norm", "weight");
     const auto gate_name = tensor_name(layer_index, "ffn_gate", "weight");
     const auto up_name = tensor_name(layer_index, "ffn_up", "weight");
     const auto down_name = tensor_name(layer_index, "ffn_down", "weight");
 
-    const auto& norm_weight = weights.tensor(norm_name).values;
-    std::vector<float> normalized(static_cast<std::size_t>(config.embedding_length));
-    rms_norm_f32(residual, norm_weight, static_cast<float>(1.0e-6), normalized);
-
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto feed_forward = static_cast<std::size_t>(config.feed_forward_length);
-    std::vector<float> gate(feed_forward), up(feed_forward), activated(feed_forward);
-    weights.linear(gate_name, normalized, 1, gate);
-    weights.linear(up_name, normalized, 1, up);
-    swiglu_f32(gate, up, activated);
+    if (residual.size() != embedding || output.size() != embedding) {
+        throw std::invalid_argument("Feed-forward residual/output dimensions are invalid.");
+    }
+    scratch.resize(embedding, feed_forward);
 
-    std::vector<float> down(static_cast<std::size_t>(config.embedding_length));
-    weights.linear(down_name, activated, 1, down);
-    add_residual(residual, down, output);
+    const auto& norm_weight = weights.tensor(norm_name).values;
+    rms_norm_f32(residual, norm_weight, static_cast<float>(1.0e-6), scratch.normalized);
+    weights.linear(gate_name, scratch.normalized, 1, scratch.gate);
+    weights.linear(up_name, scratch.normalized, 1, scratch.up);
+    swiglu_f32(scratch.gate, scratch.up, scratch.activated);
+    weights.linear(down_name, scratch.activated, 1, scratch.down);
+    add_residual(residual, scratch.down, output);
 }
-
 
 void run_feed_forward_batch(
     Qwen35WeightStore& weights,
@@ -152,7 +153,11 @@ float qwen35_ssm_decay_gate_f32(float alpha, float dt_bias, float gguf_ssm_a) {
 }
 
 Qwen35RecurrentLayerState::Qwen35RecurrentLayerState()
-    : delta(16, 128), convolution(6144, 4) {}
+    : delta(16, 128), convolution(6144, 4),
+      normalized(1024), qkv(6144), z(2048), fused(8192), convolved(6144),
+      beta_alpha(32), beta_projection(16), alpha_projection(16), beta(16), gate(16),
+      recurrent_output(2048), gated(2048), normalized_head(128), gated_head(128),
+      projected(1024), after_attention(1024) {}
 
 void Qwen35RecurrentLayerState::reset() noexcept {
     delta.reset();
@@ -199,12 +204,13 @@ void qwen35_recurrent_block_step_f32(
     const auto output_name = name("ssm_out", "weight");
 
     const auto& attention_norm = weights.tensor(attn_norm_name).values;
-    std::vector<float> normalized(embedding);
+    auto& normalized = state.normalized;
     rms_norm_f32(hidden, attention_norm, static_cast<float>(1.0e-6), normalized);
 
-    std::vector<float> qkv(qkv_size), z(gate_size);
+    auto& qkv = state.qkv;
+    auto& z = state.z;
     if (weights.has_tensor(fused_projection_name)) {
-        std::vector<float> fused(qkv_size + gate_size);
+        auto& fused = state.fused;
         weights.linear(fused_projection_name, normalized, 1, fused);
         std::copy_n(fused.begin(), qkv_size, qkv.begin());
         std::copy_n(fused.begin() + static_cast<std::ptrdiff_t>(qkv_size),
@@ -215,15 +221,16 @@ void qwen35_recurrent_block_step_f32(
     }
 
     const auto& convolution = weights.tensor(conv_name).values;
-    std::vector<float> convolved(qkv_size);
+    auto& convolved = state.convolved;
     qwen35_ssm_conv_step_f32(qkv, convolution, state.convolution, convolved);
     silu_f32(convolved, convolved);
 
-    std::vector<float> beta_alpha(beta_alpha_size);
+    auto& beta_alpha = state.beta_alpha;
     if (weights.has_tensor(beta_alpha_name)) {
         weights.linear(beta_alpha_name, normalized, 1, beta_alpha);
     } else {
-        std::vector<float> beta_projection(heads), alpha_projection(heads);
+        auto& beta_projection = state.beta_projection;
+        auto& alpha_projection = state.alpha_projection;
         weights.linear(beta_name, normalized, 1, beta_projection);
         weights.linear(alpha_name, normalized, 1, alpha_projection);
         std::copy(beta_projection.begin(), beta_projection.end(), beta_alpha.begin());
@@ -236,10 +243,10 @@ void qwen35_recurrent_block_step_f32(
         throw GGUFError("Qwen3.5 recurrent dt/A tensors must contain one value per head.");
     }
 
-    std::vector<float> q(qkv_size / 3), k(qkv_size / 3), v(qkv_size / 3);
-    std::copy_n(convolved.begin(), q.size(), q.begin());
-    std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size()), k.size(), k.begin());
-    std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size() + k.size()), v.size(), v.begin());
+    const auto head_vector_size = qkv_size / 3U;
+    auto q = std::span<float>(convolved).first(head_vector_size);
+    auto k = std::span<float>(convolved).subspan(head_vector_size, head_vector_size);
+    auto v = std::span<float>(convolved).subspan(head_vector_size * 2U, head_vector_size);
 
     for (std::size_t head = 0; head < heads; ++head) {
         const auto offset = head * head_dimension;
@@ -253,7 +260,8 @@ void qwen35_recurrent_block_step_f32(
             std::span<float>(k).subspan(offset, head_dimension));
     }
 
-    std::vector<float> beta(heads), gate(heads);
+    auto& beta = state.beta;
+    auto& gate = state.gate;
     for (std::size_t head = 0; head < heads; ++head) {
         beta[head] = 1.0F / (1.0F + std::exp(-beta_alpha[head]));
         // Qwen3.5 GGUF conversion already writes ssm_a = -exp(A_log).
@@ -262,15 +270,16 @@ void qwen35_recurrent_block_step_f32(
             beta_alpha[heads + head], dt_bias[head], a[head]);
     }
 
-    std::vector<float> recurrent_output(q.size());
+    auto& recurrent_output = state.recurrent_output;
     qwen35_gated_delta_step_f32(q, k, v, gate, beta, state.delta, recurrent_output);
 
     const auto& recurrent_norm = weights.tensor(norm_name).values;
     if (recurrent_norm.size() != head_dimension || z.size() != recurrent_output.size()) {
         throw GGUFError("Qwen3.5 recurrent gated norm tensors have incompatible dimensions.");
     }
-    std::vector<float> gated(heads * head_dimension);
-    std::vector<float> normalized_head(head_dimension), gated_head(head_dimension);
+    auto& gated = state.gated;
+    auto& normalized_head = state.normalized_head;
+    auto& gated_head = state.gated_head;
     for (std::size_t head = 0; head < heads; ++head) {
         const auto offset = head * head_dimension;
         const auto recurrent_head = std::span<const float>(recurrent_output).subspan(offset, head_dimension);
@@ -282,11 +291,11 @@ void qwen35_recurrent_block_step_f32(
         }
     }
 
-    std::vector<float> projected(embedding);
+    auto& projected = state.projected;
     weights.linear(output_name, gated, 1, projected);
-    std::vector<float> after_attention(embedding);
+    auto& after_attention = state.after_attention;
     add_residual(hidden, projected, after_attention);
-    run_feed_forward(weights, layer_index, config, after_attention, output);
+    run_feed_forward(weights, layer_index, config, after_attention, output, state.feed_forward);
 }
 
 

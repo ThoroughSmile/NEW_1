@@ -28,23 +28,23 @@ float dot_product_avx2(
     std::size_t index = 0;
 
     for (; index + 31U < count; index += 32U) {
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(
+        sum0 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index),
-            _mm256_loadu_ps(right + index)));
-        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index), sum0);
+        sum1 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 8U),
-            _mm256_loadu_ps(right + index + 8U)));
-        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index + 8U), sum1);
+        sum2 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 16U),
-            _mm256_loadu_ps(right + index + 16U)));
-        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(
+            _mm256_loadu_ps(right + index + 16U), sum2);
+        sum3 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index + 24U),
-            _mm256_loadu_ps(right + index + 24U)));
+            _mm256_loadu_ps(right + index + 24U), sum3);
     }
     for (; index + 7U < count; index += 8U) {
-        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(
+        sum0 = _mm256_fmadd_ps(
             _mm256_loadu_ps(left + index),
-            _mm256_loadu_ps(right + index)));
+            _mm256_loadu_ps(right + index), sum0);
     }
 
     const __m256 total = _mm256_add_ps(
@@ -57,32 +57,26 @@ float dot_product_avx2(
     return result;
 }
 
-void multiply_state(
-    float* matrix, std::size_t count, float amount) noexcept {
-    const __m256 factor = _mm256_set1_ps(amount);
-    std::size_t index = 0;
-    for (; index + 7U < count; index += 8U) {
-        const __m256 values = _mm256_loadu_ps(matrix + index);
-        _mm256_storeu_ps(matrix + index, _mm256_mul_ps(values, factor));
-    }
-    for (; index < count; ++index) matrix[index] *= amount;
-}
-
 void update_state_column(
     float* state_column,
     const float* key,
     std::size_t count,
+    float decay,
     float amount) noexcept {
-    const __m256 factor = _mm256_set1_ps(amount);
+    const __m256 decay_factor = _mm256_set1_ps(decay);
+    const __m256 update_factor = _mm256_set1_ps(amount);
     std::size_t index = 0;
     for (; index + 7U < count; index += 8U) {
         const __m256 state = _mm256_loadu_ps(state_column + index);
         const __m256 key_values = _mm256_loadu_ps(key + index);
-        const __m256 update = _mm256_mul_ps(key_values, factor);
-        _mm256_storeu_ps(state_column + index, _mm256_add_ps(state, update));
+        const __m256 decayed = _mm256_mul_ps(state, decay_factor);
+        const __m256 updated = _mm256_fmadd_ps(key_values, update_factor, decayed);
+        _mm256_storeu_ps(state_column + index, updated);
     }
     for (; index < count; ++index) {
-        state_column[index] += key[index] * amount;
+        const float decayed = state_column[index] * decay;
+        const float update = key[index] * amount;
+        state_column[index] = decayed + update;
     }
 }
 
@@ -109,17 +103,34 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
         const float* v_head = v.data() + head * dimension;
         float* out_head = output.data() + head * dimension;
 
-        multiply_state(matrix, matrix_size, decays[head]);
+        const float decay = decays[head];
+
+        // The decay factor is constant for all 128 state columns in this
+        // head. Pre-scale the key once, then reuse it for every state-column
+        // dot product instead of multiplying every state value by decay.
+        float* scaled_key = state.scaled_key_scratch.data();
+        const __m256 decay_factor = _mm256_set1_ps(decay);
+        std::size_t scaled_index = 0;
+        for (; scaled_index + 7U < dimension; scaled_index += 8U) {
+            const __m256 key_values = _mm256_loadu_ps(k_head + scaled_index);
+            _mm256_storeu_ps(
+                scaled_key + scaled_index,
+                _mm256_mul_ps(key_values, decay_factor));
+        }
+        for (; scaled_index < dimension; ++scaled_index) {
+            scaled_key[scaled_index] = k_head[scaled_index] * decay;
+        }
 
         for (std::size_t column = 0; column < dimension; ++column) {
             const float* state_column = matrix + column * dimension;
-            const float predicted = dot_product_avx2(state_column, k_head, dimension);
+            const float predicted = dot_product_avx2(
+                state_column, scaled_key, dimension);
             delta[column] = (v_head[column] - predicted) * beta[head];
         }
 
         for (std::size_t column = 0; column < dimension; ++column) {
             float* state_column = matrix + column * dimension;
-            update_state_column(state_column, k_head, dimension, delta[column]);
+            update_state_column(state_column, k_head, dimension, decay, delta[column]);
         }
 
         for (std::size_t column = 0; column < dimension; ++column) {
@@ -140,28 +151,20 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
     const std::size_t kernel_size = state.kernel_size;
     std::size_t channel = 0;
 
-    // History and input are channel-contiguous. GGUF convolution weights
-    // are channel-major with a short tap stride, so gather eight channels
-    // of each tap and accumulate taps in the same order as the scalar path.
-    const __m256i channel_offsets = _mm256_setr_epi32(
-        0, 1, 2, 3, 4, 5, 6, 7);
+    // History, input, and cached convolution weights are all tap-major
+    // / channel-contiguous. Each eight-channel tap is now a single vector
+    // load rather than a gather from the channel-major GGUF tensor.
     for (; channel + 7U < channels; channel += 8U) {
-        const __m256i weight_offsets = _mm256_add_epi32(
-            _mm256_set1_epi32(static_cast<int>(channel * kernel_size)),
-            _mm256_mullo_epi32(
-                channel_offsets, _mm256_set1_epi32(static_cast<int>(kernel_size))));
         __m256 sum = _mm256_setzero_ps();
 
         for (std::size_t tap = 0; tap < kernel_size; ++tap) {
             const float* activation = tap + 1U == kernel_size
                 ? input.data() + channel
                 : state.values.data() + tap * channels + channel;
+            const float* tap_weights = kernel_weights.data() + tap * channels + channel;
             const __m256 x = _mm256_loadu_ps(activation);
-            const __m256i offsets = _mm256_add_epi32(
-                weight_offsets, _mm256_set1_epi32(static_cast<int>(tap)));
-            const __m256 weights = _mm256_i32gather_ps(
-                kernel_weights.data(), offsets, static_cast<int>(sizeof(float)));
-            sum = _mm256_add_ps(sum, _mm256_mul_ps(x, weights));
+            const __m256 weights = _mm256_loadu_ps(tap_weights);
+            sum = _mm256_fmadd_ps(x, weights, sum);
         }
         _mm256_storeu_ps(output.data() + channel, sum);
     }
@@ -171,10 +174,10 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
         float sum = 0.0F;
         for (std::size_t tap = 0; tap + 1U < kernel_size; ++tap) {
             sum += state.values[tap * channels + channel]
-                * kernel_weights[channel * kernel_size + tap];
+                * kernel_weights[tap * channels + channel];
         }
         sum += input[channel]
-            * kernel_weights[channel * kernel_size + kernel_size - 1U];
+            * kernel_weights[(kernel_size - 1U) * channels + channel];
         output[channel] = sum;
     }
 

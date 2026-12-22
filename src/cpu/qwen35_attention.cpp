@@ -1,6 +1,20 @@
 #include "inference/cpu/qwen35_attention.hpp"
 
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_features.hpp"
+
+#ifndef INFERENCE_HAS_AVX2_KERNEL
+#define INFERENCE_HAS_AVX2_KERNEL 0
+#endif
+
+#if INFERENCE_HAS_AVX2_KERNEL
+namespace inference {
+float qwen35_attention_dot_f32_avx2(
+    std::span<const float>, std::span<const float>);
+void qwen35_attention_weighted_accumulate_f32_avx2(
+    std::span<float>, std::span<const float>, float);
+}
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -39,28 +53,59 @@ void add_residual(std::span<const float> residual,
     }
 }
 
-void apply_text_rope(
-    std::span<float> vector,
+void prepare_text_rope(
+    Qwen35FullAttentionLayerState& state,
     std::size_t rotary_dimensions,
     std::size_t position,
     double frequency_base) {
-    if (rotary_dimensions > vector.size() || (rotary_dimensions % 2U) != 0U
+    if (rotary_dimensions == 0 || (rotary_dimensions % 2U) != 0U
         || !(frequency_base > 0.0) || !std::isfinite(frequency_base)) {
         throw std::invalid_argument("RoPE dimensions or frequency base are invalid.");
     }
-    if (rotary_dimensions == 0) {
-        throw std::invalid_argument("RoPE requires at least one rotary dimension.");
+    const auto pair_count = rotary_dimensions / 2U;
+    if (state.rope_frequencies.size() != pair_count
+        || state.rope_cosine.size() != pair_count
+        || state.rope_sine.size() != pair_count) {
+        state.rope_frequencies.resize(pair_count);
+        state.rope_cosine.resize(pair_count);
+        state.rope_sine.resize(pair_count);
+        state.rope_frequency_base = 0.0;
     }
-    for (std::size_t pair = 0; pair < rotary_dimensions / 2U; ++pair) {
-        const double frequency = std::pow(
-            frequency_base, -static_cast<double>(2U * pair) / static_cast<double>(rotary_dimensions));
-        const double angle = static_cast<double>(position) * frequency;
-        const float cosine = static_cast<float>(std::cos(angle));
-        const float sine = static_cast<float>(std::sin(angle));
+    if (state.rope_frequency_base != frequency_base) {
+        for (std::size_t pair = 0; pair < pair_count; ++pair) {
+            state.rope_frequencies[pair] = std::pow(
+                frequency_base,
+                -static_cast<double>(2U * pair) / static_cast<double>(rotary_dimensions));
+        }
+        state.rope_frequency_base = frequency_base;
+    }
+
+    const double position_value = static_cast<double>(position);
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
+        const double angle = position_value * state.rope_frequencies[pair];
+        state.rope_cosine[pair] = static_cast<float>(std::cos(angle));
+        state.rope_sine[pair] = static_cast<float>(std::sin(angle));
+    }
+}
+
+void apply_text_rope(
+    std::span<float> vector,
+    std::size_t rotary_dimensions,
+    std::span<const float> cosine,
+    std::span<const float> sine) {
+    const auto pair_count = rotary_dimensions / 2U;
+    if (rotary_dimensions == 0 || rotary_dimensions > vector.size()
+        || (rotary_dimensions % 2U) != 0U
+        || cosine.size() != pair_count || sine.size() != pair_count) {
+        throw std::invalid_argument("RoPE vector and angle-table dimensions are invalid.");
+    }
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
         const float even = vector[pair * 2U];
         const float odd = vector[pair * 2U + 1U];
-        vector[pair * 2U] = even * cosine - odd * sine;
-        vector[pair * 2U + 1U] = even * sine + odd * cosine;
+        const float cos_value = cosine[pair];
+        const float sin_value = sine[pair];
+        vector[pair * 2U] = even * cos_value - odd * sin_value;
+        vector[pair * 2U + 1U] = even * sin_value + odd * cos_value;
     }
 }
 
@@ -69,25 +114,25 @@ void run_feed_forward(
     std::size_t layer_index,
     const Qwen35Config& config,
     std::span<const float> residual,
-    std::span<float> output) {
+    std::span<float> output,
+    Qwen35FeedForwardScratch& scratch) {
     const auto name = [&](const char* base, const char* suffix = nullptr) {
         return tensor_name(layer_index, base, suffix);
     };
-    const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
-    std::vector<float> normalized(static_cast<std::size_t>(config.embedding_length));
-    rms_norm_f32(residual, norm_weight, 1.0e-6F, normalized);
-
+    const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
-    std::vector<float> gate(ffn), up(ffn), activated(ffn);
-    weights.linear(name("ffn_gate", "weight"), normalized, 1, gate);
-    weights.linear(name("ffn_up", "weight"), normalized, 1, up);
-    swiglu_f32(gate, up, activated);
-
-    std::vector<float> down(static_cast<std::size_t>(config.embedding_length));
-    weights.linear(name("ffn_down", "weight"), activated, 1, down);
-    add_residual(residual, down, output);
+    if (residual.size() != embedding || output.size() != embedding) {
+        throw std::invalid_argument("Feed-forward residual/output dimensions are invalid.");
+    }
+    scratch.resize(embedding, ffn);
+    const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
+    rms_norm_f32(residual, norm_weight, 1.0e-6F, scratch.normalized);
+    weights.linear(name("ffn_gate", "weight"), scratch.normalized, 1, scratch.gate);
+    weights.linear(name("ffn_up", "weight"), scratch.normalized, 1, scratch.up);
+    swiglu_f32(scratch.gate, scratch.up, scratch.activated);
+    weights.linear(name("ffn_down", "weight"), scratch.activated, 1, scratch.down);
+    add_residual(residual, scratch.down, output);
 }
-
 
 void run_feed_forward_batch(
     Qwen35WeightStore& weights,
@@ -136,7 +181,11 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
       keys(checked_product(checked_product(context_limit, key_value_heads, "KV cache"),
                            dimension, "KV cache"), 0.0F),
       values(checked_product(checked_product(context_limit, key_value_heads, "KV cache"),
-                             dimension, "KV cache"), 0.0F) {
+                             dimension, "KV cache"), 0.0F),
+      normalized(1024), qkv(5120), queries(2048), gates(2048), attended(2048),
+      scores(context_limit), probabilities(context_limit), gated(2048),
+      projected(1024), after_attention(1024), rope_frequencies(32),
+      rope_cosine(32), rope_sine(32) {
     if (max_context == 0 || kv_heads == 0 || head_dimension == 0) {
         throw std::invalid_argument("KV cache dimensions must be non-zero.");
     }
@@ -176,6 +225,49 @@ void qwen35_split_query_gate_f32(
     }
 }
 
+
+float qwen35_attention_dot_f32(
+    std::span<const float> query,
+    std::span<const float> key) {
+    if (query.size() != key.size()) {
+        throw std::invalid_argument("Attention query/key spans have different sizes.");
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && query.size() >= 32U) {
+        return qwen35_attention_dot_f32_avx2(query, key);
+    }
+#endif
+    float result = 0.0F;
+    for (std::size_t index = 0; index < query.size(); ++index) {
+        result += query[index] * key[index];
+    }
+    return result;
+}
+
+void qwen35_attention_weighted_accumulate_f32(
+    std::span<float> output,
+    std::span<const float> value,
+    float probability) {
+    if (output.size() != value.size() || !std::isfinite(probability)) {
+        throw std::invalid_argument("Attention weighted-accumulate spans or probability are invalid.");
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && output.size() >= 32U) {
+        qwen35_attention_weighted_accumulate_f32_avx2(output, value, probability);
+        return;
+    }
+#endif
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        output[index] += probability * value[index];
+    }
+}
+
 void qwen35_full_attention_block_step_f32(
     Qwen35WeightStore& weights,
     const Qwen35Config& config,
@@ -202,7 +294,6 @@ void qwen35_full_attention_block_step_f32(
     constexpr std::size_t head_dimension = 256;
     constexpr std::size_t query_and_gate_size = query_heads * head_dimension * 2U;
     constexpr std::size_t kv_size = kv_heads * head_dimension;
-    constexpr std::size_t qkv_size = query_and_gate_size + 2U * kv_size;
     constexpr std::size_t embedding = 1024;
 
     if (hidden.size() != embedding || output.size() != embedding) {
@@ -222,30 +313,28 @@ void qwen35_full_attention_block_step_f32(
         return tensor_name(layer_index, base, suffix);
     };
     const auto& norm_weight = weights.tensor(name("attn_norm", "weight")).values;
-    std::vector<float> normalized(embedding);
+    auto& normalized = state.normalized;
     rms_norm_f32(hidden, norm_weight, 1.0e-6F, normalized);
 
-    std::vector<float> qkv(qkv_size);
+    auto& qkv = state.qkv;
     if (weights.has_tensor(name("attn_qkv", "weight"))) {
         weights.linear(name("attn_qkv", "weight"), normalized, 1, qkv);
     } else {
-        std::vector<float> query_and_gate(query_and_gate_size);
-        std::vector<float> key(kv_size), value(kv_size);
+        auto query_and_gate = std::span<float>(qkv).first(query_and_gate_size);
+        auto key = std::span<float>(qkv).subspan(query_and_gate_size, kv_size);
+        auto value = std::span<float>(qkv).subspan(query_and_gate_size + kv_size, kv_size);
         weights.linear(name("attn_q", "weight"), normalized, 1, query_and_gate);
         weights.linear(name("attn_k", "weight"), normalized, 1, key);
         weights.linear(name("attn_v", "weight"), normalized, 1, value);
-        std::copy(query_and_gate.begin(), query_and_gate.end(), qkv.begin());
-        std::copy(key.begin(), key.end(), qkv.begin() + query_and_gate_size);
-        std::copy(value.begin(), value.end(), qkv.begin() + query_and_gate_size + kv_size);
     }
 
-    std::vector<float> queries(query_heads * head_dimension);
-    std::vector<float> gates(query_heads * head_dimension);
-    std::vector<float> keys(kv_size), values(kv_size);
+    auto& queries = state.queries;
+    auto& gates = state.gates;
+    auto keys = std::span<float>(qkv).subspan(query_and_gate_size, kv_size);
+    auto values = std::span<float>(qkv).subspan(query_and_gate_size + kv_size, kv_size);
     qwen35_split_query_gate_f32(std::span<const float>(qkv).first(query_and_gate_size),
                                   query_heads, head_dimension, queries, gates);
-    std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
-    std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
+
 
     const auto& q_norm_weight = weights.tensor(name("attn_q_norm", "weight")).values;
     const auto& k_norm_weight = weights.tensor(name("attn_k_norm", "weight")).values;
@@ -254,25 +343,27 @@ void qwen35_full_attention_block_step_f32(
     }
 
     const auto position = state.position;
+    const auto rotary_dimensions = static_cast<std::size_t>(config.rope_dimension_count);
+    prepare_text_rope(state, rotary_dimensions, position, config.rope_frequency_base);
     for (std::size_t head = 0; head < query_heads; ++head) {
         auto query = std::span<float>(queries).subspan(head * head_dimension, head_dimension);
         rms_norm_f32(query, q_norm_weight, 1.0e-6F, query);
-        apply_text_rope(query, static_cast<std::size_t>(config.rope_dimension_count),
-                        position, config.rope_frequency_base);
+        apply_text_rope(query, rotary_dimensions, state.rope_cosine, state.rope_sine);
     }
     for (std::size_t head = 0; head < kv_heads; ++head) {
         auto key = std::span<float>(keys).subspan(head * head_dimension, head_dimension);
         rms_norm_f32(key, k_norm_weight, 1.0e-6F, key);
-        apply_text_rope(key, static_cast<std::size_t>(config.rope_dimension_count),
-                        position, config.rope_frequency_base);
+        apply_text_rope(key, rotary_dimensions, state.rope_cosine, state.rope_sine);
     }
 
     const auto cache_base = position * kv_heads * head_dimension;
     std::copy(keys.begin(), keys.end(), state.keys.begin() + static_cast<std::ptrdiff_t>(cache_base));
     std::copy(values.begin(), values.end(), state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
 
-    std::vector<float> attended(query_heads * head_dimension);
-    std::vector<float> scores(position + 1U), probabilities(position + 1U);
+    auto& attended = state.attended;
+    std::fill(attended.begin(), attended.end(), 0.0F);
+    auto scores = std::span<float>(state.scores).first(position + 1U);
+    auto probabilities = std::span<float>(state.probabilities).first(position + 1U);
     const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
     constexpr std::size_t queries_per_kv_head = query_heads / kv_heads;
 
@@ -282,8 +373,7 @@ void qwen35_full_attention_block_step_f32(
         for (std::size_t token = 0; token <= position; ++token) {
             const auto offset = (token * kv_heads + kv_head) * head_dimension;
             const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
-            float score = 0.0F;
-            for (std::size_t d = 0; d < head_dimension; ++d) score += query[d] * key[d];
+            const float score = qwen35_attention_dot_f32(query, key);
             scores[token] = score * score_scale;
         }
         softmax_f32(scores, probabilities);
@@ -292,21 +382,20 @@ void qwen35_full_attention_block_step_f32(
             const auto offset = (token * kv_heads + kv_head) * head_dimension;
             const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
             const float probability = probabilities[token];
-            for (std::size_t d = 0; d < head_dimension; ++d) {
-                output_head[d] += probability * value[d];
-            }
+            qwen35_attention_weighted_accumulate_f32(
+                output_head, value, probability);
         }
     }
 
-    std::vector<float> gated(attended.size());
+    auto& gated = state.gated;
     sigmoid_f32(gates, gated);
     for (std::size_t i = 0; i < gated.size(); ++i) gated[i] *= attended[i];
 
-    std::vector<float> projected(embedding);
+    auto& projected = state.projected;
     weights.linear(name("attn_output", "weight"), gated, 1, projected);
-    std::vector<float> after_attention(embedding);
+    auto& after_attention = state.after_attention;
     add_residual(hidden, projected, after_attention);
-    run_feed_forward(weights, layer_index, config, after_attention, output);
+    run_feed_forward(weights, layer_index, config, after_attention, output, state.feed_forward);
     state.position += 1U;
 }
 
@@ -416,17 +505,17 @@ void qwen35_full_attention_block_prefill_f32(
         std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
 
         const auto position = state.position;
+        const auto rotary_dimensions = static_cast<std::size_t>(config.rope_dimension_count);
+        prepare_text_rope(state, rotary_dimensions, position, config.rope_frequency_base);
         for (std::size_t head = 0; head < query_heads; ++head) {
             auto query = std::span<float>(queries).subspan(head * head_dimension, head_dimension);
             rms_norm_f32(query, q_norm_weight, 1.0e-6F, query);
-            apply_text_rope(query, static_cast<std::size_t>(config.rope_dimension_count),
-                            position, config.rope_frequency_base);
+            apply_text_rope(query, rotary_dimensions, state.rope_cosine, state.rope_sine);
         }
         for (std::size_t head = 0; head < kv_heads; ++head) {
             auto key = std::span<float>(keys).subspan(head * head_dimension, head_dimension);
             rms_norm_f32(key, k_norm_weight, 1.0e-6F, key);
-            apply_text_rope(key, static_cast<std::size_t>(config.rope_dimension_count),
-                            position, config.rope_frequency_base);
+            apply_text_rope(key, rotary_dimensions, state.rope_cosine, state.rope_sine);
         }
 
         const auto cache_base = position * kv_heads * head_dimension;
@@ -445,8 +534,7 @@ void qwen35_full_attention_block_prefill_f32(
             for (std::size_t key_position = 0; key_position <= position; ++key_position) {
                 const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
                 const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
-                float score = 0.0F;
-                for (std::size_t d = 0; d < head_dimension; ++d) score += query[d] * key[d];
+                const float score = qwen35_attention_dot_f32(query, key);
                 scores[key_position] = score * score_scale;
             }
             softmax_f32(scores, probabilities);
@@ -456,9 +544,8 @@ void qwen35_full_attention_block_prefill_f32(
                 const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
                 const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
                 const float probability = probabilities[key_position];
-                for (std::size_t d = 0; d < head_dimension; ++d) {
-                    output_head[d] += probability * value[d];
-                }
+                qwen35_attention_weighted_accumulate_f32(
+                    output_head, value, probability);
             }
         }
         sigmoid_f32(gates, gates);
