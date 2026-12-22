@@ -79,6 +79,18 @@ void ggml_q4_k_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+void ggml_q4_k_repack_rows_interleaved8_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked);
+void ggml_q4_k_matvec_interleaved8_f32_avx2(
+    std::span<const std::byte> interleaved,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
 // Q4_K weights × a feature-major batch of Q8_K-quantized activation columns.
 void ggml_q4_k_matmul_f32_avx2(
     std::span<const std::byte> encoded,

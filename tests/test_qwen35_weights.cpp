@@ -1,4 +1,5 @@
 #include "inference/model/qwen35_weights.hpp"
+#include "inference/cpu/cpu_features.hpp"
 #include "inference/model/dequantize.hpp"
 
 #include <algorithm>
@@ -916,6 +917,86 @@ void test_q4k_single_token_row_pair_tail_matches_decoder() {
 }
 
 
+void test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 16U;
+    constexpr std::size_t blocks_per_row = columns / 256U;
+    constexpr std::size_t row_bytes = blocks_per_row * 144U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64U;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q4.interleaved8.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = rows * columns;
+    weight.ggml_type = 12U;
+    weight.offset = 0U;
+    weight.absolute_file_offset = 64U;
+    weight.byte_size = rows * row_bytes;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            append_q4k_superblock(
+                model.tensor_storage,
+                static_cast<std::uint8_t>((row * 17U + block * 29U + 11U) & 0xffU));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns);
+    for (std::size_t i = 0; i < columns; ++i) {
+        input[i] = static_cast<float>(static_cast<int>(i % 37U) - 18) / 23.0F;
+    }
+
+    std::vector<float> output(rows);
+    weights.linear("test.q4.interleaved8.weight", input, 1U, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(256U);
+    for (std::size_t row = 0; row < rows; ++row) {
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const auto block_payload = payload.subspan(
+                row * row_bytes + block * 144U, 144U);
+            inference::dequantize_ggml_to_f32(12U, block_payload, decoded);
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                const float product =
+                    decoded[feature] * input[block * 256U + feature];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+        }
+        const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+        require(std::abs(output[row] - expected) <= allowed_error,
+                "Q4_K interleaved 8-row decode matches the dequantized reference");
+    }
+
+    const auto capabilities = inference::detect_cpu_capabilities();
+    const bool has_required_isa =
+        capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported;
+    if (has_required_isa) {
+        require(weights.q4k_interleaved8_cached_bytes() == payload.size(),
+                "Q4_K decode caches one interleaved copy per quantized tensor");
+    } else {
+        require(weights.q4k_interleaved8_cached_bytes() == 0U,
+                "Q4_K interleaving cache stays unused without the required AVX2 features");
+    }
+
+    std::vector<float> repeated(rows);
+    weights.linear("test.q4.interleaved8.weight", input, 1U, repeated);
+    require(repeated == output, "Q4_K interleaved decode returns repeatable cached output");
+    require(weights.q4k_interleaved8_cached_bytes()
+                == (has_required_isa ? payload.size() : 0U),
+            "Q4_K interleaved weights are not repacked on every decode token");
+}
+
+
 void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
     const auto model = make_q4k_model();
     inference::Qwen35WeightStore weights(model);
@@ -1072,6 +1153,7 @@ int main() {
         test_q4k_parallel_q8_activation_integer_dot_matches_reference();
         test_q4k_direct_matvec_matches_decoder_with_minimums();
         test_q4k_single_token_row_pair_tail_matches_decoder();
+        test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();

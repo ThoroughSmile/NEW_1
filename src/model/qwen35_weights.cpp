@@ -240,6 +240,30 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                if (batch_size == 1U && output_features % 8U == 0U) {
+                    constexpr std::uint64_t max_interleaved_cache_bytes =
+                        2ULL * 1024ULL * 1024ULL * 1024ULL;
+                    auto cached = q4k_interleaved8_cache_.find(weight_name);
+                    if (cached == q4k_interleaved8_cache_.end()
+                        && q4k_interleaved8_cached_bytes_ <= max_interleaved_cache_bytes
+                        && payload.size() <= max_interleaved_cache_bytes
+                            - q4k_interleaved8_cached_bytes_) {
+                        std::vector<std::byte> repacked(payload.size());
+                        ggml_q4_k_repack_rows_interleaved8_avx2(
+                            payload, output_features, input_features, repacked);
+                        auto inserted = q4k_interleaved8_cache_.emplace(
+                            std::string(weight_name), std::move(repacked));
+                        cached = inserted.first;
+                        if (inserted.second) {
+                            q4k_interleaved8_cached_bytes_ += cached->second.size();
+                        }
+                    }
+                    if (cached != q4k_interleaved8_cache_.end()) {
+                        ggml_q4_k_matvec_interleaved8_f32_avx2(
+                            cached->second, output_features, input_features, input, output);
+                        return;
+                    }
+                }
                 ggml_q4_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
