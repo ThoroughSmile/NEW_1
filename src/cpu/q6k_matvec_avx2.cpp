@@ -66,9 +66,8 @@ struct QuantizedQ8KBlock {
 
 struct alignas(32) Q6KActivationTile {
     std::array<float, 8> scales{};
-    std::array<std::int8_t, 2048> values{};
-    // [16-value Q8_K subblock][token lane].
-    std::array<std::int16_t, 128> sums{};
+    // Unsigned Q8 values biased by +128 for the signed-weight AVX2 dot path.
+    std::array<std::uint8_t, 2048> values{};
 };
 
 std::vector<QuantizedQ8KBlock> quantize_q8k(std::span<const float> input) {
@@ -257,13 +256,12 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
 
                 const std::size_t value_offset =
                     (feature / 4U) * 32U + (feature % 4U);
-                const std::size_t sum_offset = (feature / 16U) * tokens_per_tile;
                 for (std::size_t lane = 0; lane < valid_lanes; ++lane) {
-                    const auto value = static_cast<std::int8_t>(quantized_lanes[lane]);
-                    tile.values[value_offset + lane * 4U] = value;
-                    tile.sums[sum_offset + lane] = static_cast<std::int16_t>(
-                        static_cast<int>(tile.sums[sum_offset + lane])
-                        + static_cast<int>(value));
+                    // Q6_K's signed weights are dotted with unsigned Q8
+                    // activations biased by +128. The weight-side offset
+                    // correction is calculated once per weight block below.
+                    tile.values[value_offset + lane * 4U] =
+                        static_cast<std::uint8_t>(quantized_lanes[lane] + 128);
                 }
             }
         }
@@ -610,23 +608,53 @@ void q6k_rows_q8k_batched_token_tiles(
                 _mm256_and_si256(_mm256_srli_epi16(ql3, 4), low_nibble), qh13);
             const __m256i q_values[8] = {q0, q1, q2, q3, q4, q5, q6, q7};
 
-            alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q_bytes{};
-            std::array<std::array<std::uint32_t, 8>, 8> q_patterns{};
+            alignas(16) std::array<std::int8_t, 16> scale_bytes{};
+            _mm_store_si128(
+                reinterpret_cast<__m128i*>(scale_bytes.data()), scales);
+
+            // Move Q6_K's -32 weight offset to the activation side. The
+            // activations are pre-biased by +128, so only one weight-only
+            // correction is needed per 256-value block, not per token tile.
+            const __m256i q6_bias = _mm256_set1_epi8(32);
+            const __m128i ones8 = _mm_set1_epi8(1);
+            const __m128i ones16 = _mm_set1_epi16(1);
+            const auto sum_four_i32 = [](__m128i value) noexcept {
+                value = _mm_hadd_epi32(value, value);
+                value = _mm_hadd_epi32(value, value);
+                return _mm_cvtsi128_si32(value);
+            };
+
+            alignas(32) std::array<std::array<std::int8_t, 32>, 8> q_bytes{};
+            std::array<std::array<std::int32_t, 8>, 8> q_patterns{};
+            std::int32_t weighted_q6_sum = 0;
             for (std::size_t piece = 0; piece < 8U; ++piece) {
-                _mm256_storeu_si256(
+                const __m256i signed_weights =
+                    _mm256_sub_epi8(q_values[piece], q6_bias);
+                _mm256_store_si256(
                     reinterpret_cast<__m256i*>(q_bytes[piece].data()),
-                    q_values[piece]);
+                    signed_weights);
                 for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
                     std::memcpy(
                         &q_patterns[piece][chunk],
                         q_bytes[piece].data() + chunk * 4U,
-                        sizeof(std::uint32_t));
+                        sizeof(std::int32_t));
                 }
-            }
 
-            alignas(16) std::array<std::int8_t, 16> scale_bytes{};
-            _mm_store_si128(
-                reinterpret_cast<__m128i*>(scale_bytes.data()), scales);
+                // The low/high 16-value halves have independent Q6 scales.
+                const __m128i low_values = _mm256_castsi256_si128(signed_weights);
+                const __m128i high_values = _mm256_extracti128_si256(signed_weights, 1);
+                const __m128i low_pairs = _mm_maddubs_epi16(ones8, low_values);
+                const __m128i high_pairs = _mm_maddubs_epi16(ones8, high_values);
+                const __m128i low_quads = _mm_madd_epi16(low_pairs, ones16);
+                const __m128i high_quads = _mm_madd_epi16(high_pairs, ones16);
+                const int scale0 = static_cast<int>(scale_bytes[piece * 2U]);
+                const int scale1 = static_cast<int>(scale_bytes[piece * 2U + 1U]);
+                weighted_q6_sum += sum_four_i32(low_quads) * scale0
+                    + sum_four_i32(high_quads) * scale1;
+            }
+            const std::int32_t weight_offset_correction = weighted_q6_sum * 128;
+            const __m256i weight_offset_vector =
+                _mm256_set1_epi32(weight_offset_correction);
             const float weight_scale = q6_half_to_float(q6_u16(packed, 208U));
 
             const __m256 weight_scale_vector = _mm256_set1_ps(weight_scale);
@@ -643,9 +671,7 @@ void q6k_rows_q8k_batched_token_tiles(
                     : nullptr;
 
                 __m256i integer_sum0 = _mm256_setzero_si256();
-                __m256i correction_sum0 = _mm256_setzero_si256();
                 __m256i integer_sum1 = _mm256_setzero_si256();
-                __m256i correction_sum1 = _mm256_setzero_si256();
 
                 for (std::size_t piece = 0; piece < 8U; ++piece) {
                     const int scale0 = static_cast<int>(scale_bytes[piece * 2U]);
@@ -654,10 +680,6 @@ void q6k_rows_q8k_batched_token_tiles(
                         _mm256_set1_epi16(static_cast<short>(scale0));
                     const __m256i scale_vector1 =
                         _mm256_set1_epi16(static_cast<short>(scale1));
-                    const __m256i scale_vector0_i32 =
-                        _mm256_set1_epi32(scale0);
-                    const __m256i scale_vector1_i32 =
-                        _mm256_set1_epi32(scale1);
 
                     for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
                         const __m256i q6_values = _mm256_set1_epi32(
@@ -670,7 +692,7 @@ void q6k_rows_q8k_batched_token_tiles(
                             reinterpret_cast<const __m256i*>(
                                 activation0.values.data() + activation_offset));
                         const __m256i paired_products0 =
-                            _mm256_maddubs_epi16(q6_values, q8_values0);
+                            _mm256_maddubs_epi16(q8_values0, q6_values);
                         const __m256i scaled_products0 = _mm256_madd_epi16(
                             paired_products0, q6_scale);
                         integer_sum0 = _mm256_add_epi32(
@@ -681,7 +703,7 @@ void q6k_rows_q8k_batched_token_tiles(
                                 reinterpret_cast<const __m256i*>(
                                     activation1->values.data() + activation_offset));
                             const __m256i paired_products1 =
-                                _mm256_maddubs_epi16(q6_values, q8_values1);
+                                _mm256_maddubs_epi16(q8_values1, q6_values);
                             const __m256i scaled_products1 = _mm256_madd_epi16(
                                 paired_products1, q6_scale);
                             integer_sum1 = _mm256_add_epi32(
@@ -689,46 +711,11 @@ void q6k_rows_q8k_batched_token_tiles(
                         }
                     }
 
-                    const __m128i sum0_16 = _mm_loadu_si128(
-                        reinterpret_cast<const __m128i*>(
-                            activation0.sums.data() + piece * 16U));
-                    const __m128i sum1_16 = _mm_loadu_si128(
-                        reinterpret_cast<const __m128i*>(
-                            activation0.sums.data() + piece * 16U + 8U));
-                    const __m256i sum0 = _mm256_cvtepi16_epi32(sum0_16);
-                    const __m256i sum1 = _mm256_cvtepi16_epi32(sum1_16);
-                    const __m256i correction0 = _mm256_mullo_epi32(
-                        sum0, scale_vector0_i32);
-                    const __m256i correction1 = _mm256_mullo_epi32(
-                        sum1, scale_vector1_i32);
-                    correction_sum0 = _mm256_add_epi32(
-                        correction_sum0,
-                        _mm256_add_epi32(correction0, correction1));
 
-                    if (has_second_tile) {
-                        const __m128i sum0_second = _mm_loadu_si128(
-                            reinterpret_cast<const __m128i*>(
-                                activation1->sums.data() + piece * 16U));
-                        const __m128i sum1_second = _mm_loadu_si128(
-                            reinterpret_cast<const __m128i*>(
-                                activation1->sums.data() + piece * 16U + 8U));
-                        const __m256i sum0_second32 =
-                            _mm256_cvtepi16_epi32(sum0_second);
-                        const __m256i sum1_second32 =
-                            _mm256_cvtepi16_epi32(sum1_second);
-                        const __m256i correction0_second = _mm256_mullo_epi32(
-                            sum0_second32, scale_vector0_i32);
-                        const __m256i correction1_second = _mm256_mullo_epi32(
-                            sum1_second32, scale_vector1_i32);
-                        correction_sum1 = _mm256_add_epi32(
-                            correction_sum1,
-                            _mm256_add_epi32(
-                                correction0_second, correction1_second));
-                    }
                 }
 
                 integer_sum0 = _mm256_sub_epi32(
-                    integer_sum0, _mm256_slli_epi32(correction_sum0, 5));
+                    integer_sum0, weight_offset_vector);
                 const __m256 activation_scales0 = _mm256_mul_ps(
                     _mm256_loadu_ps(activation0.scales.data()),
                     weight_scale_vector);
@@ -742,7 +729,7 @@ void q6k_rows_q8k_batched_token_tiles(
 
                 if (has_second_tile) {
                     integer_sum1 = _mm256_sub_epi32(
-                        integer_sum1, _mm256_slli_epi32(correction_sum1, 5));
+                        integer_sum1, weight_offset_vector);
                     const __m256 activation_scales1 = _mm256_mul_ps(
                         _mm256_loadu_ps(activation1->scales.data()),
                         weight_scale_vector);
