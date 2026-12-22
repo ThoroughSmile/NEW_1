@@ -4,6 +4,7 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <array>
 #include <cmath>
 #include <bit>
@@ -196,6 +197,9 @@ inline __m256 q4k_load_half8_rearranged(
 
 
 
+QuantizedQ8KActivationBlock quantize_q8k_activation_block(
+    std::span<const float> source);
+
 // Q4_K batched AVX2 GEMM adapted from ggml-org/llama.cpp (MIT), pinned at
 // d0a75b311e636c2aee571ba7ef0b555a60370523. Its eight-row weight format is already used by this engine's
 // single-token Q4_K path. The corresponding MIT notice is retained in
@@ -211,7 +215,6 @@ void q4k_quantize_q8k_x4(
     std::span<const float> input,
     std::size_t batch_size,
     std::size_t token_start,
-    std::size_t columns,
     std::size_t block_index,
     Q8KInterleavedBlock4& destination) {
     std::array<QuantizedQ8KActivationBlock, 4> source_blocks{};
@@ -258,6 +261,9 @@ void q4k_gemm_interleaved8_avx2(
     int nc) {
     constexpr int QK_K = 256;
     const int nb = n / QK_K;
+    constexpr std::uint32_t kmask1 = 0x3f3f3f3fU;
+    constexpr std::uint32_t kmask2 = 0x0f0f0f0fU;
+    constexpr std::uint32_t kmask3 = 0x03030303U;
     assert(n % QK_K == 0);
     assert(nr % 4 == 0);
     assert(nc % 8 == 0);
@@ -2087,7 +2093,7 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     for (std::size_t group = 0; group < activation_groups; ++group) {
         for (std::size_t block = 0; block < blocks_per_row; ++block) {
             q4k_quantize_q8k_x4(
-                input, batch_size, group * 4U, columns, block,
+                input, batch_size, group * 4U, block,
                 activations[group * blocks_per_row + block]);
         }
     }
