@@ -637,11 +637,6 @@ void q4k_gemm_interleaved8_avx2(
                 acc_rows[i] = _mm256_setzero_ps();
             }
 
-            __m256 acc_min_rows[16];
-            for (int i = 0; i < 16; i++) {
-                acc_min_rows[i] = _mm256_setzero_ps();
-            }
-
             // For super block
             for (std::int64_t b = 0; b < nb; b++) {
 
@@ -943,10 +938,10 @@ void q4k_gemm_interleaved8_avx2(
                         __m256i iacc_row_min_2 = _mm256_madd_epi16(_mm256_shuffle_epi32(lhs_bsums_hsum_0123_01, 170), mins_01);
                         __m256i iacc_row_min_3 = _mm256_madd_epi16(_mm256_shuffle_epi32(lhs_bsums_hsum_0123_01, 255), mins_01);
 
-                        acc_min_rows[rp * 4] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_0), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 0)), acc_min_rows[rp * 4]);
-                        acc_min_rows[rp * 4 + 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_1), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 85)), acc_min_rows[rp * 4 + 1]);
-                        acc_min_rows[rp * 4 + 2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_2), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 170)), acc_min_rows[rp * 4 + 2]);
-                        acc_min_rows[rp * 4 + 3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_3), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 255)), acc_min_rows[rp * 4 + 3]);
+                        acc_rows[rp * 4] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_0), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 0)), acc_rows[rp * 4]);
+                        acc_rows[rp * 4 + 1] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_1), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 85)), acc_rows[rp * 4 + 1]);
+                        acc_rows[rp * 4 + 2] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_2), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 170)), acc_rows[rp * 4 + 2]);
+                        acc_rows[rp * 4 + 3] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_3), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 255)), acc_rows[rp * 4 + 3]);
 
                     }
                 }
@@ -955,13 +950,13 @@ void q4k_gemm_interleaved8_avx2(
             // Avoid the token-major scratch matrix and the later whole-result transpose.
             __m256 output_tile[8];
             for (int i = 0; i < 8; ++i) {
-                output_tile[i] = _mm256_sub_ps(acc_rows[i], acc_min_rows[i]);
+                output_tile[i] = acc_rows[i];
             }
             q4k_store_output_8x8_avx2(
                 s, bs, static_cast<std::size_t>(x) * 8U,
                 static_cast<std::size_t>(y) * 4U, output_tile);
             for (int i = 0; i < 8; ++i) {
-                output_tile[i] = _mm256_sub_ps(acc_rows[i + 8], acc_min_rows[i + 8]);
+                output_tile[i] = acc_rows[i + 8];
             }
             q4k_store_output_8x8_avx2(
                 s, bs, static_cast<std::size_t>(x) * 8U,
@@ -980,11 +975,6 @@ void q4k_gemm_interleaved8_avx2(
             __m256 acc_rows[4];
             for (int i = 0; i < 4; i++) {
                 acc_rows[i] = _mm256_setzero_ps();
-            }
-
-            __m256 acc_min_rows[4];
-            for (int i = 0; i < 4; i++) {
-                acc_min_rows[i] = _mm256_setzero_ps();
             }
 
             for (std::int64_t b = 0; b < nb; b++) {
@@ -1284,17 +1274,17 @@ void q4k_gemm_interleaved8_avx2(
                     __m256i iacc_row_min_2 = _mm256_madd_epi16(_mm256_shuffle_epi32(lhs_bsums_hsum_0123_01, 170), mins_01);
                     __m256i iacc_row_min_3 = _mm256_madd_epi16(_mm256_shuffle_epi32(lhs_bsums_hsum_0123_01, 255), mins_01);
 
-                    acc_min_rows[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_0), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 0)), acc_min_rows[0]);
-                    acc_min_rows[1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_1), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 85)), acc_min_rows[1]);
-                    acc_min_rows[2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_2), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 170)), acc_min_rows[2]);
-                    acc_min_rows[3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_3), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 255)), acc_min_rows[3]);
+                    acc_rows[0] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_0), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 0)), acc_rows[0]);
+                    acc_rows[1] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_1), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 85)), acc_rows[1]);
+                    acc_rows[2] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_2), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 170)), acc_rows[2]);
+                    acc_rows[3] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_row_min_3), _mm256_mul_ps(col_dmin_f32, _mm256_shuffle_ps(row_scale_f32, row_scale_f32, 255)), acc_rows[3]);
                 }
             }
 
             // Store the final four-token tile directly into feature-major output.
             __m256 output_tile[4];
             for (int i = 0; i < 4; ++i) {
-                output_tile[i] = _mm256_sub_ps(acc_rows[i], acc_min_rows[i]);
+                output_tile[i] = acc_rows[i];
             }
             q4k_store_output_4x8_avx2(
                 s, bs, static_cast<std::size_t>(x) * 8U,
