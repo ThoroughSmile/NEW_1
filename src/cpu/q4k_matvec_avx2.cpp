@@ -217,6 +217,76 @@ static_assert(sizeof(Q8KInterleavedBlock4) == 1168U);
  * pinned revision d0a75b311e636c2aee571ba7ef0b555a60370523. The upstream AVX2 routine writes directly into the
  * Q8_Kx4 layout consumed by the matching Q4_K 8x8 GEMM kernel.
  */
+
+/*
+ * The engine stores activations as [feature, token], while the upstream
+ * Q8_Kx4 quantizer consumes four contiguous token rows. Transpose one
+ * 8-feature x 4-token tile at a time with AVX2 instead of materializing a
+ * full token-major copy of the input matrix for every Q4_K projection.
+ */
+void q4k_transpose_feature_major_x4(
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::size_t token_start,
+    std::size_t feature_start,
+    float* token_major_tile) {
+    constexpr std::size_t tile_features = 256U;
+    if (input.empty() || batch_size < 4U
+        || token_start > batch_size - 4U
+        || feature_start > input.size() / batch_size
+        || tile_features > input.size() / batch_size - feature_start
+        || token_major_tile == nullptr) {
+        throw std::invalid_argument("Q4_K activation transpose dimensions are invalid.");
+    }
+
+    const __m128 sign_mask = _mm_set1_ps(-0.0F);
+    const __m128 finite_limit = _mm_set1_ps(std::numeric_limits<float>::max());
+
+    for (std::size_t feature = 0; feature < tile_features; feature += 8U) {
+        __m128 a0 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 0U) * batch_size + token_start);
+        __m128 a1 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 1U) * batch_size + token_start);
+        __m128 a2 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 2U) * batch_size + token_start);
+        __m128 a3 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 3U) * batch_size + token_start);
+        __m128 b0 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 4U) * batch_size + token_start);
+        __m128 b1 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 5U) * batch_size + token_start);
+        __m128 b2 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 6U) * batch_size + token_start);
+        __m128 b3 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 7U) * batch_size + token_start);
+
+        const auto validate = [&](const __m128 values) {
+            const __m128 absolute = _mm_andnot_ps(sign_mask, values);
+            return _mm_movemask_ps(_mm_cmple_ps(absolute, finite_limit)) == 0x0f;
+        };
+        if (!validate(a0) || !validate(a1) || !validate(a2) || !validate(a3)
+            || !validate(b0) || !validate(b1) || !validate(b2) || !validate(b3)) {
+            throw std::invalid_argument("Q4_K batched input contains a non-finite activation.");
+        }
+
+        _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+        _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+
+        _mm256_storeu_ps(
+            token_major_tile + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a0), b0, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 256U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a1), b1, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 512U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a2), b2, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 768U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a3), b3, 1));
+    }
+}
+
 void q4k_quantize_q8k_4x8_avx2(
     const float* x,
     Q8KInterleavedBlock4* y,
@@ -2281,29 +2351,22 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
         throw std::invalid_argument("Q4_K interleaved activation dimensions overflow size_t.");
     }
 
-    // Q8_Kx4 holds four token rows in one packed block. The upstream GEMM
-    // consumes the complete prompt batch while reusing each interleaved
-    // eight-row weight tile, so split work by output-row tiles, not tokens.
-    // Upstream's quantizer consumes four contiguous token rows. The
-    // engine stores activations feature-major, so transpose once per linear
-    // projection, then quantize directly into the final interleaved format.
-    std::vector<float> token_major_input(input.size());
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < columns; ++feature) {
-            const float value = input[feature * batch_size + token];
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Q4_K batched input contains a non-finite activation.");
-            }
-            token_major_input[token * columns + feature] = value;
-        }
-    }
-
+    // Q8_Kx4 holds four token rows in one packed block. Build only one
+    // 256-feature tile at a time from the engine's feature-major activations;
+    // avoid copying the complete [features, tokens] matrix before every
+    // Q4_K projection.
     std::vector<Q8KInterleavedBlock4> activations(activation_groups * blocks_per_row);
+    alignas(32) std::array<float, 1024> token_major_tile{};
     for (std::size_t group = 0; group < activation_groups; ++group) {
-        q4k_quantize_q8k_4x8_avx2(
-            token_major_input.data() + group * 4U * columns,
-            activations.data() + group * blocks_per_row,
-            columns);
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            q4k_transpose_feature_major_x4(
+                input, batch_size, group * 4U, block * 256U,
+                token_major_tile.data());
+            q4k_quantize_q8k_4x8_avx2(
+                token_major_tile.data(),
+                &activations[group * blocks_per_row + block],
+                256U);
+        }
     }
 
     // Upstream GEMM stores [token, output-row]. The engine's linear API stores
