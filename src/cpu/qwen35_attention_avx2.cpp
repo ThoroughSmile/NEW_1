@@ -133,57 +133,7 @@ void qwen35_attention_weighted_accumulate_f32_avx2(
     }
 }
 
-void qwen35_attention_weighted_sum_f32_avx2(
-    std::span<float> output,
-    const float* first_value,
-    std::size_t value_stride,
-    std::span<const float> probabilities) {
-    constexpr std::size_t feature_tile = 64U;
-    if (output.empty() || output.size() % feature_tile != 0U
-        || first_value == nullptr || value_stride < output.size()
-        || probabilities.empty()) {
-        throw std::invalid_argument("Attention AVX2 weighted-sum dimensions are invalid.");
-    }
 
-    // Keep 64 output features in registers while consuming all causal values.
-    // This preserves each feature's probability/value FMA order but eliminates
-    // a load/store of the output vector for every key position.
-    for (std::size_t feature_base = 0; feature_base < output.size();
-         feature_base += feature_tile) {
-        __m256 sum0 = _mm256_setzero_ps();
-        __m256 sum1 = _mm256_setzero_ps();
-        __m256 sum2 = _mm256_setzero_ps();
-        __m256 sum3 = _mm256_setzero_ps();
-        __m256 sum4 = _mm256_setzero_ps();
-        __m256 sum5 = _mm256_setzero_ps();
-        __m256 sum6 = _mm256_setzero_ps();
-        __m256 sum7 = _mm256_setzero_ps();
-
-        for (std::size_t position = 0; position < probabilities.size(); ++position) {
-            const __m256 weight = _mm256_set1_ps(probabilities[position]);
-            const float* values = first_value
-                + position * value_stride + feature_base;
-            sum0 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 0U), sum0);
-            sum1 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 8U), sum1);
-            sum2 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 16U), sum2);
-            sum3 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 24U), sum3);
-            sum4 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 32U), sum4);
-            sum5 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 40U), sum5);
-            sum6 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 48U), sum6);
-            sum7 = _mm256_fmadd_ps(weight, _mm256_loadu_ps(values + 56U), sum7);
-        }
-
-        float* destination = output.data() + feature_base;
-        _mm256_storeu_ps(destination + 0U, sum0);
-        _mm256_storeu_ps(destination + 8U, sum1);
-        _mm256_storeu_ps(destination + 16U, sum2);
-        _mm256_storeu_ps(destination + 24U, sum3);
-        _mm256_storeu_ps(destination + 32U, sum4);
-        _mm256_storeu_ps(destination + 40U, sum5);
-        _mm256_storeu_ps(destination + 48U, sum6);
-        _mm256_storeu_ps(destination + 56U, sum7);
-    }
-}
 
 
 } // namespace inference
