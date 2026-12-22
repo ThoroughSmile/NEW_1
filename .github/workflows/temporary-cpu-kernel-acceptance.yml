@@ -74,9 +74,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine.log
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine.log
           else
-            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine.log
+            ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine.log
           fi
       - name: Checkout prior best-known engine
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
@@ -101,8 +101,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_best.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1 32 2>&1 | tee short_context_engine_repeat.log
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -150,7 +150,7 @@ jobs:
           else
             GENERATOR="./build/inference_generate"
           fi
-          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_engine.log
+          "$GENERATOR" ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_engine.log
           PROMPT_TOKENS=$(python - <<'PY'
           import pathlib
           import re
@@ -169,8 +169,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_best.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee long_context_engine_repeat.log
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -262,10 +262,21 @@ jobs:
               llama_decode = metric(
                   llama_log, "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND"
               )
-              llama_ratios.extend((
-                  llama_prefill / candidate_prefill,
-                  candidate_decode / llama_decode,
-              ))
+              llama_prefill_ratio = llama_prefill / candidate_prefill
+              llama_decode_ratio = candidate_decode / llama_decode
+              llama_ratios.extend((llama_prefill_ratio, llama_decode_ratio))
+              print(
+                  f"{context.upper()}_CANDIDATE_PREFILL_MS={candidate_prefill:.3f} "
+                  f"{context.upper()}_CANDIDATE_DECODE_TOKENS_PER_SECOND={candidate_decode:.3f}"
+              )
+              print(
+                  f"{context.upper()}_LLAMA_CPP_PREFILL_MS={llama_prefill:.3f} "
+                  f"{context.upper()}_LLAMA_CPP_DECODE_TOKENS_PER_SECOND={llama_decode:.3f}"
+              )
+              print(
+                  f"{context.upper()}_PREFILL_VS_LLAMA_CPP={llama_prefill_ratio * 100:.2f}% "
+                  f"{context.upper()}_DECODE_VS_LLAMA_CPP={llama_decode_ratio * 100:.2f}%"
+              )
 
           def geomean(values):
               return math.prod(values) ** (1.0 / len(values))
