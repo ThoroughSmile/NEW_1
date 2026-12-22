@@ -147,18 +147,24 @@ std::vector<QuantizedQ8KBlock> quantize_q8k(std::span<const float> input) {
     return blocks;
 }
 
-std::vector<Q6KActivationTile> q6k_make_activation_tiles(
-    std::span<const QuantizedQ8KBlock> activations,
+// Quantize eight adjacent tokens directly from the engine's feature-major
+// activation matrix into the tiled Q8_K layout consumed by the Q6_K GEMM.
+// This removes the per-token gather buffers and the separate tile-repacking pass.
+std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
+    std::span<const float> input,
     std::size_t batch_size,
-    std::size_t blocks_per_row) {
+    std::size_t columns) {
+    constexpr std::size_t block_elements = 256U;
     constexpr std::size_t tokens_per_tile = 8U;
-    if (batch_size == 0
+    if (batch_size == 0U
         || batch_size > std::numeric_limits<std::size_t>::max() - (tokens_per_tile - 1U)
-        || batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_row
-        || activations.size() != batch_size * blocks_per_row) {
-        throw std::invalid_argument("Q6_K activation tile dimensions are invalid.");
+        || columns == 0U || columns % block_elements != 0U
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size) {
+        throw std::invalid_argument("Q6_K feature-major activation dimensions are invalid.");
     }
 
+    const std::size_t blocks_per_row = columns / block_elements;
     const std::size_t token_tiles =
         (batch_size + tokens_per_tile - 1U) / tokens_per_tile;
     if (blocks_per_row > std::numeric_limits<std::size_t>::max() / token_tiles) {
@@ -166,23 +172,98 @@ std::vector<Q6KActivationTile> q6k_make_activation_tiles(
     }
 
     std::vector<Q6KActivationTile> tiles(blocks_per_row * token_tiles);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
+    const __m256i minimum_quant = _mm256_set1_epi32(-127);
+    const __m256i maximum_quant = _mm256_set1_epi32(127);
+
+    alignas(32) float maximum_lanes[8];
+    alignas(32) float signed_maximum_lanes[8];
+    alignas(32) float inverse_scale_lanes[8];
+    alignas(32) std::int32_t quantized_lanes[8];
+
     for (std::size_t block = 0; block < blocks_per_row; ++block) {
+        const std::size_t feature_start = block * block_elements;
         for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
+            const std::size_t token_start = tile_index * tokens_per_tile;
+            const std::size_t valid_lanes =
+                std::min(tokens_per_tile, batch_size - token_start);
+            const int valid_bits = (1 << static_cast<int>(valid_lanes)) - 1;
+            const __m256i lane_mask = _mm256_setr_epi32(
+                valid_lanes > 0U ? -1 : 0,
+                valid_lanes > 1U ? -1 : 0,
+                valid_lanes > 2U ? -1 : 0,
+                valid_lanes > 3U ? -1 : 0,
+                valid_lanes > 4U ? -1 : 0,
+                valid_lanes > 5U ? -1 : 0,
+                valid_lanes > 6U ? -1 : 0,
+                valid_lanes > 7U ? -1 : 0);
+            const auto load_tokens = [&](std::size_t feature) noexcept {
+                const float* source =
+                    input.data() + (feature_start + feature) * batch_size + token_start;
+                return valid_lanes == tokens_per_tile
+                    ? _mm256_loadu_ps(source)
+                    : _mm256_maskload_ps(source, lane_mask);
+            };
+
             auto& tile = tiles[block * token_tiles + tile_index];
-            for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                const std::size_t token = tile_index * tokens_per_tile + lane;
-                if (token >= batch_size) continue;
-                const auto& activation = activations[token * blocks_per_row + block];
-                tile.scales[lane] = activation.scale;
-                for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-                    tile.sums[subblock * tokens_per_tile + lane] =
-                        activation.sums[subblock];
+            __m256 maximum_absolute = _mm256_setzero_ps();
+            __m256 signed_maximum = _mm256_setzero_ps();
+
+            // Find each token's absolute maximum and preserve the first
+            // signed value attaining it, matching quantize_q8k exactly.
+            for (std::size_t feature = 0; feature < block_elements; ++feature) {
+                const __m256 values = load_tokens(feature);
+                const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
+                const __m256 finite =
+                    _mm256_cmp_ps(absolute_values, finite_limit, _CMP_LE_OQ);
+                if ((_mm256_movemask_ps(finite) & valid_bits) != valid_bits) {
+                    throw std::invalid_argument(
+                        "Q6_K batched input contains a non-finite activation.");
                 }
-                for (std::size_t feature = 0; feature < 256U; ++feature) {
-                    const std::size_t chunk = feature / 4U;
-                    const std::size_t within_chunk = feature % 4U;
-                    tile.values[chunk * 32U + lane * 4U + within_chunk] =
-                        activation.values[feature];
+
+                const __m256 is_new_maximum =
+                    _mm256_cmp_ps(absolute_values, maximum_absolute, _CMP_GT_OQ);
+                signed_maximum =
+                    _mm256_blendv_ps(signed_maximum, values, is_new_maximum);
+                maximum_absolute =
+                    _mm256_max_ps(maximum_absolute, absolute_values);
+            }
+
+            _mm256_store_ps(maximum_lanes, maximum_absolute);
+            _mm256_store_ps(signed_maximum_lanes, signed_maximum);
+            std::fill(std::begin(inverse_scale_lanes),
+                      std::end(inverse_scale_lanes), 0.0F);
+            for (std::size_t lane = 0; lane < valid_lanes; ++lane) {
+                if (maximum_lanes[lane] == 0.0F) {
+                    continue;
+                }
+                const float inverse_scale = -127.0F / signed_maximum_lanes[lane];
+                inverse_scale_lanes[lane] = inverse_scale;
+                tile.scales[lane] = 1.0F / inverse_scale;
+            }
+            const __m256 inverse_scale = _mm256_load_ps(inverse_scale_lanes);
+
+            // Quantize one feature across eight tokens per instruction. The
+            // stores transpose directly into [32-feature piece][token][4 values].
+            for (std::size_t feature = 0; feature < block_elements; ++feature) {
+                const __m256 values = load_tokens(feature);
+                const __m256 scaled = _mm256_mul_ps(values, inverse_scale);
+                __m256i quantized = _mm256_cvtps_epi32(scaled);
+                quantized = _mm256_min_epi32(quantized, maximum_quant);
+                quantized = _mm256_max_epi32(quantized, minimum_quant);
+                _mm256_store_si256(
+                    reinterpret_cast<__m256i*>(quantized_lanes), quantized);
+
+                const std::size_t value_offset =
+                    (feature / 4U) * 32U + (feature % 4U);
+                const std::size_t sum_offset = (feature / 16U) * tokens_per_tile;
+                for (std::size_t lane = 0; lane < valid_lanes; ++lane) {
+                    const auto value = static_cast<std::int8_t>(quantized_lanes[lane]);
+                    tile.values[value_offset + lane * 4U] = value;
+                    tile.sums[sum_offset + lane] = static_cast<std::int16_t>(
+                        static_cast<int>(tile.sums[sum_offset + lane])
+                        + static_cast<int>(value));
                 }
             }
         }
@@ -740,28 +821,17 @@ void ggml_q6_k_matmul_f32_avx2(
     if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
         throw std::invalid_argument("Q6_K activation batch size overflows size_t.");
     }
-    std::vector<QuantizedQ8KBlock> activations(batch_size * blocks_per_row);
-    std::vector<float> activation_column(columns);
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < columns; ++feature) {
-            const float value = input[feature * batch_size + token];
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Q6_K batched input contains a non-finite activation.");
-            }
-            activation_column[feature] = value;
-        }
-        const auto packed = quantize_q8k(activation_column);
-        std::copy(packed.begin(), packed.end(),
-                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
-    }
 
     auto& pool = CpuThreadPool::instance();
     const auto available_threads = pool.concurrency();
     const auto operations = rows * columns;
+
+    // Prefill uses the direct feature-major packer. Single-token decode and
+    // small batches retain the established Q8_K quantizer and fallback GEMM.
     if (batch_size >= 8U) {
         const std::size_t token_tiles = (batch_size + 7U) / 8U;
-        auto tiled_activations = q6k_make_activation_tiles(
-            activations, batch_size, blocks_per_row);
+        auto tiled_activations =
+            q6k_quantize_feature_major_tiles_avx2(input, batch_size, columns);
         if (operations >= 750'000U && rows >= available_threads * 2U) {
             const auto grain = std::max<std::size_t>(
                 8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
@@ -776,6 +846,21 @@ void ggml_q6_k_matmul_f32_avx2(
             encoded, columns, tiled_activations, token_tiles,
             batch_size, output, 0, rows);
         return;
+    }
+
+    std::vector<QuantizedQ8KBlock> activations(batch_size * blocks_per_row);
+    std::vector<float> activation_column(columns);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float value = input[feature * batch_size + token];
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Q6_K batched input contains a non-finite activation.");
+            }
+            activation_column[feature] = value;
+        }
+        const auto packed = quantize_q8k(activation_column);
+        std::copy(packed.begin(), packed.end(),
+                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
     }
 
     if (operations >= 750'000U && rows >= available_threads * 2U) {
