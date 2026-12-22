@@ -635,6 +635,7 @@ void q6k_rows_q8k_batched_token_tiles(
                         accumulators[tile_index + 1U].data(), accumulated1);
                 }
             }
+        }
 
         for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
             alignas(32) float result[8];
