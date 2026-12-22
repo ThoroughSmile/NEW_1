@@ -470,46 +470,29 @@ std::vector<Q4KActivationTile> q4k_make_activation_tiles(
     for (std::size_t block = 0; block < blocks_per_row; ++block) {
         for (std::size_t tile_index = 0; tile_index < tile_count; ++tile_index) {
             auto& tile = tiles[block * tile_count + tile_index];
-            const std::size_t token_base = tile_index * tokens_per_tile;
-
             for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                const std::size_t token = token_base + lane;
-                if (token < batch_size) {
-                    tile.scales[lane] = activations[block * batch_size + token].scale;
-                }
-            }
+                const std::size_t token = tile_index * tokens_per_tile + lane;
+                if (token >= batch_size) continue;
+                const auto& activation = activations[block * batch_size + token];
+                tile.scales[lane] = activation.scale;
 
-            // Write each Q4 paired-sum group contiguously across token lanes.
-            for (std::size_t group = 0; group < 8U; ++group) {
-                for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                    const std::size_t token = token_base + lane;
-                    if (token >= batch_size) continue;
-                    const auto& activation = activations[block * batch_size + token];
+                for (std::size_t group = 0; group < 8U; ++group) {
                     tile.paired_sums[group * 16U + lane * 2U] =
                         activation.subblock_sums[group * 2U];
                     tile.paired_sums[group * 16U + lane * 2U + 1U] =
                         activation.subblock_sums[group * 2U + 1U];
                 }
-            }
-
-            // Each chunk is 4 features x 8 tokens. Fill those 32 bytes in
-            // token order so stores are contiguous instead of 32-byte strided.
-            for (std::size_t chunk = 0; chunk < 64U; ++chunk) {
-                for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                    const std::size_t token = token_base + lane;
-                    if (token >= batch_size) continue;
-                    const auto& activation = activations[block * batch_size + token];
-                    std::memcpy(
-                        tile.values.data() + chunk * 32U + lane * 4U,
-                        activation.values.data() + chunk * 4U,
-                        4U);
+                for (std::size_t feature = 0; feature < 256U; ++feature) {
+                    const std::size_t chunk = feature / 4U;
+                    const std::size_t within_chunk = feature % 4U;
+                    tile.values[chunk * 32U + lane * 4U + within_chunk] =
+                        activation.values[feature];
                 }
             }
         }
     }
     return tiles;
 }
-
 
 void q4k_rows_q8k_batched_token_tiles(
     std::span<const std::byte> encoded,

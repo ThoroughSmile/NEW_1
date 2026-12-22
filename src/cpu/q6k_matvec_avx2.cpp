@@ -130,45 +130,26 @@ std::vector<Q6KActivationTile> q6k_make_activation_tiles(
     for (std::size_t block = 0; block < blocks_per_row; ++block) {
         for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
             auto& tile = tiles[block * token_tiles + tile_index];
-            const std::size_t token_base = tile_index * tokens_per_tile;
-
             for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                const std::size_t token = token_base + lane;
-                if (token < batch_size) {
-                    tile.scales[lane] =
-                        activations[token * blocks_per_row + block].scale;
-                }
-            }
-
-            // Store each 16-value sum across the eight token lanes contiguously.
-            for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-                for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                    const std::size_t token = token_base + lane;
-                    if (token >= batch_size) continue;
+                const std::size_t token = tile_index * tokens_per_tile + lane;
+                if (token >= batch_size) continue;
+                const auto& activation = activations[token * blocks_per_row + block];
+                tile.scales[lane] = activation.scale;
+                for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
                     tile.sums[subblock * tokens_per_tile + lane] =
-                        activations[token * blocks_per_row + block].sums[subblock];
+                        activation.sums[subblock];
                 }
-            }
-
-            // Each chunk is 4 features x 8 tokens; write the destination chunk
-            // in lane order to turn the previous strided stores into a stream.
-            for (std::size_t chunk = 0; chunk < 64U; ++chunk) {
-                for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
-                    const std::size_t token = token_base + lane;
-                    if (token >= batch_size) continue;
-                    const auto& activation =
-                        activations[token * blocks_per_row + block];
-                    std::memcpy(
-                        tile.values.data() + chunk * 32U + lane * 4U,
-                        activation.values.data() + chunk * 4U,
-                        4U);
+                for (std::size_t feature = 0; feature < 256U; ++feature) {
+                    const std::size_t chunk = feature / 4U;
+                    const std::size_t within_chunk = feature % 4U;
+                    tile.values[chunk * 32U + lane * 4U + within_chunk] =
+                        activation.values[feature];
                 }
             }
         }
     }
     return tiles;
 }
-
 
 // Adapted from the AVX2 Q6_K x Q8_K dot-product formulation in
 // ggml-org/llama.cpp (MIT license). Each shuffled scale pair is expanded to
