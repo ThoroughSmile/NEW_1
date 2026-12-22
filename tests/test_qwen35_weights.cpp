@@ -616,7 +616,7 @@ void test_q6k_direct_matvec_matches_decoder() {
 void test_q6k_batched_q8_activation_projection_matches_reference() {
     constexpr std::size_t columns = 4096U;
     constexpr std::size_t rows = 1024U;
-    // Exercise the eight-token Q6_K prefill path and its three-token tail.
+    // Exercise two paired eight-token tiles and the three-token Q6_K tail.
     constexpr std::size_t batch_size = 19U;
     constexpr std::size_t blocks_per_row = columns / 256U;
     constexpr std::size_t row_bytes = blocks_per_row * 210U;
