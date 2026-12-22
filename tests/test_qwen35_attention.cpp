@@ -53,6 +53,20 @@ void test_attention_simd_primitives_accuracy_and_tails() {
     require(std::abs(actual_dot - static_cast<float>(expected_dot)) < 2.0e-5F,
             "attention SIMD dot product agrees with the double-precision reference");
 
+    std::vector<float> key2(count);
+    double expected_dot2 = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        key2[i] = static_cast<float>(static_cast<int>((i * 31U) % 89U) - 44) / 79.0F;
+        expected_dot2 += static_cast<double>(query[i]) * key2[i];
+    }
+    float paired_dot0 = 0.0F;
+    float paired_dot1 = 0.0F;
+    inference::qwen35_attention_dot_pair_f32(
+        query, key, key2, paired_dot0, paired_dot1);
+    require(std::abs(paired_dot0 - actual_dot) < 1.0e-6F
+                && std::abs(paired_dot1 - static_cast<float>(expected_dot2)) < 2.0e-5F,
+            "paired attention dot reuses query data and matches both independent references");
+
     expected = output;
     constexpr float probability = 0.173F;
     for (std::size_t i = 0; i < count; ++i) {
@@ -73,6 +87,16 @@ void test_attention_simd_primitives_accuracy_and_tails() {
         rejected = true;
     }
     require(rejected, "attention dot product rejects mismatched spans");
+
+    rejected = false;
+    try {
+        inference::qwen35_attention_dot_pair_f32(
+            query, std::span<const float>(key).first(10), key2,
+            paired_dot0, paired_dot1);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "paired attention dot rejects mismatched spans");
 }
 
 void test_query_gate_projection_is_split_per_head(){
