@@ -2068,7 +2068,7 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     if (rows == 0U || rows % 8U != 0U
         || columns == 0U || columns % 256U != 0U
         || batch_size == 0U || batch_size % 4U != 0U
-        || rows > maximum_int || columns > maximum_int
+        || rows > maximum_int || columns > maximum_int || batch_size > maximum_int
         || rows > std::numeric_limits<std::size_t>::max() / batch_size
         || columns > std::numeric_limits<std::size_t>::max() / batch_size
         || rows > std::numeric_limits<std::size_t>::max() / columns
@@ -2084,11 +2084,15 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     }
 
     const std::size_t blocks_per_row = columns / 256U;
+    const std::size_t row_groups = rows / 8U;
     const std::size_t activation_groups = batch_size / 4U;
     if (activation_groups > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
         throw std::invalid_argument("Q4_K interleaved activation dimensions overflow size_t.");
     }
 
+    // Q8_Kx4 holds four token rows in one packed block. The upstream GEMM
+    // consumes the complete prompt batch while reusing each interleaved
+    // eight-row weight tile, so split work by output-row tiles, not tokens.
     std::vector<Q8KInterleavedBlock4> activations(activation_groups * blocks_per_row);
     for (std::size_t group = 0; group < activation_groups; ++group) {
         for (std::size_t block = 0; block < blocks_per_row; ++block) {
@@ -2108,29 +2112,28 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     const std::size_t available_threads = pool.concurrency();
     const std::size_t operations = rows * columns * batch_size;
     const auto run_groups = [&](std::size_t begin, std::size_t end) {
-        for (std::size_t group = begin; group < end; ++group) {
-            const auto* activation_group =
-                activations.data() + group * blocks_per_row;
-            float* output_group =
-                token_major.data() + group * 4U * rows;
-            q4k_gemm_interleaved8_avx2(
-                static_cast<int>(columns),
-                output_group,
-                rows,
-                interleaved_rows,
-                activation_group,
-                4,
-                static_cast<int>(rows));
-        }
+        const std::size_t row_begin = begin * 8U;
+        const std::size_t row_count = (end - begin) * 8U;
+        const auto* weight_group =
+            interleaved_rows + row_begin * blocks_per_row;
+        float* output_group = token_major.data() + row_begin;
+        q4k_gemm_interleaved8_avx2(
+            static_cast<int>(columns),
+            output_group,
+            rows,
+            weight_group,
+            activations.data(),
+            static_cast<int>(batch_size),
+            static_cast<int>(row_count));
     };
 
-    if (operations >= 750'000U && activation_groups >= available_threads * 2U) {
+    if (operations >= 750'000U && row_groups >= available_threads * 2U) {
         const std::size_t grain = std::max<std::size_t>(
-            1U, (activation_groups + available_threads * 4U - 1U)
+            1U, (row_groups + available_threads * 4U - 1U)
                 / (available_threads * 4U));
-        pool.parallel_for(activation_groups, grain, run_groups);
+        pool.parallel_for(row_groups, grain, run_groups);
     } else {
-        run_groups(0U, activation_groups);
+        run_groups(0U, row_groups);
     }
 
     for (std::size_t token = 0; token < batch_size; ++token) {
