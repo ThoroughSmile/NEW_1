@@ -81,15 +81,15 @@ jobs:
           log = pathlib.Path("prefill_projection_profile.log").read_text(
               encoding="utf-8", errors="replace"
           )
-          enabled = re.findall(r"^KERNEL_PROFILE_ENABLED=(\\d+)$", log, flags=re.MULTILINE)
+          enabled = re.findall(r"^KERNEL_PROFILE_ENABLED=(\d+)$", log, flags=re.MULTILINE)
           if not enabled or enabled[-1] != "1":
               raise SystemExit("Profile run did not emit enabled projection timings.")
 
           phase_entries = collections.defaultdict(list)
           phase = None
           pattern = re.compile(
-              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\\S+) "
-              r"CALLS_PER_RUN=(\\d+) AVG_US_PER_RUN=([0-9.]+) "
+              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\S+) "
+              r"CALLS_PER_RUN=(\d+) AVG_US_PER_RUN=([0-9.]+) "
               r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)"
           )
           for line in log.splitlines():
