@@ -59,12 +59,6 @@ void qwen35_split_query_gate_f32(
 float qwen35_attention_dot_f32(
     std::span<const float> query,
     std::span<const float> key);
-void qwen35_attention_dot_pair_f32(
-    std::span<const float> query,
-    std::span<const float> key0,
-    std::span<const float> key1,
-    float& score0,
-    float& score1);
 void qwen35_attention_weighted_accumulate_f32(
     std::span<float> output,
     std::span<const float> value,
