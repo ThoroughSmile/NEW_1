@@ -1053,9 +1053,9 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
         return;
     }
 
-    constexpr std::size_t rows = 8U;
+    constexpr std::size_t rows = 128U;
     constexpr std::size_t columns = 512U;
-    constexpr std::size_t batch_size = 12U;
+    constexpr std::size_t batch_size = 20U;
     std::vector<std::byte> encoded;
     for (std::size_t row = 0; row < rows; ++row) {
         for (std::size_t block = 0; block < columns / 256U; ++block) {

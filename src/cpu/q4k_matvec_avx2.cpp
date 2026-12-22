@@ -2115,7 +2115,7 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
         const std::size_t row_begin = begin * 8U;
         const std::size_t row_count = (end - begin) * 8U;
         const auto* weight_group =
-            interleaved_rows + row_begin * blocks_per_row;
+            interleaved_rows + (row_begin / 8U) * blocks_per_row;
         float* output_group = token_major.data() + row_begin;
         q4k_gemm_interleaved8_avx2(
             static_cast<int>(columns),
