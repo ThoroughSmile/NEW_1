@@ -509,63 +509,132 @@ void q6k_rows_q8k_batched_token_tiles(
                 reinterpret_cast<__m128i*>(scale_bytes.data()), scales);
             const float weight_scale = q6_half_to_float(q6_u16(packed, 208U));
 
-            for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
-                const auto& activation =
+            const __m256 weight_scale_vector = _mm256_set1_ps(weight_scale);
+
+            // Process two eight-token tiles together. Q6 weight patterns and
+            // their per-piece scales are broadcast once and reused across 16 tokens.
+            for (std::size_t tile_index = 0; tile_index < token_tiles;
+                 tile_index += 2U) {
+                const auto& activation0 =
                     activations[block_index * token_tiles + tile_index];
-                __m256i integer_sum = _mm256_setzero_si256();
-                __m256i correction_sum = _mm256_setzero_si256();
+                const bool has_second_tile = tile_index + 1U < token_tiles;
+                const Q6KActivationTile* activation1 = has_second_tile
+                    ? &activations[block_index * token_tiles + tile_index + 1U]
+                    : nullptr;
+
+                __m256i integer_sum0 = _mm256_setzero_si256();
+                __m256i correction_sum0 = _mm256_setzero_si256();
+                __m256i integer_sum1 = _mm256_setzero_si256();
+                __m256i correction_sum1 = _mm256_setzero_si256();
 
                 for (std::size_t piece = 0; piece < 8U; ++piece) {
                     const int scale0 = static_cast<int>(scale_bytes[piece * 2U]);
                     const int scale1 = static_cast<int>(scale_bytes[piece * 2U + 1U]);
+                    const __m256i scale_vector0 =
+                        _mm256_set1_epi16(static_cast<short>(scale0));
+                    const __m256i scale_vector1 =
+                        _mm256_set1_epi16(static_cast<short>(scale1));
+                    const __m256i scale_vector0_i32 =
+                        _mm256_set1_epi32(scale0);
+                    const __m256i scale_vector1_i32 =
+                        _mm256_set1_epi32(scale1);
 
                     for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
-                        const int scale = chunk < 4U ? scale0 : scale1;
                         const __m256i q6_values = _mm256_set1_epi32(
                             static_cast<int>(q_patterns[piece][chunk]));
-                        const auto activation_offset =
-                            (piece * 8U + chunk) * 32U;
-                        const __m256i q8_values = _mm256_loadu_si256(
+                        const __m256i& q6_scale =
+                            chunk < 4U ? scale_vector0 : scale_vector1;
+                        const auto activation_offset = (piece * 8U + chunk) * 32U;
+
+                        const __m256i q8_values0 = _mm256_loadu_si256(
                             reinterpret_cast<const __m256i*>(
-                                activation.values.data() + activation_offset));
-                        const __m256i paired_products =
-                            _mm256_maddubs_epi16(q6_values, q8_values);
-                        const __m256i scaled_products = _mm256_madd_epi16(
-                            paired_products,
-                            _mm256_set1_epi16(static_cast<short>(scale)));
-                        integer_sum = _mm256_add_epi32(integer_sum, scaled_products);
+                                activation0.values.data() + activation_offset));
+                        const __m256i paired_products0 =
+                            _mm256_maddubs_epi16(q6_values, q8_values0);
+                        const __m256i scaled_products0 = _mm256_madd_epi16(
+                            paired_products0, q6_scale);
+                        integer_sum0 = _mm256_add_epi32(
+                            integer_sum0, scaled_products0);
+
+                        if (has_second_tile) {
+                            const __m256i q8_values1 = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(
+                                    activation1->values.data() + activation_offset));
+                            const __m256i paired_products1 =
+                                _mm256_maddubs_epi16(q6_values, q8_values1);
+                            const __m256i scaled_products1 = _mm256_madd_epi16(
+                                paired_products1, q6_scale);
+                            integer_sum1 = _mm256_add_epi32(
+                                integer_sum1, scaled_products1);
+                        }
                     }
 
                     const __m128i sum0_16 = _mm_loadu_si128(
                         reinterpret_cast<const __m128i*>(
-                            activation.sums.data() + piece * 16U));
+                            activation0.sums.data() + piece * 16U));
                     const __m128i sum1_16 = _mm_loadu_si128(
                         reinterpret_cast<const __m128i*>(
-                            activation.sums.data() + piece * 16U + 8U));
+                            activation0.sums.data() + piece * 16U + 8U));
                     const __m256i sum0 = _mm256_cvtepi16_epi32(sum0_16);
                     const __m256i sum1 = _mm256_cvtepi16_epi32(sum1_16);
                     const __m256i correction0 = _mm256_mullo_epi32(
-                        sum0, _mm256_set1_epi32(scale0));
+                        sum0, scale_vector0_i32);
                     const __m256i correction1 = _mm256_mullo_epi32(
-                        sum1, _mm256_set1_epi32(scale1));
-                    correction_sum = _mm256_add_epi32(
-                        correction_sum,
+                        sum1, scale_vector1_i32);
+                    correction_sum0 = _mm256_add_epi32(
+                        correction_sum0,
                         _mm256_add_epi32(correction0, correction1));
+
+                    if (has_second_tile) {
+                        const __m128i sum0_second = _mm_loadu_si128(
+                            reinterpret_cast<const __m128i*>(
+                                activation1->sums.data() + piece * 16U));
+                        const __m128i sum1_second = _mm_loadu_si128(
+                            reinterpret_cast<const __m128i*>(
+                                activation1->sums.data() + piece * 16U + 8U));
+                        const __m256i sum0_second32 =
+                            _mm256_cvtepi16_epi32(sum0_second);
+                        const __m256i sum1_second32 =
+                            _mm256_cvtepi16_epi32(sum1_second);
+                        const __m256i correction0_second = _mm256_mullo_epi32(
+                            sum0_second32, scale_vector0_i32);
+                        const __m256i correction1_second = _mm256_mullo_epi32(
+                            sum1_second32, scale_vector1_i32);
+                        correction_sum1 = _mm256_add_epi32(
+                            correction_sum1,
+                            _mm256_add_epi32(
+                                correction0_second, correction1_second));
+                    }
                 }
 
-                integer_sum = _mm256_sub_epi32(
-                    integer_sum, _mm256_slli_epi32(correction_sum, 5));
-                const __m256 activation_scales = _mm256_mul_ps(
-                    _mm256_loadu_ps(activation.scales.data()),
-                    _mm256_set1_ps(weight_scale));
-                __m256 accumulated = _mm256_loadu_ps(
+                integer_sum0 = _mm256_sub_epi32(
+                    integer_sum0, _mm256_slli_epi32(correction_sum0, 5));
+                const __m256 activation_scales0 = _mm256_mul_ps(
+                    _mm256_loadu_ps(activation0.scales.data()),
+                    weight_scale_vector);
+                __m256 accumulated0 = _mm256_loadu_ps(
                     accumulators[tile_index].data());
-                accumulated = _mm256_fmadd_ps(
-                    activation_scales, _mm256_cvtepi32_ps(integer_sum), accumulated);
+                accumulated0 = _mm256_fmadd_ps(
+                    activation_scales0, _mm256_cvtepi32_ps(integer_sum0),
+                    accumulated0);
                 _mm256_storeu_ps(
-                    accumulators[tile_index].data(), accumulated);
+                    accumulators[tile_index].data(), accumulated0);
+
+                if (has_second_tile) {
+                    integer_sum1 = _mm256_sub_epi32(
+                        integer_sum1, _mm256_slli_epi32(correction_sum1, 5));
+                    const __m256 activation_scales1 = _mm256_mul_ps(
+                        _mm256_loadu_ps(activation1->scales.data()),
+                        weight_scale_vector);
+                    __m256 accumulated1 = _mm256_loadu_ps(
+                        accumulators[tile_index + 1U].data());
+                    accumulated1 = _mm256_fmadd_ps(
+                        activation_scales1, _mm256_cvtepi32_ps(integer_sum1),
+                        accumulated1);
+                    _mm256_storeu_ps(
+                        accumulators[tile_index + 1U].data(), accumulated1);
+                }
             }
-        }
 
         for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
             alignas(32) float result[8];
