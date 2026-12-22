@@ -1044,6 +1044,54 @@ void test_q4k_projection_and_embedding_avoid_fp32_model_cache() {
 }
 
 
+
+void test_q4k_interleaved_batched_gemm_matches_existing_path() {
+    const auto capabilities = inference::detect_cpu_capabilities();
+    if (capabilities.avx2 != inference::FeatureSupport::Supported
+        || capabilities.fma != inference::FeatureSupport::Supported
+        || capabilities.f16c != inference::FeatureSupport::Supported) {
+        return;
+    }
+
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t batch_size = 12U;
+    std::vector<std::byte> encoded;
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q4k_superblock(
+                encoded, static_cast<std::uint8_t>(row * 3U + block * 11U + 1U));
+        }
+    }
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int pattern =
+                static_cast<int>((feature * 13U + token * 17U) % 101U) - 50;
+            input[feature * batch_size + token] =
+                static_cast<float>(pattern) / 73.0F;
+        }
+    }
+
+    std::vector<float> reference(rows * batch_size);
+    std::vector<float> actual(rows * batch_size);
+    inference::ggml_q4_k_matmul_f32_avx2(
+        encoded, rows, columns, input, batch_size, reference);
+
+    std::vector<std::byte> interleaved(encoded.size());
+    inference::ggml_q4_k_repack_rows_interleaved8_avx2(
+        encoded, rows, columns, interleaved);
+    inference::ggml_q4_k_matmul_interleaved8_f32_avx2(
+        interleaved, rows, columns, input, batch_size, actual);
+
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const float tolerance = 2.0e-3F + std::abs(reference[i]) * 3.0e-4F;
+        require(std::abs(actual[i] - reference[i]) <= tolerance,
+                "Q4_K upstream interleaved GEMM matches existing batched projection");
+    }
+}
+
 void test_q5k_q6k_projections_use_bounded_scratch() {
     for (const std::uint32_t type : {13U, 14U}) {
         inference::GGUFLoadedModel model;
@@ -1155,6 +1203,7 @@ int main() {
         test_q4k_single_token_row_pair_tail_matches_decoder();
         test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
+        test_q4k_interleaved_batched_gemm_matches_existing_path();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();
