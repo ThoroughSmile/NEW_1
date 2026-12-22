@@ -512,6 +512,81 @@ void q4k_quantize_q8k_4x8_avx2(
 }
 
 
+// Store the upstream GEMM's [token, output-row] microtile directly in the
+// engine's [output-row, token] layout. This removes a full-size scratch matrix
+// and its follow-up transpose from every batched Q4_K projection.
+void q4k_store_output_8x8_avx2(
+    float* output,
+    std::size_t batch_stride,
+    std::size_t output_row,
+    std::size_t token,
+    const __m256* token_rows) noexcept {
+    const __m256 t0 = _mm256_unpacklo_ps(token_rows[0], token_rows[1]);
+    const __m256 t1 = _mm256_unpackhi_ps(token_rows[0], token_rows[1]);
+    const __m256 t2 = _mm256_unpacklo_ps(token_rows[2], token_rows[3]);
+    const __m256 t3 = _mm256_unpackhi_ps(token_rows[2], token_rows[3]);
+    const __m256 t4 = _mm256_unpacklo_ps(token_rows[4], token_rows[5]);
+    const __m256 t5 = _mm256_unpackhi_ps(token_rows[4], token_rows[5]);
+    const __m256 t6 = _mm256_unpacklo_ps(token_rows[6], token_rows[7]);
+    const __m256 t7 = _mm256_unpackhi_ps(token_rows[6], token_rows[7]);
+
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+    const __m256 c0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+    const __m256 c1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+    const __m256 c2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+    const __m256 c3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+    const __m256 c4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+    const __m256 c5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+    const __m256 c6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+    const __m256 c7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+
+    _mm256_storeu_ps(output + (output_row + 0U) * batch_stride + token, c0);
+    _mm256_storeu_ps(output + (output_row + 1U) * batch_stride + token, c1);
+    _mm256_storeu_ps(output + (output_row + 2U) * batch_stride + token, c2);
+    _mm256_storeu_ps(output + (output_row + 3U) * batch_stride + token, c3);
+    _mm256_storeu_ps(output + (output_row + 4U) * batch_stride + token, c4);
+    _mm256_storeu_ps(output + (output_row + 5U) * batch_stride + token, c5);
+    _mm256_storeu_ps(output + (output_row + 6U) * batch_stride + token, c6);
+    _mm256_storeu_ps(output + (output_row + 7U) * batch_stride + token, c7);
+}
+
+// The GEMM's four-token remainder uses four __m256 rows. Transpose their two
+// 128-bit halves independently and write eight contiguous output rows.
+void q4k_store_output_4x8_avx2(
+    float* output,
+    std::size_t batch_stride,
+    std::size_t output_row,
+    std::size_t token,
+    const __m256* token_rows) noexcept {
+    __m128 lo0 = _mm256_castps256_ps128(token_rows[0]);
+    __m128 lo1 = _mm256_castps256_ps128(token_rows[1]);
+    __m128 lo2 = _mm256_castps256_ps128(token_rows[2]);
+    __m128 lo3 = _mm256_castps256_ps128(token_rows[3]);
+    __m128 hi0 = _mm256_extractf128_ps(token_rows[0], 1);
+    __m128 hi1 = _mm256_extractf128_ps(token_rows[1], 1);
+    __m128 hi2 = _mm256_extractf128_ps(token_rows[2], 1);
+    __m128 hi3 = _mm256_extractf128_ps(token_rows[3], 1);
+    _MM_TRANSPOSE4_PS(lo0, lo1, lo2, lo3);
+    _MM_TRANSPOSE4_PS(hi0, hi1, hi2, hi3);
+
+    _mm_storeu_ps(output + (output_row + 0U) * batch_stride + token, lo0);
+    _mm_storeu_ps(output + (output_row + 1U) * batch_stride + token, lo1);
+    _mm_storeu_ps(output + (output_row + 2U) * batch_stride + token, lo2);
+    _mm_storeu_ps(output + (output_row + 3U) * batch_stride + token, lo3);
+    _mm_storeu_ps(output + (output_row + 4U) * batch_stride + token, hi0);
+    _mm_storeu_ps(output + (output_row + 5U) * batch_stride + token, hi1);
+    _mm_storeu_ps(output + (output_row + 6U) * batch_stride + token, hi2);
+    _mm_storeu_ps(output + (output_row + 7U) * batch_stride + token, hi3);
+}
+
 void q4k_gemm_interleaved8_avx2(
     int n,
     float* s,
@@ -876,10 +951,21 @@ void q4k_gemm_interleaved8_avx2(
                     }
                 }
             }
-            // Store the accumulated values
-            for (int i = 0; i < 16; i++) {
-                _mm256_storeu_ps((float * )(s + ((y * 4 + i) * bs + x * 8)), _mm256_sub_ps(acc_rows[i], acc_min_rows[i]));
+            // Store two transposed 8x8 tiles directly into [output-row, token].
+            // Avoid the token-major scratch matrix and the later whole-result transpose.
+            __m256 output_tile[8];
+            for (int i = 0; i < 8; ++i) {
+                output_tile[i] = _mm256_sub_ps(acc_rows[i], acc_min_rows[i]);
             }
+            q4k_store_output_8x8_avx2(
+                s, bs, static_cast<std::size_t>(x) * 8U,
+                static_cast<std::size_t>(y) * 4U, output_tile);
+            for (int i = 0; i < 8; ++i) {
+                output_tile[i] = _mm256_sub_ps(acc_rows[i + 8], acc_min_rows[i + 8]);
+            }
+            q4k_store_output_8x8_avx2(
+                s, bs, static_cast<std::size_t>(x) * 8U,
+                static_cast<std::size_t>(y) * 4U + 8U, output_tile);
         }
     }
     for (; y < nr / 4; y++) {
@@ -1205,10 +1291,14 @@ void q4k_gemm_interleaved8_avx2(
                 }
             }
 
-            // Store the accumulated values
-            for (int i = 0; i < 4; i++) {
-                _mm256_storeu_ps((float * )(s + ((y * 4 + i) * bs + x * 8)), _mm256_sub_ps(acc_rows[i], acc_min_rows[i]));
+            // Store the final four-token tile directly into feature-major output.
+            __m256 output_tile[4];
+            for (int i = 0; i < 4; ++i) {
+                output_tile[i] = _mm256_sub_ps(acc_rows[i], acc_min_rows[i]);
             }
+            q4k_store_output_4x8_avx2(
+                s, bs, static_cast<std::size_t>(x) * 8U,
+                static_cast<std::size_t>(y) * 4U, output_tile);
         }
     }
 
@@ -2369,9 +2459,9 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
         }
     }
 
-    // Upstream GEMM stores [token, output-row]. The engine's linear API stores
-    // [output-row, token], so transpose the completed GEMM output once.
-    std::vector<float> token_major(rows * batch_size, 0.0F);
+    // Write directly into the engine's [output-row, token] layout. The GEMM
+    // transposes each 8x8 (or 4x8 tail) output tile while storing it, so no
+    // full-size token-major result buffer or post-GEMM transpose is required.
     const auto* interleaved_rows =
         reinterpret_cast<const Q4KInterleavedBlock8*>(interleaved.data());
 
@@ -2383,11 +2473,11 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
         const std::size_t row_count = (end - begin) * 8U;
         const auto* weight_group =
             interleaved_rows + (row_begin / 8U) * blocks_per_row;
-        float* output_group = token_major.data() + row_begin;
+        float* output_group = output.data() + row_begin * batch_size;
         q4k_gemm_interleaved8_avx2(
             static_cast<int>(columns),
             output_group,
-            rows,
+            batch_size,
             weight_group,
             activations.data(),
             static_cast<int>(batch_size),
@@ -2401,12 +2491,6 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
         pool.parallel_for(row_groups, grain, run_groups);
     } else {
         run_groups(0U, row_groups);
-    }
-
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t row = 0; row < rows; ++row) {
-            output[row * batch_size + token] = token_major[token * rows + row];
-        }
     }
 }
 
