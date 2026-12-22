@@ -197,7 +197,9 @@ void append_q8_0_row_for_columns(
         put_u16(packed, 0, 0x3c00U); // d = 1
         for (std::size_t i = 0; i < 32; ++i) {
             const auto signed_quant = static_cast<std::int8_t>(
-                static_cast<int>((i * 13U + block * 7U + seed) % 255U) - 127);
+                i == 0U && block == 0U
+                    ? -128
+                    : static_cast<int>((i * 13U + block * 7U + seed) % 255U) - 127);
             packed[2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(signed_quant));
         }
         storage.insert(storage.end(), packed.begin(), packed.end());
@@ -210,7 +212,9 @@ void append_q8_0_row(std::vector<std::byte>& storage, std::uint8_t seed) {
         put_u16(packed, 0, 0x3c00U); // d = 1
         for (std::size_t i = 0; i < 32; ++i) {
             const auto signed_quant = static_cast<std::int8_t>(
-                static_cast<int>((i * 13U + block * 7U + seed) % 255U) - 127);
+                i == 0U && block == 0U
+                    ? -128
+                    : static_cast<int>((i * 13U + block * 7U + seed) % 255U) - 127);
             packed[2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(signed_quant));
         }
         storage.insert(storage.end(), packed.begin(), packed.end());

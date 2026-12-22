@@ -109,26 +109,29 @@ inline float horizontal_sum_8(__m256 values) noexcept {
 }
 
 __m256i q8_integer_dot_lanes_32(
+    __m256i weight,
+    const QuantizedQ8ActivationBlock& activation) noexcept {
+    const __m256i input = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(activation.values.data()));
+
+    // AVX2 VPMADDUBSW performs 32 signed-byte products in one instruction.
+    // Q8_0 weights may contain -128, so take the absolute weight as an
+    // unsigned byte (0..128) and apply each weight's sign to its activation.
+    // Q8 activations are clamped to [-127, 127], keeping every two-product
+    // signed 16-bit subtotal inside [-32512, 32512] without saturation.
+    const __m256i absolute_weight = _mm256_sign_epi8(weight, weight);
+    const __m256i signed_input = _mm256_sign_epi8(input, weight);
+    const __m256i pair_products =
+        _mm256_maddubs_epi16(absolute_weight, signed_input);
+    return _mm256_madd_epi16(pair_products, _mm256_set1_epi16(1));
+}
+
+__m256i q8_integer_dot_lanes_32(
     std::span<const std::byte> weight_quantized,
     const QuantizedQ8ActivationBlock& activation) noexcept {
     const __m256i weight = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(weight_quantized.data()));
-    const __m256i input = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(activation.values.data()));
-
-    const __m128i weight_low_bytes = _mm256_castsi256_si128(weight);
-    const __m128i weight_high_bytes = _mm256_extracti128_si256(weight, 1);
-    const __m128i input_low_bytes = _mm256_castsi256_si128(input);
-    const __m128i input_high_bytes = _mm256_extracti128_si256(input, 1);
-
-    const __m256i weight_low = _mm256_cvtepi8_epi16(weight_low_bytes);
-    const __m256i weight_high = _mm256_cvtepi8_epi16(weight_high_bytes);
-    const __m256i input_low = _mm256_cvtepi8_epi16(input_low_bytes);
-    const __m256i input_high = _mm256_cvtepi8_epi16(input_high_bytes);
-
-    const __m256i dot_low = _mm256_madd_epi16(weight_low, input_low);
-    const __m256i dot_high = _mm256_madd_epi16(weight_high, input_high);
-    return _mm256_add_epi32(dot_low, dot_high);
+    return q8_integer_dot_lanes_32(weight, activation);
 }
 
 void q8_rows(
@@ -217,11 +220,16 @@ void q8_rows_batched(
             const auto packed = row_data.subspan(block * block_bytes, block_bytes);
             const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
             const auto weight_values = packed.subspan(2U, 32U);
+            // One packed weight vector is reused for every token in this
+            // prompt tile. The previous path reloaded and widened it for
+            // every activation row.
+            const __m256i weight_vector = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(weight_values.data()));
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation = activations[token * blocks_per_token + block];
                 if (activation.scale == 0.0F) continue;
                 const __m256i dot_lanes =
-                    q8_integer_dot_lanes_32(weight_values, activation);
+                    q8_integer_dot_lanes_32(weight_vector, activation);
                 __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
                 accumulated = _mm256_fmadd_ps(
                     _mm256_set1_ps(weight_scale * activation.scale),
