@@ -146,18 +146,12 @@ void qwen35_gated_delta_step_f32(
         for (std::size_t column = 0; column < state.dimension; ++column) {
             float* state_column = matrix + column * state.dimension;
             const float amount = delta[column];
-            for (std::size_t row = 0; row < state.dimension; ++row) {
-                const float decayed = state_column[row] * decay;
-                const float update = k_head[row] * amount;
-                state_column[row] = decayed + update;
-            }
-        }
-
-        for (std::size_t column = 0; column < state.dimension; ++column) {
-            const float* state_column = matrix + column * state.dimension;
             float value = 0.0F;
             for (std::size_t row = 0; row < state.dimension; ++row) {
-                value += state_column[row] * q_head[row];
+                const float decayed = state_column[row] * decay;
+                const float updated = decayed + k_head[row] * amount;
+                state_column[row] = updated;
+                value += updated * q_head[row];
             }
             out_head[column] = value * scale;
         }

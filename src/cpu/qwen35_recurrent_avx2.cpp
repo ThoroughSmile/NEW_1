@@ -57,27 +57,75 @@ float dot_product_avx2(
     return result;
 }
 
-void update_state_column(
+float update_state_column_and_dot(
     float* state_column,
     const float* key,
+    const float* query,
     std::size_t count,
     float decay,
     float amount) noexcept {
     const __m256 decay_factor = _mm256_set1_ps(decay);
     const __m256 update_factor = _mm256_set1_ps(amount);
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
     std::size_t index = 0;
+
+    // Update each 32-value segment and consume the new values in the output
+    // dot product before they leave the registers. This replaces a separate
+    // full read of the just-updated state matrix.
+    for (; index + 31U < count; index += 32U) {
+        const __m256 state0 = _mm256_loadu_ps(state_column + index);
+        const __m256 state1 = _mm256_loadu_ps(state_column + index + 8U);
+        const __m256 state2 = _mm256_loadu_ps(state_column + index + 16U);
+        const __m256 state3 = _mm256_loadu_ps(state_column + index + 24U);
+        const __m256 key0 = _mm256_loadu_ps(key + index);
+        const __m256 key1 = _mm256_loadu_ps(key + index + 8U);
+        const __m256 key2 = _mm256_loadu_ps(key + index + 16U);
+        const __m256 key3 = _mm256_loadu_ps(key + index + 24U);
+        const __m256 updated0 = _mm256_fmadd_ps(
+            key0, update_factor, _mm256_mul_ps(state0, decay_factor));
+        const __m256 updated1 = _mm256_fmadd_ps(
+            key1, update_factor, _mm256_mul_ps(state1, decay_factor));
+        const __m256 updated2 = _mm256_fmadd_ps(
+            key2, update_factor, _mm256_mul_ps(state2, decay_factor));
+        const __m256 updated3 = _mm256_fmadd_ps(
+            key3, update_factor, _mm256_mul_ps(state3, decay_factor));
+        _mm256_storeu_ps(state_column + index, updated0);
+        _mm256_storeu_ps(state_column + index + 8U, updated1);
+        _mm256_storeu_ps(state_column + index + 16U, updated2);
+        _mm256_storeu_ps(state_column + index + 24U, updated3);
+        sum0 = _mm256_fmadd_ps(
+            updated0, _mm256_loadu_ps(query + index), sum0);
+        sum1 = _mm256_fmadd_ps(
+            updated1, _mm256_loadu_ps(query + index + 8U), sum1);
+        sum2 = _mm256_fmadd_ps(
+            updated2, _mm256_loadu_ps(query + index + 16U), sum2);
+        sum3 = _mm256_fmadd_ps(
+            updated3, _mm256_loadu_ps(query + index + 24U), sum3);
+    }
+
+    __m256 total = _mm256_add_ps(
+        _mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
     for (; index + 7U < count; index += 8U) {
         const __m256 state = _mm256_loadu_ps(state_column + index);
         const __m256 key_values = _mm256_loadu_ps(key + index);
-        const __m256 decayed = _mm256_mul_ps(state, decay_factor);
-        const __m256 updated = _mm256_fmadd_ps(key_values, update_factor, decayed);
+        const __m256 updated = _mm256_fmadd_ps(
+            key_values, update_factor, _mm256_mul_ps(state, decay_factor));
         _mm256_storeu_ps(state_column + index, updated);
+        total = _mm256_fmadd_ps(
+            updated, _mm256_loadu_ps(query + index), total);
     }
+
+    float result = horizontal_sum(total);
     for (; index < count; ++index) {
         const float decayed = state_column[index] * decay;
-        const float update = key[index] * amount;
-        state_column[index] = decayed + update;
+        const float updated = decayed + key[index] * amount;
+        state_column[index] = updated;
+        result = std::fma(updated, query[index], result);
     }
+    return result;
 }
 
 } // namespace
@@ -130,13 +178,9 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
 
         for (std::size_t column = 0; column < dimension; ++column) {
             float* state_column = matrix + column * dimension;
-            update_state_column(state_column, k_head, dimension, decay, delta[column]);
-        }
-
-        for (std::size_t column = 0; column < dimension; ++column) {
-            const float* state_column = matrix + column * dimension;
-            out_head[column] = dot_product_avx2(
-                state_column, q_head, dimension) * output_scale;
+            out_head[column] = update_state_column_and_dot(
+                state_column, k_head, q_head, dimension, decay, delta[column])
+                * output_scale;
         }
     }
 }
