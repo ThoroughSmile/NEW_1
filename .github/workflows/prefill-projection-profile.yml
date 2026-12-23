@@ -81,7 +81,7 @@ jobs:
           import re
 
           pattern = re.compile(
-              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\\S+) "
+              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=([^ ]+) "
               r"CALLS_PER_RUN=(\\d+) AVG_US_PER_RUN=([0-9.]+) "
               r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)"
           )
@@ -90,7 +90,7 @@ jobs:
               log = pathlib.Path(f"profile_{label}.log").read_text(
                   encoding="utf-8", errors="replace"
               )
-              tokens = re.findall(r"^PROMPT_TOKENS=(\\d+)$", log, re.MULTILINE)
+              tokens = re.findall(r"^PROMPT_TOKENS=([0-9]+)$", log, re.MULTILINE)
               prefill_ms = re.findall(r"^PREFILL_MS=([0-9.]+)$", log, re.MULTILINE)
               if not tokens or not prefill_ms or "KERNEL_PROFILE_ENABLED=1" not in log:
                   raise SystemExit(f"{label}: required profile metrics missing")
