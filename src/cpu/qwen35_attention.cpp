@@ -127,8 +127,8 @@ void run_feed_forward(
     scratch.resize(embedding, ffn);
     const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
     rms_norm_f32(residual, norm_weight, 1.0e-6F, scratch.normalized);
-    auto gate = std::span<float>(scratch.gate_up).first(feed_forward);
-    auto up = std::span<float>(scratch.gate_up).subspan(feed_forward, feed_forward);
+    auto gate = std::span<float>(scratch.gate_up).first(ffn);
+    auto up = std::span<float>(scratch.gate_up).subspan(ffn, ffn);
     weights.linear_concat(
         name("ffn_gate", "weight"), name("ffn_up", "weight"),
         scratch.normalized, 1, scratch.gate_up);

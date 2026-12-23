@@ -178,8 +178,6 @@ void qwen35_recurrent_block_step_f32(
     constexpr std::size_t gate_size = 2048;
     constexpr std::size_t heads = 16;
     constexpr std::size_t head_dimension = 128;
-    constexpr std::size_t beta_alpha_size = 32;
-
     if (hidden.size() != embedding || output.size() != embedding) {
         throw std::invalid_argument("Qwen3.5 recurrent block hidden/output must match embedding_length.");
     }
