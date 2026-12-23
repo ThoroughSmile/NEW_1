@@ -1,6 +1,7 @@
 #include "inference/model/dequantize.hpp"
 
-#include <array>
+#include <algorithm>
+#include <array
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -188,6 +189,30 @@ void test_q4_k_r4_repack_and_matmul() {
         }
     }
 
+    // Match the Q8_K activation quantization used by the production GEMM.
+    std::vector<float> q8_input(columns * batch);
+    for (std::size_t token = 0; token < batch; ++token) {
+        float absolute_max = 0.0F;
+        float signed_max = 0.0F;
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float value = input[feature * batch + token];
+            if (std::abs(value) > absolute_max) {
+                absolute_max = std::abs(value);
+                signed_max = value;
+            }
+        }
+        if (absolute_max == 0.0F) continue;
+        const float inverse_scale = -127.0F / signed_max;
+        const float scale = 1.0F / inverse_scale;
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float value = input[feature * batch + token];
+            const int quantized = std::clamp(
+                static_cast<int>(std::nearbyint(value * inverse_scale)), -127, 127);
+            q8_input[feature * batch + token] =
+                static_cast<float>(quantized) * scale;
+        }
+    }
+
     std::vector<float> actual(rows * batch);
     inference::ggml_q4_k_matmul_interleaved4_tiled_avx2(
         interleaved, rows, columns, input, batch, actual);
@@ -197,7 +222,7 @@ void test_q4_k_r4_repack_and_matmul() {
             float expected = 0.0F;
             for (std::size_t feature = 0; feature < columns; ++feature) {
                 expected += decoded[row * columns + feature]
-                    * input[feature * batch + token];
+                    * q8_input[feature * batch + token];
             }
             const float error = std::abs(actual[row * batch + token] - expected);
             const float tolerance = 0.10F + std::abs(expected) * 0.01F;
