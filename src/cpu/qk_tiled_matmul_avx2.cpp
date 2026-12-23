@@ -365,7 +365,16 @@ static void tiled_run_q4k_microtile_2x4_avx2(
 // Q4_K two-row/eight-token AVX2 kernel using paired-row weight storage.
 // Each aligned 256-bit load provides one 128-bit weight vector per output
 // row, eliminating repeated scalar-lane assembly in the inner subblock loop.
-static void tiled_run_q4k_microtile_2x8_avx2(
+// Q4_K two-row/eight-token kernel that consumes the original packed
+// 4-bit weights directly. Each 32-byte source group encodes two adjacent
+// 32-value subblocks (low and high nibbles), so one packed load pair serves
+// both subblocks instead of reloading the byte-expanded panel eight times.
+static void tiled_run_q4k_microtile_2x8_packed_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t row_bytes,
+    std::size_t row_begin,
+    std::size_t actual_rows,
+    std::size_t block_index,
     const tiled_tile_src0& src0,
     const tiled_tile_src1& src1,
     int i0,
@@ -374,12 +383,21 @@ static void tiled_run_q4k_microtile_2x8_avx2(
     int buf_stride) {
     alignas(32) std::int32_t dots0[8];
     alignas(32) std::int32_t dots1[8];
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
 
     for (int row_offset = 0; row_offset < TILED_MICRO; row_offset += 2) {
         const int row0 = i0 + row_offset;
         const int row1 = row0 + 1;
-        const std::uint8_t* paired_weights =
-            src0.q + (row0 / 2) * (2 * TILED_TILE_K);
+        const std::size_t safe_row0 = std::min<std::size_t>(
+            static_cast<std::size_t>(row0), actual_rows - 1U);
+        const std::size_t safe_row1 = std::min<std::size_t>(
+            static_cast<std::size_t>(row1), actual_rows - 1U);
+        const auto* packed_row0 = reinterpret_cast<const std::uint8_t*>(
+            encoded.data() + (row_begin + safe_row0) * row_bytes
+                + block_index * 144U + 16U);
+        const auto* packed_row1 = reinterpret_cast<const std::uint8_t*>(
+            encoded.data() + (row_begin + safe_row1) * row_bytes
+                + block_index * 144U + 16U);
         const std::int32_t* scales0 = src0.scales + row0 * 8;
         const std::int32_t* scales1 = src0.scales + row1 * 8;
         const std::int32_t* mins0 = src0.mins + row0 * 8;
@@ -398,24 +416,16 @@ static void tiled_run_q4k_microtile_2x8_avx2(
                 accum[token] = _mm256_setzero_si256();
             }
 
-            for (int subblock = 0; subblock < 8; ++subblock) {
-                const int weight_offset = subblock * 64;
-                const __m256i packed_weights_lo = _mm256_load_si256(
-                    reinterpret_cast<const __m256i*>(
-                        paired_weights + weight_offset));
-                const __m256i packed_weights_hi = _mm256_load_si256(
-                    reinterpret_cast<const __m256i*>(
-                        paired_weights + weight_offset + 32));
+            const auto accumulate_subblock = [&](
+                int subblock, const __m256i weights_lo,
+                const __m256i weights_hi) {
                 const __m256i packed_scales = _mm256_set_m128i(
                     _mm_set1_epi16(static_cast<std::int16_t>(scales1[subblock])),
                     _mm_set1_epi16(static_cast<std::int16_t>(scales0[subblock])));
-
                 const __m256i minimum_scale0 =
                     _mm256_set1_epi32(mins0[subblock]);
                 const __m256i minimum_scale1 =
                     _mm256_set1_epi32(mins1[subblock]);
-                // Q4_K activation packing precombines the two Q8_K
-                // sixteen-value sums for this thirty-two-weight subblock.
                 const __m256i sums = _mm256_load_si256(
                     reinterpret_cast<const __m256i*>(
                         src1.bsums + subblock * TILED_TILE_ROWS + token_begin));
@@ -436,24 +446,47 @@ static void tiled_run_q4k_microtile_2x8_avx2(
                         _mm256_broadcastsi128_si256(activation_lo);
                     const __m256i duplicated_hi =
                         _mm256_broadcastsi128_si256(activation_hi);
-
                     const __m256i partial_lo = _mm256_madd_epi16(
                         packed_scales,
-                        _mm256_maddubs_epi16(
-                            packed_weights_lo, duplicated_lo));
+                        _mm256_maddubs_epi16(weights_lo, duplicated_lo));
                     const __m256i partial_hi = _mm256_madd_epi16(
                         packed_scales,
-                        _mm256_maddubs_epi16(
-                            packed_weights_hi, duplicated_hi));
+                        _mm256_maddubs_epi16(weights_hi, duplicated_hi));
                     accum[token] = _mm256_add_epi32(
                         accum[token],
                         _mm256_add_epi32(partial_lo, partial_hi));
                 }
+            };
+
+            for (int packed_group = 0; packed_group < 4; ++packed_group) {
+                const std::size_t source_offset =
+                    static_cast<std::size_t>(packed_group) * 32U;
+                const __m256i packed_lo = _mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                        packed_row1 + source_offset)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                        packed_row0 + source_offset)));
+                const __m256i packed_hi = _mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                        packed_row1 + source_offset + 16U)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                        packed_row0 + source_offset + 16U)));
+
+                // Low nibbles are the even subblock; high nibbles are the
+                // following odd subblock. Keep the packed loads live and
+                // reuse them for both sets of weights.
+                accumulate_subblock(
+                    packed_group * 2,
+                    _mm256_and_si256(packed_lo, nibble_mask),
+                    _mm256_and_si256(packed_hi, nibble_mask));
+                accumulate_subblock(
+                    packed_group * 2 + 1,
+                    _mm256_and_si256(
+                        _mm256_srli_epi32(packed_lo, 4), nibble_mask),
+                    _mm256_and_si256(
+                        _mm256_srli_epi32(packed_hi, 4), nibble_mask));
             }
 
-            // Reduce two token accumulators at once. Each 128-bit lane
-            // holds one output row, so two horizontal-add instructions
-            // produce both rows' two token sums in parallel.
             for (int token = 0; token < 8; token += 2) {
                 const __m256i pair = _mm256_hadd_epi32(
                     accum[token], accum[token + 1]);
@@ -920,92 +953,39 @@ inline void tiled_unpk_q6_high_avx2(
         _mm256_or_si256(current, high_bits));
 }
 
-void unpack_q4k_panel(
+void unpack_q4k_metadata_panel(
     tiled_tile_src0& tile,
     std::span<const std::byte> encoded,
     std::size_t row_bytes,
     std::size_t row_begin,
     std::size_t rows,
     std::size_t block_index) {
-    // Every full 256-row panel is overwritten completely. Avoid clearing
-    // its ~100 KB backing storage before rewriting it. For a partial final
-    // tile, clear only the padded rows up to the 16-row microkernel boundary;
-    // rows beyond that boundary are never read.
     const std::size_t padded_rows =
         (rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO;
     for (std::size_t row = rows; row < padded_rows; ++row) {
-        std::memset(tile.q + row * TILED_TILE_K, 0, TILED_TILE_K);
         tile.d[row] = 0.0F;
         tile.dmin[row] = 0.0F;
         std::fill_n(tile.scales + row * 8U, 8U, 0);
         std::fill_n(tile.mins + row * 8U, 8U, 0);
     }
 
-    // Q4_K is stored as pairs of output rows. Each 32-byte vector contains
-    // 16 weights for row 0 followed by 16 weights for row 1, so the hot
-    // microkernel can load both rows with one aligned AVX2 load.
-    alignas(32) std::uint8_t decoded_rows[2][TILED_TILE_K];
-
-    for (std::size_t row_pair = 0; row_pair < (rows + 1U) / 2U; ++row_pair) {
-        // Both valid rows are fully overwritten by nibble unpacking. Zero
-        // only the absent partner in the final odd-row pair.
-        if (row_pair * 2U + 1U >= rows) {
-            std::memset(decoded_rows[1], 0, sizeof(decoded_rows[1]));
-        }
-
-        for (std::size_t lane = 0; lane < 2U; ++lane) {
-            const std::size_t row = row_pair * 2U + lane;
-            if (row >= rows) {
-                continue;
-            }
-
-            const std::byte* packed = encoded.data()
-                + (row_begin + row) * row_bytes + block_index * 144U;
-            tile.d[row] = half_to_float(read_u16(packed));
-            tile.dmin[row] = half_to_float(read_u16(packed + 2U));
-            const auto* packed_scales =
-                reinterpret_cast<const std::uint8_t*>(packed + 4U);
-            for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
-                std::uint8_t scale = 0;
-                std::uint8_t minimum = 0;
-                q4_scale_min(packed_scales, subblock, scale, minimum);
-                tile.scales[row * 8U + subblock] =
-                    static_cast<std::int32_t>(scale);
-                tile.mins[row * 8U + subblock] =
-                    static_cast<std::int32_t>(minimum);
-            }
-
-            const auto* quantized =
-                reinterpret_cast<const std::uint8_t*>(packed + 16U);
-            auto* q = decoded_rows[lane];
-            for (std::size_t group = 0; group < 4U; ++group) {
-                const std::size_t source_offset = group * 32U;
-                const std::size_t destination_offset = group * 64U;
-                tiled_unpk_nib4_avx2(
-                    quantized + source_offset,
-                    q + destination_offset,
-                    q + destination_offset + 32U);
-            }
-        }
-
-        std::uint8_t* pair_destination =
-            tile.q + row_pair * (2U * TILED_TILE_K);
+    // Keep only the small per-row affine metadata in the worker panel.
+    // The packed 4-bit quant values are consumed directly by the microkernel.
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::byte* packed = encoded.data()
+            + (row_begin + row) * row_bytes + block_index * 144U;
+        tile.d[row] = half_to_float(read_u16(packed));
+        tile.dmin[row] = half_to_float(read_u16(packed + 2U));
+        const auto* packed_scales =
+            reinterpret_cast<const std::uint8_t*>(packed + 4U);
         for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
-            for (std::size_t half = 0; half < 2U; ++half) {
-                const std::size_t source_offset =
-                    subblock * 32U + half * 16U;
-                const __m128i row0 = _mm_load_si128(
-                    reinterpret_cast<const __m128i*>(
-                        decoded_rows[0] + source_offset));
-                const __m128i row1 = _mm_load_si128(
-                    reinterpret_cast<const __m128i*>(
-                        decoded_rows[1] + source_offset));
-                const __m256i paired = _mm256_set_m128i(row1, row0);
-                _mm256_store_si256(
-                    reinterpret_cast<__m256i*>(
-                        pair_destination + subblock * 64U + half * 32U),
-                    paired);
-            }
+            std::uint8_t scale = 0;
+            std::uint8_t minimum = 0;
+            q4_scale_min(packed_scales, subblock, scale, minimum);
+            tile.scales[row * 8U + subblock] =
+                static_cast<std::int32_t>(scale);
+            tile.mins[row * 8U + subblock] =
+                static_cast<std::int32_t>(minimum);
         }
     }
 }
@@ -1134,7 +1114,7 @@ void tiled_matmul_prepared_impl(
                         weight_panels[block_index], encoded, row_bytes,
                         row_begin, actual_rows, block_index);
                 } else {
-                    unpack_q4k_panel(
+                    unpack_q4k_metadata_panel(
                         weight_panels[block_index], encoded, row_bytes,
                         row_begin, actual_rows, block_index);
                 }
@@ -1161,8 +1141,9 @@ void tiled_matmul_prepared_impl(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             } else {
-                                tiled_run_q4k_microtile_2x8_avx2(
-                                    weight_panel, activation_panel,
+                                tiled_run_q4k_microtile_2x8_packed_avx2(
+                                    encoded, row_bytes, row_begin, actual_rows,
+                                    block_index, weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             }
                         }
