@@ -412,6 +412,56 @@ void q4_scale_min(
     }
 }
 
+// AVX2 unpack primitives follow the pinned ggml tiled-kernel layout:
+// one 32-byte input becomes separate low/high nibble vectors. The shifts are
+// performed within 32-bit lanes, then masked per byte to prevent cross-byte
+// contamination.
+inline void tiled_unpk_nib4_avx2(
+    const std::uint8_t* source,
+    std::uint8_t* low,
+    std::uint8_t* high) noexcept {
+    const __m256i packed = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(source));
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(low),
+        _mm256_and_si256(packed, nibble_mask));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(high),
+        _mm256_and_si256(
+            _mm256_srli_epi32(packed, 4), nibble_mask));
+}
+
+template <int Shift>
+inline void tiled_unpk_q6_high_avx2(
+    std::uint8_t* destination,
+    const std::uint8_t* source) noexcept {
+    const __m256i packed = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(source));
+    const __m256i mask = _mm256_set1_epi8(0x03);
+    const __m256i high_bits = _mm256_slli_epi32(
+        _mm256_and_si256(_mm256_srli_epi32(packed, Shift), mask), 4);
+    const __m256i current = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(destination));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(destination),
+        _mm256_or_si256(current, high_bits));
+}
+
+inline std::int32_t q6k_sum_centered_16_avx2(
+    const std::uint8_t* values) noexcept {
+    const __m128i packed = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(values));
+    const __m128i centered = _mm_sub_epi8(packed, _mm_set1_epi8(32));
+    const __m256i widened = _mm256_cvtepi8_epi16(centered);
+    const __m256i pairs = _mm256_madd_epi16(
+        widened, _mm256_set1_epi16(1));
+    __m256i total = _mm256_hadd_epi32(pairs, pairs);
+    total = _mm256_hadd_epi32(total, total);
+    const __m128i lower = _mm256_castsi256_si128(total);
+    return _mm_cvtsi128_si32(lower);
+}
+
 void unpack_q4k_panel(
     tiled_tile_src0& tile,
     std::span<const std::byte> encoded,
@@ -441,11 +491,10 @@ void unpack_q4k_panel(
         for (std::size_t group = 0; group < 4U; ++group) {
             const std::size_t source_offset = group * 32U;
             const std::size_t destination_offset = group * 64U;
-            for (std::size_t i = 0; i < 32U; ++i) {
-                const std::uint8_t value = quantized[source_offset + i];
-                q[destination_offset + i] = value & 0x0fU;
-                q[destination_offset + 32U + i] = value >> 4U;
-            }
+            tiled_unpk_nib4_avx2(
+                quantized + source_offset,
+                q + destination_offset,
+                q + destination_offset + 32U);
         }
     }
 }
@@ -458,6 +507,7 @@ void unpack_q6k_panel(
     std::size_t rows,
     std::size_t block_index) {
     std::memset(&tile, 0, sizeof(tile));
+    const __m128i ones16 = _mm_set1_epi16(1);
     for (std::size_t row = 0; row < rows; ++row) {
         const std::byte* packed = encoded.data()
             + (row_begin + row) * row_bytes + block_index * 210U;
@@ -472,29 +522,22 @@ void unpack_q6k_panel(
             const std::size_t ql_offset = half * 64U;
             const std::size_t qh_offset = half * 32U;
             const std::size_t out = half * 128U;
-            for (std::size_t i = 0; i < 32U; ++i) {
-                const std::uint8_t high = qh[qh_offset + i];
-                const std::uint8_t low0 = ql[ql_offset + i];
-                const std::uint8_t low1 = ql[ql_offset + 32U + i];
-                q[out + i] = static_cast<std::uint8_t>(
-                    (low0 & 0x0fU) | ((high & 0x03U) << 4U));
-                q[out + 32U + i] = static_cast<std::uint8_t>(
-                    (low1 & 0x0fU) | ((high & 0x0cU) << 2U));
-                q[out + 64U + i] = static_cast<std::uint8_t>(
-                    (low0 >> 4U) | (high & 0x30U));
-                q[out + 96U + i] = static_cast<std::uint8_t>(
-                    (low1 >> 4U) | ((high & 0xc0U) >> 2U));
-            }
+            tiled_unpk_nib4_avx2(
+                ql + ql_offset, q + out, q + out + 64U);
+            tiled_unpk_nib4_avx2(
+                ql + ql_offset + 32U, q + out + 32U, q + out + 96U);
+            tiled_unpk_q6_high_avx2<0>(q + out, qh + qh_offset);
+            tiled_unpk_q6_high_avx2<2>(q + out + 32U, qh + qh_offset);
+            tiled_unpk_q6_high_avx2<4>(q + out + 64U, qh + qh_offset);
+            tiled_unpk_q6_high_avx2<6>(q + out + 96U, qh + qh_offset);
         }
 
         std::int64_t weighted_sum = 0;
         for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
             const auto scale = std::bit_cast<std::int8_t>(scales[subblock]);
             tile.scales[row * 16U + subblock] = static_cast<std::int32_t>(scale);
-            std::int32_t sum = 0;
-            for (std::size_t i = 0; i < 16U; ++i) {
-                sum += static_cast<std::int32_t>(q[subblock * 16U + i]) - 32;
-            }
+            const std::int32_t sum = q6k_sum_centered_16_avx2(
+                q + subblock * 16U);
             weighted_sum += static_cast<std::int64_t>(sum) * scale;
         }
         tile.mins[row * 16U] = static_cast<std::int32_t>(weighted_sum * 128);
