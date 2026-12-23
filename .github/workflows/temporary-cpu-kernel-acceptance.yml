@@ -78,7 +78,7 @@ jobs:
           else
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine.log
           fi
-      - name: Checkout exact pre-experiment Q4 baseline
+      - name: Checkout exact baseline for large-batch Q4 dispatch A/B
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
         with:
