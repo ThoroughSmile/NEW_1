@@ -1531,7 +1531,7 @@ int main() {
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q4k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization();
-        test_q4k_concatenated_tiled_projection_matches_two_linear_calls();
+        test_q4k_concatenated_long_batch_matches_two_linear_calls();
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
         test_q5k_q6k_projections_use_bounded_scratch();
