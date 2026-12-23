@@ -1096,14 +1096,30 @@ void tiled_matmul_prepared_impl(
         throw std::invalid_argument("Prepared Q8_K activation panel dimensions are invalid.");
     }
 
-    // Assign work by output-row tile rather than by the row/token tile pair.
-    // Each worker unpacks a weight panel once, then reuses it across every
-    // token tile. This avoids repeating the expensive Q4_K/Q6_K weight decode
-    // for each 256-token slice of a long prompt.
+    // One persistent scratch set per calling/worker thread. The row tasks
+    // are dynamically scheduled, so thread-local storage lets a worker reuse
+    // its 16x256 accumulator and decoded-weight panels across many tasks instead
+    // of allocating both buffers for every 16-row tile.
+    struct worker_scratch {
+        tiled_workspace workspace;
+        std::vector<tiled_tile_src0> weight_panels;
+    };
+    static thread_local worker_scratch scratch;
+
+    // Assign independent 16-row output tiles. Keep roughly four tasks per
+    // worker, matching the upstream scheduler's oversubscription target while
+    // retaining enough parallel chunks for load balancing.
     auto& pool = CpuThreadPool::instance();
+    const std::size_t available_threads = pool.concurrency();
+    const std::size_t target_chunks = available_threads * 4U;
+    const std::size_t grain_size = std::max<std::size_t>(
+        1U, (row_tiles + target_chunks - 1U) / target_chunks);
     const auto run = [&](std::size_t begin, std::size_t end) {
-        auto workspace = std::make_unique<tiled_workspace>();
-        std::vector<tiled_tile_src0> weight_panels(blocks_per_token);
+        if (scratch.weight_panels.size() < blocks_per_token) {
+            scratch.weight_panels.resize(blocks_per_token);
+        }
+        auto& workspace = scratch.workspace;
+        auto& weight_panels = scratch.weight_panels;
         for (std::size_t row_tile = begin; row_tile < end; ++row_tile) {
             const std::size_t row_begin = row_tile * TILED_WEIGHT_ROWS;
             const std::size_t actual_rows =
@@ -1131,7 +1147,7 @@ void tiled_matmul_prepared_impl(
                 const int padded_tokens = static_cast<int>(
                     (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
                 std::fill_n(
-                    workspace->acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
+                    workspace.acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
 
                 for (std::size_t block_index = 0;
                      block_index < blocks_per_token; ++block_index) {
@@ -1164,9 +1180,8 @@ void tiled_matmul_prepared_impl(
         }
     };
 
-    const std::size_t available_threads = pool.concurrency();
-    if (row_tiles >= available_threads && available_threads > 1U) {
-        pool.parallel_for(row_tiles, 1U, run);
+    if (row_tiles >= 2U && available_threads > 1U) {
+        pool.parallel_for(row_tiles, grain_size, run);
     } else {
         run(0U, row_tiles);
     }
