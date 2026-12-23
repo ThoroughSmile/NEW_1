@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -89,14 +89,14 @@ jobs:
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
         with:
-          ref: 9f7edc04051986842e9e83f4c9b2d92e08e57744
+          ref: 5a66fe0edcf7516075c4a9f1a638aaed98507eae
           path: previous-best-source
       - name: Restore protected-best CMake build cache
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: previous-best-build
-          key: cpu-inference-protected-best-${{ runner.os }}-9f7edc04051986842e9e83f4c9b2d92e08e57744-avx2-v1
+          key: cpu-inference-protected-best-${{ runner.os }}-5a66fe0edcf7516075c4a9f1a638aaed98507eae-avx2-v1
       - name: Build protected-best reference snapshot
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
