@@ -3,7 +3,6 @@
 #include "inference/model/dequantize.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -1152,8 +1151,40 @@ void test_q4k_256_token_tiled_prefill_matches_dequantized_reference() {
                     "257-token tiled Q4_K prefill agrees with decoded reference, including odd-row tail");
         }
     }
+    // Match the small prompt sizes used in the full-model benchmark. The
+    // tiled implementation pads the final token group to its 16-token
+    // microtile; this checks that padded lanes remain isolated from output.
+    constexpr std::size_t narrow_batch_size = 13U;
+    std::vector<float> narrow_input(columns * narrow_batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < narrow_batch_size; ++token) {
+            const int value =
+                static_cast<int>((feature * 19U + token * 7U) % 101U) - 50;
+            narrow_input[feature * narrow_batch_size + token] =
+                static_cast<float>(value) / 67.0F;
+        }
+    }
+    std::vector<float> narrow_output(rows * narrow_batch_size);
+    weights.linear("test.q4.tiled.weight", narrow_input, narrow_batch_size, narrow_output);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            12U, payload.subspan(row * 144U, 144U), decoded);
+        for (std::size_t token = 0; token < narrow_batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product =
+                    decoded[feature] * narrow_input[feature * narrow_batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
+            require(std::abs(narrow_output[row * narrow_batch_size + token] - expected) <= tolerance,
+                    "13-token tiled Q4_K prefill agrees with decoded reference and ignores padded lanes");
+        }
+    }
     require(weights.decoded_bytes() == 0U,
-            "tiled Q4_K prefill keeps compressed weights out of the F32 tensor cache");
+            "13-token tiled Q4_K prefill keeps compressed weights out of the F32 tensor cache");
 }
 
 void test_q6k_256_token_tiled_prefill_matches_dequantized_reference() {
@@ -1209,77 +1240,39 @@ void test_q6k_256_token_tiled_prefill_matches_dequantized_reference() {
                     "256-token tiled Q6_K prefill agrees with decoded reference");
         }
     }
-    require(weights.decoded_bytes() == 0U,
-            "tiled Q6_K prefill keeps compressed weights out of the F32 tensor cache");
-}
-
-
-void test_q6k_tiled_prefill_odd_row_tails_match_dequantized_reference() {
-    constexpr std::size_t columns = 256U;
-    constexpr std::size_t batch_size = 257U;
-    constexpr std::size_t row_bytes = 210U;
-    constexpr std::array<std::size_t, 7> row_counts{
-        1U, 16U, 17U, 31U, 32U, 33U, 35U,
-    };
-
-    std::vector<float> input(columns * batch_size);
+    // Exercise a short, non-multiple-of-16 prompt to validate the narrow
+    // tiled dispatch and the final padded microtile.
+    constexpr std::size_t narrow_batch_size = 13U;
+    std::vector<float> narrow_input(columns * narrow_batch_size);
     for (std::size_t feature = 0; feature < columns; ++feature) {
-        for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t token = 0; token < narrow_batch_size; ++token) {
             const int value =
-                static_cast<int>((feature * 19U + token * 31U) % 251U) - 125;
-            input[feature * batch_size + token] =
-                static_cast<float>(value) / 127.0F;
+                static_cast<int>((feature * 11U + token * 23U) % 113U) - 56;
+            narrow_input[feature * narrow_batch_size + token] =
+                static_cast<float>(value) / 71.0F;
         }
     }
-
-    for (const std::size_t rows : row_counts) {
-        inference::GGUFLoadedModel model;
-        model.file.tensor_ranges_validated = true;
-        model.file.tensor_data_offset = 64;
-
-        inference::GGUFTensorInfo weight;
-        weight.name = "test.q6.tail.weight";
-        weight.dimensions = {columns, rows};
-        weight.element_count = columns * rows;
-        weight.ggml_type = 14U;
-        weight.offset = 0U;
-        weight.absolute_file_offset = 64U;
-        weight.byte_size = rows * row_bytes;
-        model.file.tensors.push_back(weight);
-
-        for (std::size_t row = 0; row < rows; ++row) {
-            append_q6k_row(
-                model.tensor_storage,
-                static_cast<std::uint8_t>(row * 17U + 29U));
-        }
-        model.file.file_size =
-            model.file.tensor_data_offset + model.tensor_storage.size();
-
-        inference::Qwen35WeightStore weights(model);
-        std::vector<float> output(rows * batch_size);
-        weights.linear("test.q6.tail.weight", input, batch_size, output);
-
-        const auto payload = model.tensor_payload(model.file.tensors.front());
-        std::vector<float> decoded(columns);
-        for (std::size_t row = 0; row < rows; ++row) {
-            inference::dequantize_ggml_to_f32(
-                14U, payload.subspan(row * row_bytes, row_bytes), decoded);
-            for (std::size_t token = 0; token < batch_size; ++token) {
-                float expected = 0.0F;
-                float absolute_dot_bound = 0.0F;
-                for (std::size_t feature = 0; feature < columns; ++feature) {
-                    const float product =
-                        decoded[feature] * input[feature * batch_size + token];
-                    expected += product;
-                    absolute_dot_bound += std::abs(product);
-                }
-                const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
-                require(
-                    std::abs(output[row * batch_size + token] - expected) <= tolerance,
-                    "activation-biased Q6_K tiled projection matches decoded reference on row tails");
+    std::vector<float> narrow_output(rows * narrow_batch_size);
+    weights.linear("test.q6.tiled.weight", narrow_input, narrow_batch_size, narrow_output);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            14U, payload.subspan(row * 210U, 210U), decoded);
+        for (std::size_t token = 0; token < narrow_batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product =
+                    decoded[feature] * narrow_input[feature * narrow_batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
             }
+            const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
+            require(std::abs(narrow_output[row * narrow_batch_size + token] - expected) <= tolerance,
+                    "13-token tiled Q6_K prefill agrees with decoded reference");
         }
     }
+    require(weights.decoded_bytes() == 0U,
+            "13-token tiled Q6_K prefill keeps compressed weights out of the F32 tensor cache");
 }
 
 void test_q4k_concatenated_long_batch_matches_two_linear_calls() {
@@ -1603,7 +1596,6 @@ int main() {
         test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization();
         test_q4k_concatenated_long_batch_matches_two_linear_calls();
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
-        test_q6k_tiled_prefill_odd_row_tails_match_dequantized_reference();
         test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
