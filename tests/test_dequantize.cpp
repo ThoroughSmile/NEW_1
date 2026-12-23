@@ -146,6 +146,52 @@ void test_q6_k_superblock() {
     }
 }
 
+
+void test_q6k_tiled_four_row_activation_reuse() {
+    constexpr std::size_t rows = 35U;
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t batch = 64U;
+    constexpr std::size_t row_bytes = 210U;
+
+    std::vector<std::byte> encoded(rows * row_bytes);
+    std::uint32_t state = 0x243f6a88U;
+    auto next_random = [&state]() {
+        state = state * 1664525U + 1013904223U;
+        return state;
+    };
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::size_t base = row * row_bytes;
+        for (std::size_t byte = 0U; byte < 208U; ++byte) {
+            encoded[base + byte] =
+                static_cast<std::byte>(next_random() >> 24U);
+        }
+        put_u16(encoded, base + 208U, 0x3c00U); // d = 1
+    }
+
+    std::vector<float> input(columns * batch);
+    for (float& value : input) {
+        const std::uint32_t sample = next_random() >> 8U;
+        value = static_cast<float>(sample) * (2.0F / 16777215.0F) - 1.0F;
+    }
+
+    std::vector<float> reference(rows * batch);
+    std::vector<float> tiled(rows * batch);
+    inference::ggml_q6_k_matmul_f32_avx2(
+        encoded, rows, columns, input, batch, reference);
+    inference::ggml_q6_k_matmul_tiled_avx2(
+        encoded, rows, columns, input, batch, tiled);
+
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        require(std::isfinite(reference[i]) && std::isfinite(tiled[i]),
+                "Q6_K tiled microkernel must produce finite values");
+        const float tolerance =
+            0.005F + 0.01F * std::max(std::abs(reference[i]), std::abs(tiled[i]));
+        require(std::abs(reference[i] - tiled[i]) <= tolerance,
+                "Q6_K four-row/four-token tiled result must match the reference");
+    }
+}
+
 void test_rejects_invalid_shapes_and_payload_sizes() {
     require(inference::ggml_storage_size_bytes(12, 256) == 144, "Q4_K storage size");
     require(inference::ggml_storage_size_bytes(13, 256) == 176, "Q5_K storage size");
@@ -183,6 +229,7 @@ int main() {
         test_q4_and_q5_32_element_blocks();
         test_q4_k_and_q5_k_superblocks();
         test_q6_k_superblock();
+        test_q6k_tiled_four_row_activation_reuse();
         test_rejects_invalid_shapes_and_payload_sizes();
         std::cout << "All GGML dequantization tests passed.\n";
         return 0;
