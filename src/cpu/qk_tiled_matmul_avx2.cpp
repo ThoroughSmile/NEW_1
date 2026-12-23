@@ -223,6 +223,147 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
     }
 }
 
+
+inline std::int32_t tiled_reduce_i32x8_avx2(__m256i values) noexcept {
+    __m128i sum = _mm_add_epi32(
+        _mm256_castsi256_si128(values),
+        _mm256_extracti128_si256(values, 1));
+    sum = _mm_hadd_epi32(sum, sum);
+    sum = _mm_hadd_epi32(sum, sum);
+    return _mm_cvtsi128_si32(sum);
+}
+
+// Q4_K's dominant prefill path uses a 4-row x 2-token register block.
+// The two activation vectors are loaded once and reused for four output
+// rows, rather than reloading them independently for every output row.
+// Two token accumulators per row keep the AVX2 register footprint bounded.
+static void tiled_run_q4k_microtile_4x2_avx2(
+    const tiled_tile_src0& src0,
+    const tiled_tile_src1& src1,
+    int i0,
+    int j0,
+    float* buf,
+    int buf_stride) {
+    for (int row_block = 0; row_block < TILED_MICRO; row_block += 4) {
+        const int row_indices[4] = {
+            i0 + row_block + 0,
+            i0 + row_block + 1,
+            i0 + row_block + 2,
+            i0 + row_block + 3,
+        };
+        const std::uint8_t* weight_rows[4];
+        const std::int32_t* scale_rows[4];
+        const std::int32_t* min_rows[4];
+        float weight_d[4];
+        float weight_dmin[4];
+        __m256i accum_token0[4];
+        __m256i accum_token1[4];
+
+        for (int row = 0; row < 4; ++row) {
+            const int index = row_indices[row];
+            weight_rows[row] = src0.q + index * TILED_TILE_K;
+            scale_rows[row] = src0.scales + index * 8;
+            min_rows[row] = src0.mins + index * 8;
+            weight_d[row] = src0.d[index];
+            weight_dmin[row] = src0.dmin[index];
+        }
+
+        for (int token_offset = 0; token_offset < TILED_MICRO; token_offset += 2) {
+            const int token0 = j0 + token_offset;
+            const int token1 = token0 + 1;
+
+            for (int row = 0; row < 4; ++row) {
+                accum_token0[row] = _mm256_setzero_si256();
+                accum_token1[row] = _mm256_setzero_si256();
+            }
+
+            for (int subblock = 0; subblock < 8; ++subblock) {
+                const int activation_offset = subblock * 32;
+                const __m256i activation0 = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(
+                        src1.q + token0 * TILED_TILE_K + activation_offset));
+                const __m256i activation1 = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(
+                        src1.q + token1 * TILED_TILE_K + activation_offset));
+
+                // Keep the activation vectors live while applying this K
+                // slice to four distinct Q4_K output rows.
+                for (int row = 0; row < 4; ++row) {
+                    const __m256i weights = _mm256_load_si256(
+                        reinterpret_cast<const __m256i*>(
+                            weight_rows[row] + activation_offset));
+                    const __m256i scales = _mm256_set1_epi16(
+                        static_cast<std::int16_t>(scale_rows[row][subblock]));
+                    const __m256i partial0 = _mm256_madd_epi16(
+                        scales, _mm256_maddubs_epi16(weights, activation0));
+                    const __m256i partial1 = _mm256_madd_epi16(
+                        scales, _mm256_maddubs_epi16(weights, activation1));
+                    accum_token0[row] = _mm256_add_epi32(
+                        accum_token0[row], partial0);
+                    accum_token1[row] = _mm256_add_epi32(
+                        accum_token1[row], partial1);
+                }
+            }
+
+            for (int row = 0; row < 4; ++row) {
+                const int index = row_indices[row];
+                const __m128i dot = _mm_setr_epi32(
+                    tiled_reduce_i32x8_avx2(accum_token0[row]),
+                    tiled_reduce_i32x8_avx2(accum_token1[row]),
+                    0, 0);
+
+                // Q4_K has eight 32-value groups, each represented by two
+                // 16-value Q8_K activation sums for the affine minimum term.
+                __m128i min_dot = _mm_setzero_si128();
+                for (int subblock = 0; subblock < 8; ++subblock) {
+                    const int sum0 =
+                        src1.bsums[(subblock * 2) * TILED_TILE_ROWS + token0]
+                        + src1.bsums[(subblock * 2 + 1) * TILED_TILE_ROWS + token0];
+                    const int sum1 =
+                        src1.bsums[(subblock * 2) * TILED_TILE_ROWS + token1]
+                        + src1.bsums[(subblock * 2 + 1) * TILED_TILE_ROWS + token1];
+                    const __m128i sums = _mm_setr_epi32(sum0, sum1, 0, 0);
+                    min_dot = _mm_add_epi32(
+                        min_dot,
+                        _mm_mullo_epi32(
+                            sums, _mm_set1_epi32(min_rows[row][subblock])));
+                }
+
+                __m128 result = _mm_mul_ps(
+                    _mm_set1_ps(weight_d[row]), _mm_cvtepi32_ps(dot));
+#if defined(__FMA__)
+                result = _mm_fnmadd_ps(
+                    _mm_set1_ps(weight_dmin[row]),
+                    _mm_cvtepi32_ps(min_dot), result);
+#else
+                result = _mm_sub_ps(
+                    result,
+                    _mm_mul_ps(
+                        _mm_set1_ps(weight_dmin[row]),
+                        _mm_cvtepi32_ps(min_dot)));
+#endif
+                const __m128 activation_scales = _mm_setr_ps(
+                    src1.d[token0], src1.d[token1], 0.0F, 0.0F);
+                float* destination =
+                    buf + index * buf_stride + token0;
+                const __m128 previous = _mm_castsi128_ps(
+                    _mm_loadl_epi64(
+                        reinterpret_cast<const __m128i*>(destination)));
+#if defined(__FMA__)
+                const __m128 updated = _mm_fmadd_ps(
+                    result, activation_scales, previous);
+#else
+                const __m128 updated = _mm_add_ps(
+                    previous, _mm_mul_ps(result, activation_scales));
+#endif
+                _mm_storel_epi64(
+                    reinterpret_cast<__m128i*>(destination),
+                    _mm_castps_si128(updated));
+            }
+        }
+    }
+}
+
 float half_to_float(std::uint16_t half) noexcept {
     const __m128i packed = _mm_cvtsi32_si128(static_cast<int>(half));
     return _mm_cvtss_f32(_mm_cvtph_ps(packed));
@@ -680,9 +821,9 @@ void tiled_matmul_impl(
                                     weight_panel, activation_panel,
                                     i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
                             } else {
-                                tiled_run_microtile_avx2<32, true, 0, 1, false>(
+                                tiled_run_q4k_microtile_4x2_avx2(
                                     weight_panel, activation_panel,
-                                    i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
+                                    i0, j0, workspace->acc, TILED_TILE_ROWS);
                             }
                         }
                     }
