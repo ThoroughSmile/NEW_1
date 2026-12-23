@@ -547,6 +547,8 @@ static void tiled_run_q6k_microtile_2x8_avx2(
     int buf_stride) {
     alignas(32) std::int32_t dots0[8];
     alignas(32) std::int32_t dots1[8];
+    const __m256i weight_bias = _mm256_set1_epi8(32);
+    const __m128i activation_bias = _mm_set1_epi8(static_cast<char>(0x80));
 
     for (int row_offset = 0; row_offset < TILED_MICRO; row_offset += 2) {
         const int row0 = i0 + row_offset;
@@ -572,10 +574,10 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                 const __m128i weight1 = _mm_load_si128(
                     reinterpret_cast<const __m128i*>(weights1 + weight_offset));
                 const __m256i paired_weights = _mm256_set_m128i(weight1, weight0);
-                const __m256i centered_weights = _mm256_sub_epi8(
-                    paired_weights, _mm256_set1_epi8(32));
-                const __m256i absolute_weights =
-                    _mm256_sign_epi8(centered_weights, centered_weights);
+                // Center Q6_K codes once per subblock. The activation is
+                // biased to unsigned-byte space in-register below.
+                const __m256i centered_weights =
+                    _mm256_sub_epi8(paired_weights, weight_bias);
                 const __m256i packed_scales = _mm256_set_m128i(
                     _mm_set1_epi16(static_cast<std::int16_t>(scales1[subblock])),
                     _mm_set1_epi16(static_cast<std::int16_t>(scales0[subblock])));
@@ -586,16 +588,14 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                             + weight_offset;
                     const __m128i activation_values = _mm_load_si128(
                         reinterpret_cast<const __m128i*>(activation));
+                    const __m128i unsigned_activation =
+                        _mm_xor_si128(activation_values, activation_bias);
                     const __m256i duplicated_activation =
-                        _mm256_broadcastsi128_si256(activation_values);
-                    // Q6_K weights are centered to [-32,31]. Apply each row's
-                    // sign to the same signed Q8_K activation in its own lane.
-                    const __m256i signed_activation = _mm256_sign_epi8(
-                        duplicated_activation, centered_weights);
+                        _mm256_broadcastsi128_si256(unsigned_activation);
                     const __m256i partial = _mm256_madd_epi16(
                         packed_scales,
                         _mm256_maddubs_epi16(
-                            absolute_weights, signed_activation));
+                            duplicated_activation, centered_weights));
                     accum[token] = _mm256_add_epi32(accum[token], partial);
                 }
             }
@@ -614,10 +614,16 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                     _mm256_extracti128_si256(reduced, 1));
             }
 
-            const __m256 dot0 = _mm256_cvtepi32_ps(
-                _mm256_load_si256(reinterpret_cast<const __m256i*>(dots0)));
-            const __m256 dot1 = _mm256_cvtepi32_ps(
-                _mm256_load_si256(reinterpret_cast<const __m256i*>(dots1)));
+            // Undo the +128 activation bias using the row correction
+            // precomputed once while unpacking this Q6_K weight panel.
+            const __m256i corrected_dots0 = _mm256_sub_epi32(
+                _mm256_load_si256(reinterpret_cast<const __m256i*>(dots0)),
+                _mm256_set1_epi32(src0.mins[row0 * 16]));
+            const __m256i corrected_dots1 = _mm256_sub_epi32(
+                _mm256_load_si256(reinterpret_cast<const __m256i*>(dots1)),
+                _mm256_set1_epi32(src0.mins[row1 * 16]));
+            const __m256 dot0 = _mm256_cvtepi32_ps(corrected_dots0);
+            const __m256 dot1 = _mm256_cvtepi32_ps(corrected_dots1);
             const __m256 activation_scales =
                 _mm256_load_ps(src1.d + token_begin);
             __m256 result0 = _mm256_mul_ps(_mm256_set1_ps(d0), dot0);
@@ -1031,12 +1037,25 @@ void unpack_q6k_panel(
             tiled_unpk_q6_high_avx2<6>(q + out + 96U, qh + qh_offset);
         }
 
-        // The signed-input Q6_K kernel computes centered weights directly,
-        // so no per-row 128x activation-bias correction sum is required.
+        // Precompute the correction for activation bias (+128). For each
+        // subblock, the biased dot adds 128 * scale * sum(q6 - 32).
+        // The microkernel subtracts this once from each row's integer dot.
+        std::int32_t bias_correction = 0;
+        auto* row_scales = tile.scales + row * 16U;
+        auto* row_corrections = tile.mins + row * 16U;
+        std::fill_n(row_corrections, 16U, 0);
         for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-            const auto scale = std::bit_cast<std::int8_t>(scales[subblock]);
-            tile.scales[row * 16U + subblock] = static_cast<std::int32_t>(scale);
+            const auto scale = static_cast<std::int32_t>(
+                std::bit_cast<std::int8_t>(scales[subblock]));
+            row_scales[subblock] = scale;
+            const auto* quantized = q + subblock * 16U;
+            std::int32_t centered_sum = 0;
+            for (std::size_t element = 0; element < 16U; ++element) {
+                centered_sum += static_cast<std::int32_t>(quantized[element]) - 32;
+            }
+            bias_correction += 128 * scale * centered_sum;
         }
+        row_corrections[0] = bias_correction;
     }
 }
 
