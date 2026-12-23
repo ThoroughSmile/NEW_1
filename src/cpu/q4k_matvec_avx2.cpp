@@ -2383,21 +2383,6 @@ void ggml_q4_k_matmul_f32_avx2(
             output, 0, rows);
         return;
     }
-        if (operations >= 750'000U && rows >= available_threads * 2U) {
-            const auto grain = std::max<std::size_t>(
-                8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
-            pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
-                q4k_rows_q8k_batched_token_tiles(
-                    encoded, columns, tiled_activations, token_tiles, batch_size,
-                    output, begin, end);
-            });
-            return;
-        }
-        q4k_rows_q8k_batched_token_tiles(
-            encoded, columns, tiled_activations, token_tiles, batch_size,
-            output, 0, rows);
-        return;
-    }
 
     if (operations >= 750'000U && rows >= available_threads * 2U) {
         const auto grain = std::max<std::size_t>(
