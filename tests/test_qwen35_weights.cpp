@@ -246,7 +246,7 @@ inference::GGUFLoadedModel make_q8_0_model() {
 void test_q8_0_batched_parallel_integer_dot_matches_reference() {
     constexpr std::size_t rows = 1024U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 5U; // AVX2 four-token transpose group plus tail
+    constexpr std::size_t batch_size = 9U; // Two four-token register tiles plus a tail
     constexpr std::size_t row_bytes = (columns / 32U) * 34U;
 
     inference::GGUFLoadedModel model;
