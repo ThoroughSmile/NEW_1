@@ -30,9 +30,8 @@ namespace {
 #define TILED_MICRO 16
 #define TILED_WEIGHT_ROWS TILED_TILE_ROWS
 
-// Weight/output row panels span one 16-row microkernel task. Activation
-// panels retain 256 tokens so each decoded weight panel is reused across a
-// full 256-token prompt tile.
+// Weight and activation storage are sized for a 256x256 macrotile. The
+// arithmetic kernels operate on 16x16 microtiles within that working window.
 struct tiled_tile_src0 {
     alignas(64) std::uint8_t q[TILED_WEIGHT_ROWS * TILED_TILE_K];
     float d[TILED_WEIGHT_ROWS];
@@ -1064,35 +1063,50 @@ void tiled_matmul_prepared_impl(
 
     const std::size_t row_bytes = *ggml_storage_size_bytes(ggml_type, columns);
     const std::size_t blocks_per_token = columns / TILED_TILE_K;
-    // Schedule one 16-row microtile per task. The previous 256-row
-    // task shape left workers idle for matrices with only a few hundred
-    // output rows and retained a 256x256 scratch tile per worker.
-    const std::size_t row_tiles =
-        (rows + TILED_WEIGHT_ROWS - 1U) / TILED_WEIGHT_ROWS;
-    const std::size_t token_tiles =
+    // Activation storage is prepared in fixed 256-token panels. The scheduler
+    // may subdivide these working windows in 128/64/32/16-row steps when
+    // needed to expose enough independent work for the available threads.
+    const std::size_t activation_tile_count =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
-    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token
-        || activation_panels.size() != token_tiles * blocks_per_token
-        || row_tiles > std::numeric_limits<std::size_t>::max() / token_tiles) {
+    if (activation_tile_count > std::numeric_limits<std::size_t>::max() / blocks_per_token
+        || activation_panels.size() != activation_tile_count * blocks_per_token) {
         throw std::invalid_argument("Prepared Q8_K activation panel dimensions are invalid.");
     }
-    const std::size_t total_macrotiles = row_tiles * token_tiles;
 
-    // A worker owns one 256x256 macrotile at a time. The decoded weight
-    // panel is reused by all 16x16 microtiles inside that window.
+    // Keep roughly four dynamically assigned chunks per worker, as in
+    // llama.cpp. Start with 256x256 windows and shrink the two-dimensional
+    // chunk size only when the matrix is too small to keep the thread pool busy.
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t available_threads = pool.concurrency();
+    const std::size_t target_chunks = available_threads * 4U;
+    std::size_t chunk_size = TILED_TILE_ROWS;
+    std::size_t row_chunks = 0U;
+    std::size_t token_chunks = 0U;
+    for (;;) {
+        row_chunks = 1U + (rows - 1U) / chunk_size;
+        token_chunks = 1U + (batch_size - 1U) / chunk_size;
+        if (row_chunks <= std::numeric_limits<std::size_t>::max() / token_chunks
+            && row_chunks * token_chunks >= target_chunks) {
+            break;
+        }
+        if (chunk_size == TILED_MICRO) break;
+        chunk_size = std::max<std::size_t>(TILED_MICRO, chunk_size / 2U);
+    }
+    if (row_chunks > std::numeric_limits<std::size_t>::max() / token_chunks) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K macrotile count overflows size_t.");
+    }
+    const std::size_t total_chunks = row_chunks * token_chunks;
+    const std::size_t grain_size = std::max<std::size_t>(
+        1U, (total_chunks + target_chunks - 1U) / target_chunks);
+
+    // Per-thread state is reused across assigned macrotile chunks. The
+    // 256x256 accumulator is the same working-set shape as the upstream path.
     struct worker_scratch {
         tiled_workspace workspace;
         std::vector<tiled_tile_src0> weight_panels;
     };
     static thread_local worker_scratch scratch;
 
-    // Distribute independent 256-row x 256-token windows over both matrix
-    // dimensions, following llama.cpp's dynamic 2D macrotile schedule.
-    auto& pool = CpuThreadPool::instance();
-    const std::size_t available_threads = pool.concurrency();
-    const std::size_t target_chunks = available_threads * 4U;
-    const std::size_t grain_size = std::max<std::size_t>(
-        1U, (total_macrotiles + target_chunks - 1U) / target_chunks);
     const auto run = [&](std::size_t begin, std::size_t end) {
         if (scratch.weight_panels.size() < blocks_per_token) {
             scratch.weight_panels.resize(blocks_per_token);
@@ -1100,22 +1114,24 @@ void tiled_matmul_prepared_impl(
         auto& workspace = scratch.workspace;
         auto& weight_panels = scratch.weight_panels;
 
-        for (std::size_t tile_index = begin; tile_index < end; ++tile_index) {
-            const std::size_t row_tile = tile_index % row_tiles;
-            const std::size_t token_tile = tile_index / row_tiles;
-            const std::size_t row_begin = row_tile * TILED_WEIGHT_ROWS;
+        for (std::size_t chunk_index = begin; chunk_index < end; ++chunk_index) {
+            const std::size_t row_chunk = chunk_index % row_chunks;
+            const std::size_t token_chunk = chunk_index / row_chunks;
+            const std::size_t row_begin = row_chunk * chunk_size;
             const std::size_t actual_rows =
-                std::min<std::size_t>(TILED_WEIGHT_ROWS, rows - row_begin);
+                std::min<std::size_t>(chunk_size, rows - row_begin);
             const int padded_rows = static_cast<int>(
                 (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
-            const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
+            const std::size_t token_begin = token_chunk * chunk_size;
             const std::size_t actual_tokens =
-                std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
+                std::min<std::size_t>(chunk_size, batch_size - token_begin);
             const int padded_tokens = static_cast<int>(
                 (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
+            const std::size_t activation_tile = token_begin / TILED_TILE_ROWS;
+            const int activation_offset = static_cast<int>(
+                token_begin % TILED_TILE_ROWS);
 
-            // Decode the whole 256-row weight window once for this token
-            // window, then reuse it across every 16-token microtile.
+            // Unpack each quantized weight block once per working window.
             for (std::size_t block_index = 0;
                  block_index < blocks_per_token; ++block_index) {
                 if constexpr (Q6) {
@@ -1136,8 +1152,10 @@ void tiled_matmul_prepared_impl(
                  block_index < blocks_per_token; ++block_index) {
                 const auto& weight_panel = weight_panels[block_index];
                 const auto& activation_panel =
-                    activation_panels[token_tile * blocks_per_token + block_index];
-                for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
+                    activation_panels[activation_tile * blocks_per_token + block_index];
+                for (int j0 = activation_offset;
+                     j0 < activation_offset + padded_tokens;
+                     j0 += TILED_MICRO) {
                     for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
                         if constexpr (Q6) {
                             tiled_run_q6k_microtile_2x8_avx2(
@@ -1155,7 +1173,7 @@ void tiled_matmul_prepared_impl(
 
             for (std::size_t row = 0; row < actual_rows; ++row) {
                 const float* tile_row =
-                    workspace.acc + row * TILED_TILE_ROWS;
+                    workspace.acc + row * TILED_TILE_ROWS + activation_offset;
                 float* output_row =
                     output.data() + (row_begin + row) * batch_size + token_begin;
                 std::copy_n(tile_row, actual_tokens, output_row);
@@ -1163,12 +1181,11 @@ void tiled_matmul_prepared_impl(
         }
     };
 
-    if (total_macrotiles >= 2U && available_threads > 1U) {
-        pool.parallel_for(total_macrotiles, grain_size, run);
+    if (total_chunks >= 2U && available_threads > 1U) {
+        pool.parallel_for(total_chunks, grain_size, run);
     } else {
-        run(0U, total_macrotiles);
+        run(0U, total_chunks);
     }
-
 }
 
 template <bool Q6>
