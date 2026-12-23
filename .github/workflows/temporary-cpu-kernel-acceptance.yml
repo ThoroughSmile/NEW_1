@@ -140,7 +140,7 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             "${REUSE_ARGS[@]}" 2>&1 | tee short_context_llama_cpp.log
-      - name: Benchmark narrow 8/16/32-repeat Qwen3.5 prompts against protected best and llama.cpp
+      - name: Benchmark matched narrow 8/16/32-repeat Qwen3.5 prompts against protected best and llama.cpp
         if: contains(github.event.head_commit.message, '[narrow-batch]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
