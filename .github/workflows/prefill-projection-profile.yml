@@ -1,0 +1,130 @@
+name: Qwen3.5 short and long prefill projection profile
+
+on:
+  push:
+    branches: [research/prefill-profile]
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    if: contains(github.event.head_commit.message, '[profile]')
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore verified Qwen model cache
+        uses: actions/cache@v4
+        with:
+          path: Qwen3.5-0.8B-Q4_K_M.gguf
+          key: cpu-inference-Windows-qwen035-q4km-fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526-llama-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+      - name: Download and verify Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s Qwen3.5-0.8B-Q4_K_M.gguf ]; then
+            curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+              --output Qwen3.5-0.8B-Q4_K_M.gguf \
+              https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          fi
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          model = Path("Qwen3.5-0.8B-Q4_K_M.gguf")
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          digest = hashlib.sha256()
+          with model.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          if actual != expected:
+              raise SystemExit(f"Qwen GGUF SHA-256 mismatch: {actual}")
+          print(f"Verified model bytes={model.stat().st_size}, sha256={actual}")
+          PY
+      - name: Build profiling candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B profile-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DINFERENCE_ENABLE_VULKAN=OFF \
+            -DINFERENCE_BUILD_TESTS=OFF \
+            -DINFERENCE_BUILD_RUNTIME=ON \
+            -DINFERENCE_BUILD_BENCHMARKS=OFF \
+            -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON
+          cmake --build profile-build --config Release --parallel 4 --target inference_generate
+      - name: Profile short prefill (approximately 140 tokens)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./profile-build/Release/inference_generate.exe \
+            ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 \
+            2>&1 | tee profile_short.log
+      - name: Profile long prefill (approximately 1036 tokens)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./profile-build/Release/inference_generate.exe \
+            ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 1024 9 \
+            2>&1 | tee profile_long.log
+      - name: Summarize projection timing by phase and quantization
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections
+          import pathlib
+          import re
+
+          pattern = re.compile(
+              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\\S+) "
+              r"CALLS_PER_RUN=(\\d+) AVG_US_PER_RUN=([0-9.]+) "
+              r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)"
+          )
+
+          for label in ("short", "long"):
+              log = pathlib.Path(f"profile_{label}.log").read_text(
+                  encoding="utf-8", errors="replace"
+              )
+              tokens = re.findall(r"^PROMPT_TOKENS=(\\d+)$", log, re.MULTILINE)
+              prefill_ms = re.findall(r"^PREFILL_MS=([0-9.]+)$", log, re.MULTILINE)
+              if not tokens or not prefill_ms or "KERNEL_PROFILE_ENABLED=1" not in log:
+                  raise SystemExit(f"{label}: required profile metrics missing")
+
+              phases = collections.defaultdict(list)
+              phase = None
+              for line in log.splitlines():
+                  if line.startswith("KERNEL_PROFILE_PHASE="):
+                      phase = line.split("=", 1)[1].strip().upper()
+                  elif phase and line.startswith("KERNEL_PROFILE_TENSOR="):
+                      match = pattern.fullmatch(line)
+                      if not match:
+                          raise SystemExit(f"Unexpected profile line: {line}")
+                      phases[phase].append(match.groups())
+
+              print(f"PROFILE_CASE={label.upper()}")
+              print(f"PROMPT_TOKENS={tokens[-1]}")
+              print(f"PREFILL_MS={prefill_ms[-1]}")
+              for phase_name in ("PREFILL", "DECODE"):
+                  entries = phases.get(phase_name, [])
+                  totals = collections.defaultdict(float)
+                  for name, tensor_type, calls, elapsed_us, encoded_mib in entries:
+                      totals[tensor_type] += float(elapsed_us)
+                  print(f"{phase_name}_PROFILED_PROJECTION_MS={sum(totals.values())/1000:.3f}")
+                  print(f"{phase_name}_PROJECTION_SHARE_BY_TYPE:")
+                  for tensor_type, elapsed_us in sorted(
+                      totals.items(), key=lambda item: item[1], reverse=True
+                  ):
+                      print(f"  {tensor_type}: {elapsed_us/1000:.3f} ms")
+                  print(f"TOP_20_{phase_name}_TENSORS:")
+                  for name, tensor_type, calls, elapsed_us, encoded_mib in sorted(
+                      entries, key=lambda item: float(item[3]), reverse=True
+                  )[:20]:
+                      print(
+                          f"  {name} | {tensor_type} | calls/run={calls} | "
+                          f"{float(elapsed_us)/1000:.3f} ms/run | {float(encoded_mib):.2f} MiB/run"
+                      )
+          PY
