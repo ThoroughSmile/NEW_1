@@ -2,7 +2,7 @@ name: Qwen3.5 measured-candidate projection profile
 
 on:
   push:
-    branches: [perf/measured-candidate]
+    branches: [perf/measured-candidate, perf/q4-pair-unpack]
 
 permissions:
   contents: read
@@ -10,7 +10,7 @@ permissions:
 jobs:
   profile:
     if: contains(github.event.head_commit.message, '[profile]')
-    name: Profile current measured-candidate Qwen3.5 projections
+    name: Profile corrected Q4 paired-unpack Qwen3.5 projections
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -49,7 +49,7 @@ jobs:
       - name: Checkout current measured candidate source
         uses: actions/checkout@v4
         with:
-          ref: perf/measured-candidate
+          ref: perf/q4-pair-unpack
           path: candidate-profile-source
       - name: Build projection profiling diagnostic
         shell: bash
