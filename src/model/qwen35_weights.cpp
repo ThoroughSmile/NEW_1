@@ -535,7 +535,8 @@ void Qwen35WeightStore::linear(
                 // Long prefill batches retain the faster measured 2x8 paired-row
                 // tiled Q4_K path. The packed-row batched kernel remains available
                 // for smaller batches, where it avoids the expanded weight panel.
-                if (batch_size >= 64U) {
+                // Benchmark gate: test the upstream 8-token tiled minimum on individual Q4_K/Q6_K projections.
+                if (batch_size >= 8U) {
                     // Retain the measured 2x8 paired-row tiled kernel for long
                     // prefill batches; the packed-row route was slower end to end.
                     ggml_q4_k_matmul_tiled_avx2(
@@ -630,7 +631,7 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                if (batch_size >= 64U) {
+                if (batch_size >= 8U) {
                     ggml_q6_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
