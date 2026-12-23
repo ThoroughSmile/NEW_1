@@ -532,8 +532,9 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                // Long-prefill batches retain the measured paired-row tiled
-                // kernel; the 8x8 interleaved path remains for smaller batches.
+                // Retain the measured 2x8 paired-row tiled kernel for large
+                // Qwen prefill batches. The upstream 8x8 interleaved GEMM is
+                // kept as a tested alternate, but measured slower for Q4_K here.
                 if (batch_size >= 64U) {
                     ggml_q4_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
