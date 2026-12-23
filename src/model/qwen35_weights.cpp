@@ -353,7 +353,9 @@ void Qwen35WeightStore::linear_concat(
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
         const auto tiled_started = std::chrono::steady_clock::now();
 #endif
-        ggml_q4_k_matmul_tiled_avx2(
+        // Run the same paired-row packed Q4_K kernel over the joined
+        // gate/up matrix, so each activation vector is reused by both rows.
+        ggml_q4_k_matmul_f32_avx2(
             tiled_cached->second, total_rows, input_features,
             input, batch_size, output);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
@@ -536,7 +538,9 @@ void Qwen35WeightStore::linear(
                 // tiled Q4_K path. The packed-row batched kernel remains available
                 // for smaller batches, where it avoids the expanded weight panel.
                 if (batch_size >= 64U) {
-                    ggml_q4_k_matmul_tiled_avx2(
+                    // The packed-row paired kernel shares each Q8 activation
+                    // vector across two Q4_K rows without expanding the weights.
+                    ggml_q4_k_matmul_f32_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
                 }
