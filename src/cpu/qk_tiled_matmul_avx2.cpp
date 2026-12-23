@@ -985,7 +985,7 @@ void unpack_q4k_panel(
     }
 
     // An absent partner in the final odd-row pair is a zero-weight row.
-    static constexpr std::array<std::uint8_t, 32> zero_packed{};
+    static constexpr std::array<std::uint8_t, 128> zero_packed{};
 
     for (std::size_t row_pair = 0; row_pair < (rows + 1U) / 2U; ++row_pair) {
         const std::size_t row0 = row_pair * 2U;
