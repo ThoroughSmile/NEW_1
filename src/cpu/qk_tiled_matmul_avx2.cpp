@@ -28,18 +28,14 @@ namespace {
 #define TILED_TILE_K 256
 #define TILED_TILE_ROWS 256
 #define TILED_MICRO 16
-#define TILED_WEIGHT_ROWS TILED_MICRO
 
-// Weight and output scratch only span one 16-row microtile. The activation
-// panel remains 256 tokens wide; sharing that dimension with weight rows
-// previously inflated each weight panel and scratch buffer by 16x.
 struct tiled_tile_src0 {
-    alignas(64) std::uint8_t q[TILED_WEIGHT_ROWS * TILED_TILE_K];
-    float d[TILED_WEIGHT_ROWS];
-    float dmin[TILED_WEIGHT_ROWS];
-    std::int32_t scales[TILED_WEIGHT_ROWS * 16];
-    std::int32_t mins[TILED_WEIGHT_ROWS * 16];
-};
+    alignas(64) std::uint8_t q[TILED_TILE_ROWS * TILED_TILE_K];
+    float d[TILED_TILE_ROWS];
+    float dmin[TILED_TILE_ROWS];
+    std::int32_t scales[TILED_TILE_ROWS * 16];
+    std::int32_t mins[TILED_TILE_ROWS * 16];
+}
 
 struct tiled_tile_src1 {
     alignas(64) std::int8_t q[TILED_TILE_ROWS * TILED_TILE_K];
@@ -48,7 +44,7 @@ struct tiled_tile_src1 {
 };
 
 struct tiled_workspace {
-    alignas(64) float acc[TILED_WEIGHT_ROWS * TILED_TILE_ROWS];
+    alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
 };
 
 struct Q8KActivationBlock {
@@ -927,10 +923,12 @@ void unpack_q4k_panel(
     std::size_t row_begin,
     std::size_t rows,
     std::size_t block_index) {
-    // Only the final partial microtile needs clearing. A full panel overwrites
-    // all 16 active rows; clearing the backing 256-row allocation used to
-    // write roughly 16x more data than this kernel can ever read.
-    for (std::size_t row = rows; row < TILED_WEIGHT_ROWS; ++row) {
+    // Every full 256-row panel is overwritten completely. For a partial
+    // final tile, clear only the padded rows up to the 16-row microkernel
+    // boundary; rows beyond that boundary are never read.
+    const std::size_t padded_rows =
+        (rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO;
+    for (std::size_t row = rows; row < padded_rows; ++row) {
         std::memset(tile.q + row * TILED_TILE_K, 0, TILED_TILE_K);
         tile.d[row] = 0.0F;
         tile.dmin[row] = 0.0F;
@@ -1013,12 +1011,16 @@ void unpack_q6k_panel(
     std::size_t row_begin,
     std::size_t rows,
     std::size_t block_index) {
-    // A full panel overwrites all 16 active weight rows. For a short final
-    // tile, clear only the padded rows the 16x microkernel may still read.
-    for (std::size_t row = rows; row < TILED_WEIGHT_ROWS; ++row) {
+    // Every full 256-row panel is overwritten. Clear only padded rows in
+    // a partial final tile, up to the boundary read by the 16-row microkernel.
+    const std::size_t padded_rows =
+        (rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO;
+    for (std::size_t row = rows; row < padded_rows; ++row) {
         std::memset(tile.q + row * TILED_TILE_K, 0, TILED_TILE_K);
         tile.d[row] = 0.0F;
+        tile.dmin[row] = 0.0F;
         std::fill_n(tile.scales + row * 16U, 16U, 0);
+        std::fill_n(tile.mins + row * 16U, 16U, 0);
     }
     for (std::size_t row = 0; row < rows; ++row) {
         const std::byte* packed = encoded.data()
@@ -1121,7 +1123,7 @@ void tiled_matmul_prepared_impl(
                 const int padded_tokens = static_cast<int>(
                     (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
                 std::fill_n(
-                    workspace->acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
+                    workspace->acc, TILED_TILE_ROWS * TILED_TILE_ROWS, 0.0F);
 
                 for (std::size_t block_index = 0;
                      block_index < blocks_per_token; ++block_index) {
