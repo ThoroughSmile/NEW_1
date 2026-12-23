@@ -1212,10 +1212,10 @@ void test_q6k_256_token_tiled_prefill_matches_dequantized_reference() {
             "tiled Q6_K prefill keeps compressed weights out of the F32 tensor cache");
 }
 
-void test_q4k_concatenated_tiled_projection_matches_two_linear_calls() {
+void test_q4k_concatenated_long_batch_matches_two_linear_calls() {
     constexpr std::size_t rows = 16U;
     constexpr std::size_t columns = 256U;
-    constexpr std::size_t batch_size = 257U;
+    constexpr std::size_t batch_size = 260U;
     inference::GGUFLoadedModel model;
     model.file.tensor_ranges_validated = true;
     model.file.tensor_data_offset = 64;
@@ -1262,9 +1262,9 @@ void test_q4k_concatenated_tiled_projection_matches_two_linear_calls() {
         const float gate_tolerance = 2.0e-4F + std::abs(gate[i]) * 2.0e-5F;
         const float up_tolerance = 2.0e-4F + std::abs(up[i]) * 2.0e-5F;
         require(std::abs(concatenated[i] - gate[i]) <= gate_tolerance,
-                "large-batch joined Q4_K first projection matches the standalone tiled result");
+                "large-batch joined Q4_K first projection matches the standalone result");
         require(std::abs(concatenated[gate.size() + i] - up[i]) <= up_tolerance,
-                "large-batch joined Q4_K second projection matches the standalone tiled result");
+                "large-batch joined Q4_K second projection matches the standalone result");
     }
     require(fused_weights.decoded_bytes() == 0U,
             "joined tiled Q4_K projections retain compressed weights");
