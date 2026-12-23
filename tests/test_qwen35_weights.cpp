@@ -1098,6 +1098,7 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
 }
 
 void test_q4k_256_token_tiled_prefill_matches_dequantized_reference() {
+    // The final 17-row tile exercises the paired kernel's missing-row lane.
     constexpr std::size_t rows = 273U;
     constexpr std::size_t columns = 256U;
     constexpr std::size_t batch_size = 257U;
