@@ -1099,20 +1099,18 @@ void tiled_matmul_prepared_impl(
     const std::size_t grain_size = std::max<std::size_t>(
         1U, (total_chunks + target_chunks - 1U) / target_chunks);
 
-    // Per-thread state is reused across assigned macrotile chunks. The
-    // 256x256 accumulator is the same working-set shape as the upstream path.
+    // Stream one K-block weight panel through each worker's 256x256
+    // accumulator. This matches the upstream working-set discipline and
+    // avoids retaining every K-block's decoded weights in private cache.
     struct worker_scratch {
         tiled_workspace workspace;
-        std::vector<tiled_tile_src0> weight_panels;
+        tiled_tile_src0 weight_panel;
     };
     static thread_local worker_scratch scratch;
 
     const auto run = [&](std::size_t begin, std::size_t end) {
-        if (scratch.weight_panels.size() < blocks_per_token) {
-            scratch.weight_panels.resize(blocks_per_token);
-        }
         auto& workspace = scratch.workspace;
-        auto& weight_panels = scratch.weight_panels;
+        auto& weight_panel = scratch.weight_panel;
 
         for (std::size_t chunk_index = begin; chunk_index < end; ++chunk_index) {
             const std::size_t row_chunk = chunk_index % row_chunks;
@@ -1131,26 +1129,24 @@ void tiled_matmul_prepared_impl(
             const int activation_offset = static_cast<int>(
                 token_begin % TILED_TILE_ROWS);
 
-            // Unpack each quantized weight block once per working window.
+            std::fill_n(
+                workspace.acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
+
+            // Decode one 256-wide K panel, consume it across all 16x16
+            // microtiles in this output window, then reuse the same storage
+            // for the next K block while accumulating into workspace.acc.
             for (std::size_t block_index = 0;
                  block_index < blocks_per_token; ++block_index) {
                 if constexpr (Q6) {
                     unpack_q6k_panel(
-                        weight_panels[block_index], encoded, row_bytes,
+                        weight_panel, encoded, row_bytes,
                         row_begin, actual_rows, block_index);
                 } else {
                     unpack_q4k_metadata_panel(
-                        weight_panels[block_index], encoded, row_bytes,
+                        weight_panel, encoded, row_bytes,
                         row_begin, actual_rows, block_index);
                 }
-            }
 
-            std::fill_n(
-                workspace.acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
-
-            for (std::size_t block_index = 0;
-                 block_index < blocks_per_token; ++block_index) {
-                const auto& weight_panel = weight_panels[block_index];
                 const auto& activation_panel =
                     activation_panels[activation_tile * blocks_per_token + block_index];
                 for (int j0 = activation_offset;
