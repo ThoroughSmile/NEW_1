@@ -28,13 +28,17 @@ namespace {
 #define TILED_TILE_K 256
 #define TILED_TILE_ROWS 256
 #define TILED_MICRO 16
+#define TILED_WEIGHT_ROWS TILED_MICRO
 
+// Weight/output row panels span one 16-row microkernel task. Activation
+// panels retain 256 tokens so each decoded weight panel is reused across a
+// full 256-token prompt tile.
 struct tiled_tile_src0 {
-    alignas(64) std::uint8_t q[TILED_TILE_ROWS * TILED_TILE_K];
-    float d[TILED_TILE_ROWS];
-    float dmin[TILED_TILE_ROWS];
-    std::int32_t scales[TILED_TILE_ROWS * 16];
-    std::int32_t mins[TILED_TILE_ROWS * 16];
+    alignas(64) std::uint8_t q[TILED_WEIGHT_ROWS * TILED_TILE_K];
+    float d[TILED_WEIGHT_ROWS];
+    float dmin[TILED_WEIGHT_ROWS];
+    std::int32_t scales[TILED_WEIGHT_ROWS * 16];
+    std::int32_t mins[TILED_WEIGHT_ROWS * 16];
 };
 
 struct tiled_tile_src1 {
@@ -44,7 +48,7 @@ struct tiled_tile_src1 {
 };
 
 struct tiled_workspace {
-    alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
+    alignas(64) float acc[TILED_WEIGHT_ROWS * TILED_TILE_ROWS];
 };
 
 struct Q8KActivationBlock {
@@ -1080,8 +1084,11 @@ void tiled_matmul_prepared_impl(
 
     const std::size_t row_bytes = *ggml_storage_size_bytes(ggml_type, columns);
     const std::size_t blocks_per_token = columns / TILED_TILE_K;
+    // Schedule one 16-row microtile per task. The previous 256-row
+    // task shape left workers idle for matrices with only a few hundred
+    // output rows and retained a 256x256 scratch tile per worker.
     const std::size_t row_tiles =
-        (rows + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+        (rows + TILED_WEIGHT_ROWS - 1U) / TILED_WEIGHT_ROWS;
     const std::size_t token_tiles =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
     if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token
@@ -1098,9 +1105,9 @@ void tiled_matmul_prepared_impl(
         auto workspace = std::make_unique<tiled_workspace>();
         std::vector<tiled_tile_src0> weight_panels(blocks_per_token);
         for (std::size_t row_tile = begin; row_tile < end; ++row_tile) {
-            const std::size_t row_begin = row_tile * TILED_TILE_ROWS;
+            const std::size_t row_begin = row_tile * TILED_WEIGHT_ROWS;
             const std::size_t actual_rows =
-                std::min<std::size_t>(TILED_TILE_ROWS, rows - row_begin);
+                std::min<std::size_t>(TILED_WEIGHT_ROWS, rows - row_begin);
             const int padded_rows = static_cast<int>(
                 (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
 
@@ -1124,7 +1131,7 @@ void tiled_matmul_prepared_impl(
                 const int padded_tokens = static_cast<int>(
                     (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
                 std::fill_n(
-                    workspace->acc, TILED_TILE_ROWS * TILED_TILE_ROWS, 0.0F);
+                    workspace->acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
 
                 for (std::size_t block_index = 0;
                      block_index < blocks_per_token; ++block_index) {
