@@ -35,7 +35,7 @@ struct tiled_tile_src0 {
     float dmin[TILED_TILE_ROWS];
     std::int32_t scales[TILED_TILE_ROWS * 16];
     std::int32_t mins[TILED_TILE_ROWS * 16];
-}
+};
 
 struct tiled_tile_src1 {
     alignas(64) std::int8_t q[TILED_TILE_ROWS * TILED_TILE_K];
