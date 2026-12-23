@@ -1,5 +1,11 @@
 #include "inference/cpu/operators_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #ifndef INFERENCE_HAS_AVX2_KERNEL
 #define INFERENCE_HAS_AVX2_KERNEL 0
@@ -57,6 +63,12 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
             throw std::invalid_argument("RMSNorm weight contains a non-finite value.");
         }
     }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::RmsNorm) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_rms_norm(input, weight, epsilon, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -78,6 +90,19 @@ void rms_norm_gated_f32(std::span<const float> input, std::span<const float> wei
     require_equal_sizes(input.size(), gate.size(), "RMSNorm gate");
     require_equal_sizes(input.size(), output.size(), "RMSNorm gated output");
     require_finite(gate, "RMSNorm gate");
+
+    require_equal_sizes(input.size(), weight.size(), "RMSNorm gated weight");
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("RMSNorm epsilon must be a finite positive value.");
+    }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::RmsNormGated) == CpuBrickBackend::LlamaCppCpu) {
+        require_finite(input, "RMSNorm input");
+        require_finite(weight, "RMSNorm weight");
+        llama_bricks_rms_norm_gated(input, weight, gate, epsilon, output);
+        return;
+    }
+#endif
     std::vector<float> normalized(input.size());
     rms_norm_f32(input, weight, epsilon, normalized);
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = normalized[i] * (gate[i] * sigmoid_value(gate[i]));
@@ -87,6 +112,12 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
     if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) throw std::invalid_argument("L2-normalization epsilon must be finite and positive.");
     if (input.empty()) return;
     require_finite(input, "L2-normalization input");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::L2Normalize) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_l2_normalize(input, epsilon, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -106,6 +137,12 @@ void l2_normalize_f32(std::span<const float> input, float epsilon, std::span<flo
 void silu_f32(std::span<const float> input, std::span<float> output) {
     require_equal_sizes(input.size(), output.size(), "SiLU output");
     require_finite(input, "SiLU input");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::SiLU) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_silu(input, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -119,6 +156,12 @@ void silu_f32(std::span<const float> input, std::span<float> output) {
 void sigmoid_f32(std::span<const float> input, std::span<float> output) {
     require_equal_sizes(input.size(), output.size(), "sigmoid output");
     require_finite(input, "sigmoid input");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::Sigmoid) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_sigmoid(input, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -131,6 +174,12 @@ void sigmoid_f32(std::span<const float> input, std::span<float> output) {
 }
 void softplus_f32(std::span<const float> input, std::span<float> output) {
     require_equal_sizes(input.size(), output.size(), "softplus output"); require_finite(input, "softplus input");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::Softplus) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_softplus(input, output);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = softplus_value(input[i]);
 }
 void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::span<float> output) {
@@ -138,6 +187,12 @@ void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::spa
     require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
     require_finite(gate, "SwiGLU gate");
     require_finite(up, "SwiGLU up");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::SwiGLU) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_swiglu(gate, up, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -162,6 +217,12 @@ void softmax_f32(std::span<const float> input, std::span<float> output) {
         return;
     }
     if (maximum == -std::numeric_limits<float>::infinity()) { std::fill(output.begin(), output.end(), 0.0F); return; }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::Softmax) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_softmax(input, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported

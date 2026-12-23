@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/llama-brick-replacement, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -42,6 +42,12 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
       - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Enable pinned llama.cpp CPU brick replacements
+        if: contains(github.event.head_commit.message, '[brick-replacement]')
+        run: cmake -S . -B build -DINFERENCE_ENABLE_LLAMA_BRICKS=ON -DINFERENCE_USE_LLAMA_BRICKS=OFF
+      - name: Build experimental function-level replacement backend
+        if: contains(github.event.head_commit.message, '[brick-replacement]')
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
@@ -247,6 +253,175 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             --reuse-existing 2>&1 | tee long_context_llama_cpp.log
+      - name: Benchmark every available CPU brick against pinned llama.cpp
+        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build/Release/inference_cpu_brick_bench.exe ./Qwen3.5-0.8B-Q4_K_M.gguf 2>&1 | tee brick_function_results.log
+      - name: Generate mixed backend from the 90 percent replacement rule
+        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python tools/select_llama_bricks.py --input brick_function_results.log --output mixed_bricks.env
+      - name: Benchmark all-upstream CPU bricks as a control
+        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee all_llama_short_1.log
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee all_llama_short_2.log
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee all_llama_long_1.log
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee all_llama_long_2.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              matches = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, re.MULTILINE)
+              if not matches:
+                  raise SystemExit(f"{path} did not report prompt token IDs")
+              return matches[-1]
+          for ref, candidate in (
+              ("short_context_engine.log", "all_llama_short_1.log"),
+              ("short_context_engine.log", "all_llama_short_2.log"),
+              ("long_context_engine.log", "all_llama_long_1.log"),
+              ("long_context_engine.log", "all_llama_long_2.log"),
+          ):
+              if ids(ref) != ids(candidate):
+                  raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
+          print("ALL_LLAMA_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+      - name: Benchmark selected hybrid CPU bricks against native-only and all-upstream
+        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source mixed_bricks.env
+          set +a
+          export INFERENCE_CPU_BRICK_BACKEND=native
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee mixed_short_1.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee mixed_short_2.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee mixed_long_1.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee mixed_long_2.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              matches = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, re.MULTILINE)
+              if not matches:
+                  raise SystemExit(f"{path} did not report prompt token IDs")
+              return matches[-1]
+          for ref, candidate in (
+              ("short_context_engine.log", "mixed_short_1.log"),
+              ("short_context_engine.log", "mixed_short_2.log"),
+              ("long_context_engine.log", "mixed_long_1.log"),
+              ("long_context_engine.log", "mixed_long_2.log"),
+          ):
+              if ids(ref) != ids(candidate):
+                  raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
+          print("MIXED_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+      - name: Score native, all-upstream, and hybrid model runs against protected build and llama.cpp
+        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+          from statistics import median
+
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, re.MULTILINE)
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+
+          def mean(paths, name):
+              return sum(metric(path, name) for path in paths) / len(paths)
+
+          def score(values):
+              return math.prod(values) ** (1.0 / len(values))
+
+          contexts = (
+              ("SHORT", "short_context"),
+              ("LONG", "long_context"),
+          )
+          comparisons = {
+              "NATIVE": [],
+              "ALL_LLAMA": [],
+              "MIXED": [],
+          }
+          mixed_vs_native = []
+          mixed_vs_protected = []
+          mixed_vs_llama = []
+
+          for label, prefix in contexts:
+              native_prefill = mean(
+                  [f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"], "PREFILL_MS")
+              native_decode = mean(
+                  [f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"],
+                  "MODEL_DECODE_TOKENS_PER_SECOND")
+              protected_prefill = mean(
+                  [f"{prefix}_best.log", f"{prefix}_best_repeat.log"], "PREFILL_MS")
+              protected_decode = mean(
+                  [f"{prefix}_best.log", f"{prefix}_best_repeat.log"],
+                  "MODEL_DECODE_TOKENS_PER_SECOND")
+              all_prefill = mean(
+                  [f"all_llama_{prefix.split('_')[0]}_1.log",
+                   f"all_llama_{prefix.split('_')[0]}_2.log"], "PREFILL_MS")
+              all_decode = mean(
+                  [f"all_llama_{prefix.split('_')[0]}_1.log",
+                   f"all_llama_{prefix.split('_')[0]}_2.log"],
+                  "MODEL_DECODE_TOKENS_PER_SECOND")
+              mixed_prefill = mean(
+                  [f"mixed_{prefix.split('_')[0]}_1.log",
+                   f"mixed_{prefix.split('_')[0]}_2.log"], "PREFILL_MS")
+              mixed_decode = mean(
+                  [f"mixed_{prefix.split('_')[0]}_1.log",
+                   f"mixed_{prefix.split('_')[0]}_2.log"],
+                  "MODEL_DECODE_TOKENS_PER_SECOND")
+              llama_prefill = metric(
+                  f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_MS")
+              llama_decode = metric(
+                  f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+
+              native_ratios = (protected_prefill / native_prefill,
+                               native_decode / protected_decode)
+              all_ratios = (protected_prefill / all_prefill,
+                            all_decode / protected_decode)
+              mixed_ratios = (protected_prefill / mixed_prefill,
+                              mixed_decode / protected_decode)
+              mixed_native_ratios = (native_prefill / mixed_prefill,
+                                     mixed_decode / native_decode)
+              mixed_llama_ratios = (llama_prefill / mixed_prefill,
+                                    mixed_decode / llama_decode)
+              comparisons["NATIVE"].extend(native_ratios)
+              comparisons["ALL_LLAMA"].extend(all_ratios)
+              comparisons["MIXED"].extend(mixed_ratios)
+              mixed_vs_native.extend(mixed_native_ratios)
+              mixed_vs_protected.extend(mixed_ratios)
+              mixed_vs_llama.extend(mixed_llama_ratios)
+
+              print(
+                  f"{label}_PREFILL_MS NATIVE={native_prefill:.3f} "
+                  f"ALL_LLAMA={all_prefill:.3f} MIXED={mixed_prefill:.3f} "
+                  f"PROTECTED={protected_prefill:.3f} LLAMA_CPP={llama_prefill:.3f}"
+              )
+              print(
+                  f"{label}_DECODE_TPS NATIVE={native_decode:.3f} "
+                  f"ALL_LLAMA={all_decode:.3f} MIXED={mixed_decode:.3f} "
+                  f"PROTECTED={protected_decode:.3f} LLAMA_CPP={llama_decode:.3f}"
+              )
+
+          for name, values in comparisons.items():
+              print(f"{name}_VS_PROTECTED_SCORE={score(values) * 100:.2f}%")
+          print(f"MIXED_VS_NATIVE_SCORE={score(mixed_vs_native) * 100:.2f}%")
+          print(f"MIXED_VS_LLAMA_CPP_SCORE={score(mixed_vs_llama) * 100:.2f}%")
+          print("BRICK_REPLACEMENT_FULLMODEL_COMPARISON=COMPLETE")
+          PY
       - name: Checkout immediately previous measured candidate for direct Q4 A/B
         if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4

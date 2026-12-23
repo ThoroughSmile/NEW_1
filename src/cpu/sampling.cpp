@@ -1,4 +1,10 @@
 #include "inference/cpu/sampling.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +27,13 @@ std::uint32_t sample_logits_f32(
     if (!std::isfinite(config.top_p) || config.top_p <= 0.0F || config.top_p > 1.0F) {
         throw std::invalid_argument("Top-p must be in the interval (0, 1].");
     }
+
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::Sampling) == CpuBrickBackend::LlamaCppCpu) {
+        return llama_bricks_sample_logits_f32(
+            logits, config.temperature, config.top_p, config.top_k, random);
+    }
+#endif
 
     // Greedy decoding only needs the maximum. Avoid constructing a
     // vocabulary-sized candidate vector for every generated token.

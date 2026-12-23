@@ -3,6 +3,12 @@
 #include "inference/cpu/operators_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #ifndef INFERENCE_HAS_AVX2_KERNEL
 #define INFERENCE_HAS_AVX2_KERNEL 0
@@ -246,6 +252,11 @@ float qwen35_attention_dot_f32(
     if (query.size() != key.size()) {
         throw std::invalid_argument("Attention query/key spans have different sizes.");
     }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::AttentionDot) == CpuBrickBackend::LlamaCppCpu) {
+        return llama_bricks_attention_dot_f32(query, key);
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -268,6 +279,12 @@ void qwen35_attention_weighted_accumulate_f32(
     if (output.size() != value.size() || !std::isfinite(probability)) {
         throw std::invalid_argument("Attention weighted-accumulate spans or probability are invalid.");
     }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::AttentionWeightedAccumulate) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_attention_weighted_accumulate_f32(output, value, probability);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -292,6 +309,12 @@ void qwen35_attention_dot4_f32(
                 "Grouped attention query/key spans have different sizes.");
         }
     }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::AttentionDot4) == CpuBrickBackend::LlamaCppCpu) {
+        scores = llama_bricks_attention_dot4_f32(queries, key);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -321,6 +344,12 @@ void qwen35_attention_weighted_accumulate4_f32(
                 "Grouped attention weighted-accumulate spans or probabilities are invalid.");
         }
     }
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::AttentionWeightedAccumulate4) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_attention_weighted_accumulate4_f32(outputs, value, probabilities);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported

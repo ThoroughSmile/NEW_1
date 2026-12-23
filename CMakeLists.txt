@@ -4,7 +4,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(CustomInferenceEngine VERSION 0.1.0
     DESCRIPTION "Native heterogeneous CPU/GPU inference engine"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
@@ -13,6 +13,49 @@ option(INFERENCE_BUILD_RUNTIME "Build the native model-inference runtime and CLI
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
+option(INFERENCE_ENABLE_LLAMA_BRICKS "Enable experimental upstream llama.cpp GGML CPU operator replacements" OFF)
+option(INFERENCE_USE_LLAMA_BRICKS "Select upstream GGML CPU implementations by default" OFF)
+
+if(INFERENCE_USE_LLAMA_BRICKS AND NOT INFERENCE_ENABLE_LLAMA_BRICKS)
+    message(FATAL_ERROR "INFERENCE_USE_LLAMA_BRICKS requires INFERENCE_ENABLE_LLAMA_BRICKS")
+endif()
+
+if(INFERENCE_ENABLE_LLAMA_BRICKS)
+    include(FetchContent)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_AVX ON CACHE BOOL "" FORCE)
+    set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+    set(GGML_FMA ON CACHE BOOL "" FORCE)
+    set(GGML_F16C ON CACHE BOOL "" FORCE)
+    set(GGML_AVX512 OFF CACHE BOOL "" FORCE)
+    set(GGML_AVX512_VBMI OFF CACHE BOOL "" FORCE)
+    set(GGML_AVX512_VNNI OFF CACHE BOOL "" FORCE)
+    set(GGML_AVX512_BF16 OFF CACHE BOOL "" FORCE)
+    set(GGML_AVX_VNNI OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+    set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU ON CACHE BOOL "" FORCE)
+    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_LLGUIDANCE OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        llama_cpp_cpu
+        URL https://github.com/ggml-org/llama.cpp/archive/d0a75b311e636c2aee571ba7ef0b555a60370523.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(llama_cpp_cpu)
+endif()
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -146,6 +189,11 @@ add_library(inference_core
 )
 add_library(inference::core ALIAS inference_core)
 
+if(INFERENCE_ENABLE_LLAMA_BRICKS)
+    target_sources(inference_core PRIVATE src/cpu/llama_bricks.cpp)
+    target_link_libraries(inference_core PRIVATE llama)
+endif()
+
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 if(INFERENCE_HAS_VULKAN_MATMUL)
     target_include_directories(inference_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -158,6 +206,8 @@ target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
     INFERENCE_ENABLE_WEIGHT_PROFILING=$<BOOL:${INFERENCE_ENABLE_WEIGHT_PROFILING}>
+    INFERENCE_ENABLE_LLAMA_BRICKS=$<BOOL:${INFERENCE_ENABLE_LLAMA_BRICKS}>
+    INFERENCE_USE_LLAMA_BRICKS=$<BOOL:${INFERENCE_USE_LLAMA_BRICKS}>
 )
 
 if(Vulkan_FOUND)
@@ -353,6 +403,13 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_qwen35_executor_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_qwen35_executor_tests COMMAND inference_qwen35_executor_tests)
+
+    if(INFERENCE_ENABLE_LLAMA_BRICKS)
+        add_executable(inference_llama_bricks_tests tests/test_llama_bricks.cpp)
+        target_link_libraries(inference_llama_bricks_tests PRIVATE inference::core)
+        target_compile_features(inference_llama_bricks_tests PRIVATE cxx_std_20)
+        add_test(NAME inference_llama_bricks_tests COMMAND inference_llama_bricks_tests)
+    endif()
 endif()
 
 if(INFERENCE_BUILD_RUNTIME)
@@ -401,6 +458,12 @@ if(INFERENCE_BUILD_BENCHMARKS)
     add_executable(inference_cpu_microbench tools/cpu_microbench.cpp)
     target_link_libraries(inference_cpu_microbench PRIVATE inference::core)
     target_compile_features(inference_cpu_microbench PRIVATE cxx_std_20)
+
+    if(INFERENCE_ENABLE_LLAMA_BRICKS)
+        add_executable(inference_cpu_brick_bench tools/cpu_brick_bench.cpp)
+        target_link_libraries(inference_cpu_brick_bench PRIVATE inference::core)
+        target_compile_features(inference_cpu_brick_bench PRIVATE cxx_std_20)
+    endif()
 
     add_executable(inference_device_probe tools/device_probe.cpp)
     target_link_libraries(inference_device_probe PRIVATE inference::core)

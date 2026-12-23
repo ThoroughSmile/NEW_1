@@ -1,5 +1,11 @@
 #include "inference/model/dequantize.hpp"
 #include "inference/model/gguf_reader.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #include <bit>
 #include <limits>
@@ -245,7 +251,13 @@ std::optional<std::size_t> ggml_storage_size_bytes(
     std::uint32_t ggml_type, std::size_t element_count) noexcept {
     const auto info = get_ggml_type_info(ggml_type);
     if (!info || info->block_elements == 0 || info->bytes_per_block == 0
-        || element_count % info->block_elements != 0) return std::nullopt;
+        || element_count % info->block_elements != 0) {
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+        return llama_bricks_storage_size_bytes(ggml_type, element_count);
+#else
+        return std::nullopt;
+#endif
+    }
     const auto blocks = element_count / info->block_elements;
     if (blocks > std::numeric_limits<std::size_t>::max() / info->bytes_per_block)
         return std::nullopt;
@@ -256,7 +268,12 @@ bool supports_ggml_dequantization(std::uint32_t type) noexcept {
     switch (type) {
     case 0: case 1: case 2: case 3: case 6: case 7: case 8:
     case 12: case 13: case 14: case 30: return true;
-    default: return false;
+    default:
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+        return llama_bricks_supports_dequantize(type);
+#else
+        return false;
+#endif
     }
 }
 
@@ -268,6 +285,13 @@ void dequantize_ggml_to_f32(
     if (encoded.size() != *required)
         throw std::invalid_argument("GGML payload byte count does not match tensor type and shape.");
     if (output.empty()) return;
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::Dequantize) == CpuBrickBackend::LlamaCppCpu
+        && llama_bricks_supports_dequantize(type)) {
+        llama_bricks_dequantize(type, encoded, output);
+        return;
+    }
+#endif
 
     switch (type) {
     case 12: dequantize_q4_k(encoded, output); return;

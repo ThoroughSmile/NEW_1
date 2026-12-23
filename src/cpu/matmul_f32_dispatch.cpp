@@ -1,9 +1,19 @@
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <vector>
 
 
 #ifndef INFERENCE_HAS_AVX2_KERNEL
@@ -125,6 +135,50 @@ void matmul_f32_optimized(
         }
         return;
     }
+
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::F32Matmul) == CpuBrickBackend::LlamaCppCpu) {
+        if (lhs.columns > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())
+            || lhs.rows > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())
+            || rhs.columns > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())
+            || lhs.rows > std::numeric_limits<std::size_t>::max() / lhs.columns
+            || rhs.columns > std::numeric_limits<std::size_t>::max() / lhs.columns
+            || rhs.columns > 0U
+                && lhs.rows > std::numeric_limits<std::size_t>::max() / rhs.columns) {
+            throw std::invalid_argument("GGML F32 matmul dimensions overflow supported sizes.");
+        }
+        std::vector<float> contiguous_weights(lhs.rows * lhs.columns);
+        for (std::size_t row = 0; row < lhs.rows; ++row) {
+            std::copy_n(
+                lhs.data + row * lhs.row_stride,
+                lhs.columns,
+                contiguous_weights.data() + row * lhs.columns);
+        }
+        std::vector<float> contiguous_input(lhs.columns * rhs.columns);
+        for (std::size_t feature = 0; feature < lhs.columns; ++feature) {
+            std::copy_n(
+                rhs.data + feature * rhs.row_stride,
+                rhs.columns,
+                contiguous_input.data() + feature * rhs.columns);
+        }
+        std::vector<float> contiguous_output(lhs.rows * rhs.columns);
+        llama_bricks_linear(
+            0U,
+            std::as_bytes(std::span<const float>(contiguous_weights)),
+            lhs.columns,
+            lhs.rows,
+            contiguous_input,
+            rhs.columns,
+            contiguous_output);
+        for (std::size_t row = 0; row < output.rows; ++row) {
+            std::copy_n(
+                contiguous_output.data() + row * output.columns,
+                output.columns,
+                output.data + row * output.row_stride);
+        }
+        return;
+    }
+#endif
 
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
 #if INFERENCE_HAS_AVX2_KERNEL

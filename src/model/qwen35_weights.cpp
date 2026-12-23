@@ -3,6 +3,12 @@
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/model/dequantize.hpp"
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
 
 #include <limits>
 #include <algorithm>
@@ -199,6 +205,35 @@ void Qwen35WeightStore::linear_concat(
 
     const auto* first = model_.find_tensor(first_weight_name);
     const auto* second = model_.find_tensor(second_weight_name);
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::LinearConcat) == CpuBrickBackend::LlamaCppCpu
+        && first && second
+        && first->dimensions.size() == 2 && second->dimensions.size() == 2
+        && first->dimensions[0] == second->dimensions[0]
+        && first->dimensions[0] <= std::numeric_limits<std::size_t>::max()
+        && first->dimensions[1] <= std::numeric_limits<std::size_t>::max()
+        && second->dimensions[1] <= std::numeric_limits<std::size_t>::max()) {
+        const auto input_features = static_cast<std::size_t>(first->dimensions[0]);
+        const auto first_rows = static_cast<std::size_t>(first->dimensions[1]);
+        const auto second_rows = static_cast<std::size_t>(second->dimensions[1]);
+        if (input_features != 0 && first_rows != 0 && second_rows != 0
+            && batch_size <= std::numeric_limits<std::size_t>::max() / input_features
+            && batch_size <= std::numeric_limits<std::size_t>::max() / first_rows
+            && batch_size <= std::numeric_limits<std::size_t>::max() / second_rows
+            && first_rows <= std::numeric_limits<std::size_t>::max() - second_rows
+            && first_rows + second_rows <= std::numeric_limits<std::size_t>::max() / batch_size
+            && input.size() == input_features * batch_size
+            && output.size() == (first_rows + second_rows) * batch_size
+            && llama_bricks_supports_linear(first->ggml_type)
+            && llama_bricks_supports_linear(second->ggml_type)) {
+            llama_bricks_linear_concat(
+                first->ggml_type, model_.tensor_payload(*first), first_rows,
+                second->ggml_type, model_.tensor_payload(*second), second_rows,
+                input_features, input, batch_size, output);
+            return;
+        }
+    }
+#endif
     const bool supported_pair_types = first && second
         && ((first->ggml_type == 12U && second->ggml_type == 12U)
             || (first->ggml_type == 12U && second->ggml_type == 14U)
@@ -484,9 +519,16 @@ void Qwen35WeightStore::linear(
 #endif
 
     const auto* descriptor = model_.find_tensor(weight_name);
+    bool upstream_linear_supported = false;
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    upstream_linear_supported = descriptor
+        && cpu_brick_backend(CpuBrick::Linear) == CpuBrickBackend::LlamaCppCpu
+        && llama_bricks_supports_linear(descriptor->ggml_type);
+#endif
     if (descriptor && descriptor->dimensions.size() == 2
-        && (descriptor->ggml_type == 8 || descriptor->ggml_type == 12
-            || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)) {
+        && ((descriptor->ggml_type == 8 || descriptor->ggml_type == 12
+             || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)
+            || upstream_linear_supported)) {
         if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
             || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
             throw GGUFError("Quantized linear dimensions exceed this process's address space.");
@@ -502,6 +544,15 @@ void Qwen35WeightStore::linear(
         }
 
         const auto payload = model_.tensor_payload(*descriptor);
+
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+        if (upstream_linear_supported) {
+            llama_bricks_linear(
+                descriptor->ggml_type, payload, input_features, output_features,
+                input, batch_size, output);
+            return;
+        }
+#endif
 
         if (descriptor->ggml_type == 8) {
 #if INFERENCE_HAS_AVX2_KERNEL

@@ -3,6 +3,13 @@
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
+#ifndef INFERENCE_ENABLE_LLAMA_BRICKS
+#define INFERENCE_ENABLE_LLAMA_BRICKS 0
+#endif
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+#include "inference/cpu/llama_bricks.hpp"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -116,6 +123,12 @@ void qwen35_gated_delta_step_f32(
         }
     }
 
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::GatedDeltaStep) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_gated_delta_step(q, k, v, gate, beta, state, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -209,6 +222,13 @@ void qwen35_gated_delta_prefill_f32(
         }
     }
 
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::GatedDeltaPrefill) == CpuBrickBackend::LlamaCppCpu) {
+        llama_bricks_gated_delta_prefill(
+            q, k, v, gate, beta, batch_size, state, output);
+        return;
+    }
+#endif
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported
@@ -296,6 +316,15 @@ void qwen35_ssm_conv_step_f32(
         throw std::invalid_argument("SSM convolution input, kernel or state dimensions do not match.");
     }
     require_finite(input, "SSM convolution input");
+#if INFERENCE_ENABLE_LLAMA_BRICKS
+    if (cpu_brick_backend(CpuBrick::SsmConvolution) == CpuBrickBackend::LlamaCppCpu) {
+        require_finite(kernel_weights, "SSM convolution kernel");
+        llama_bricks_ssm_conv_step(input, kernel_weights, state, output);
+        state.kernel_weights_cached = false;
+        state.packed_kernel_weights.clear();
+        return;
+    }
+#endif
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
