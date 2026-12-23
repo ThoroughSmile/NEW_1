@@ -536,6 +536,7 @@ void Qwen35WeightStore::linear(
                 // tiled Q4_K path. The packed-row batched kernel remains available
                 // for smaller batches, where it avoids the expanded weight panel.
                 // Benchmark gate: test the upstream 8-token tiled minimum on individual Q4_K/Q6_K projections.
+                // Upstream's tiled K-quant path is profitable from eight tokens.
                 if (batch_size >= 8U) {
                     // Retain the measured 2x8 paired-row tiled kernel for long
                     // prefill batches; the packed-row route was slower end to end.
