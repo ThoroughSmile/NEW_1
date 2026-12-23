@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, perf/q4-prefill-reuse]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -78,30 +78,30 @@ jobs:
           else
             ./build/inference_generate ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine.log
           fi
-      - name: Checkout prior best-known engine
+      - name: Checkout exact pre-experiment Q4 baseline
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
         with:
-          ref: 67328c53b006b53a3b0af47fa670feea52f2ef29
-          path: previous-best-source
+          ref: bab2844a65db9b0dacc20a951ef614adaeac54e0
+          path: q4-reference-source
       - name: Restore protected-best CMake build cache
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/cache@v4
         with:
-          path: previous-best-build
-          key: cpu-inference-protected-best-${{ runner.os }}-67328c53b006b53a3b0af47fa670feea52f2ef29-avx2-v1
+          path: q4-reference-build
+          key: cpu-inference-q4-reference-${{ runner.os }}-bab2844a65db9b0dacc20a951ef614adaeac54e0-avx2-v1
       - name: Build protected-best reference snapshot
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
-          cmake -S previous-best-source -B previous-best-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
-          cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
+          cmake -S q4-reference-source -B q4-reference-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build q4-reference-build --config Release --parallel 4 --target inference_generate
       - name: Benchmark protected best and repeat candidate on short context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best.log
+          ./q4-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
@@ -169,7 +169,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best.log
+          ./q4-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_engine_repeat.log
           python - <<'PY'
           import pathlib, re
