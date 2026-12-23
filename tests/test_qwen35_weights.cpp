@@ -1270,6 +1270,86 @@ void test_q4k_concatenated_tiled_projection_matches_two_linear_calls() {
             "joined tiled Q4_K projections retain compressed weights");
 }
 
+void test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization() {
+    constexpr std::size_t q4_rows = 16U;
+    constexpr std::size_t q6_rows = 16U;
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t batch_size = 65U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo q4_weight;
+    q4_weight.name = "test.mixed.q4.weight";
+    q4_weight.dimensions = {columns, q4_rows};
+    q4_weight.element_count = columns * q4_rows;
+    q4_weight.ggml_type = 12U;
+    q4_weight.offset = 0U;
+    q4_weight.absolute_file_offset = 64U;
+    q4_weight.byte_size = q4_rows * 144U;
+    model.file.tensors.push_back(q4_weight);
+    for (std::size_t row = 0; row < q4_rows; ++row) {
+        append_q4k_superblock(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 13U + 7U));
+    }
+
+    inference::GGUFTensorInfo q6_weight;
+    q6_weight.name = "test.mixed.q6.weight";
+    q6_weight.dimensions = {columns, q6_rows};
+    q6_weight.element_count = columns * q6_rows;
+    q6_weight.ggml_type = 14U;
+    q6_weight.offset = model.tensor_storage.size();
+    q6_weight.absolute_file_offset =
+        model.file.tensor_data_offset + q6_weight.offset;
+    q6_weight.byte_size = q6_rows * 210U;
+    model.file.tensors.push_back(q6_weight);
+    for (std::size_t row = 0; row < q6_rows; ++row) {
+        append_q6k_row(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 5U + 3U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int pattern =
+                static_cast<int>((feature * 29U + token * 11U) % 127U) - 63;
+            input[feature * batch_size + token] =
+                static_cast<float>(pattern) / 83.0F;
+        }
+    }
+
+    inference::Qwen35WeightStore separate_weights(model);
+    inference::Qwen35WeightStore fused_weights(model);
+    std::vector<float> q4_output(q4_rows * batch_size);
+    std::vector<float> q6_output(q6_rows * batch_size);
+    std::vector<float> concatenated((q4_rows + q6_rows) * batch_size);
+
+    separate_weights.linear(
+        "test.mixed.q4.weight", input, batch_size, q4_output);
+    separate_weights.linear(
+        "test.mixed.q6.weight", input, batch_size, q6_output);
+    fused_weights.linear_concat(
+        "test.mixed.q4.weight", "test.mixed.q6.weight",
+        input, batch_size, concatenated);
+
+    for (std::size_t i = 0; i < q4_output.size(); ++i) {
+        const float q4_tolerance =
+            2.0e-4F + std::abs(q4_output[i]) * 2.0e-5F;
+        const float q6_tolerance =
+            2.0e-4F + std::abs(q6_output[i]) * 2.0e-5F;
+        require(
+            std::abs(concatenated[i] - q4_output[i]) <= q4_tolerance,
+            "mixed tiled Q4_K/Q6_K fusion preserves the Q4_K projection");
+        require(
+            std::abs(concatenated[q4_output.size() + i] - q6_output[i])
+                <= q6_tolerance,
+            "mixed tiled Q4_K/Q6_K fusion preserves the Q6_K projection");
+    }
+    require(fused_weights.decoded_bytes() == 0U,
+            "mixed tiled Q4_K/Q6_K fusion keeps both tensors quantized");
+}
+
 void test_q4k_concatenated_projection_matches_two_linear_calls() {
     constexpr std::size_t rows = 16U;
     constexpr std::size_t columns = 512U;
@@ -1450,6 +1530,7 @@ int main() {
         test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q4k_256_token_tiled_prefill_matches_dequantized_reference();
+        test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization();
         test_q4k_concatenated_tiled_projection_matches_two_linear_calls();
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
