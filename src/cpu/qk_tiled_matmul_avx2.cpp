@@ -941,20 +941,19 @@ void unpack_q6k_panel(
 }
 
 template <bool Q6>
-void tiled_matmul_impl(
+void tiled_matmul_prepared_impl(
     std::span<const std::byte> encoded,
     std::size_t rows,
     std::size_t columns,
-    std::span<const float> input,
     std::size_t batch_size,
-    std::span<float> output) {
+    std::span<float> output,
+    const std::vector<tiled_tile_src1>& activation_panels) {
     const std::uint32_t ggml_type = Q6 ? 14U : 12U;
     if (rows == 0U || columns == 0U || columns % TILED_TILE_K != 0U
         || batch_size == 0U
         || rows > std::numeric_limits<std::size_t>::max() / columns
         || columns > std::numeric_limits<std::size_t>::max() / batch_size
         || rows > std::numeric_limits<std::size_t>::max() / batch_size
-        || input.size() != columns * batch_size
         || output.size() != rows * batch_size) {
         throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
     }
@@ -969,12 +968,10 @@ void tiled_matmul_impl(
         (rows + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
     const std::size_t token_tiles =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
-
-    // Quantize directly into the final microkernel-ready panels, shared by
-    // every output-row tile. This removes the full Q8_K intermediate vector
-    // and its second copy/transpose pass.
-    auto activation_panels =
-        quantize_feature_major(input, batch_size, columns, Q6);
+    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token
+        || activation_panels.size() != token_tiles * blocks_per_token) {
+        throw std::invalid_argument("Prepared Q8_K activation panel dimensions are invalid.");
+    }
 
     // Assign work by output-row tile rather than by the row/token tile pair.
     // Each worker unpacks a weight panel once, then reuses it across every
@@ -1052,6 +1049,68 @@ void tiled_matmul_impl(
     }
 }
 
+template <bool Q6>
+void tiled_matmul_impl(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (batch_size == 0U || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
+    }
+    auto activation_panels =
+        quantize_feature_major(input, batch_size, columns, Q6);
+    tiled_matmul_prepared_impl<Q6>(
+        encoded, rows, columns, batch_size, output, activation_panels);
+}
+
+void tiled_matmul_q4k_q6k_concat_impl(
+    std::span<const std::byte> q4_encoded,
+    std::size_t q4_rows,
+    std::span<const std::byte> q6_encoded,
+    std::size_t q6_rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> q4_output,
+    std::span<float> q6_output) {
+    if (batch_size < 64U || columns == 0U || columns % TILED_TILE_K != 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / columns
+        || q4_rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || q6_rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || q4_output.size() != q4_rows * batch_size
+        || q6_output.size() != q6_rows * batch_size) {
+        throw std::invalid_argument("Mixed Q4_K/Q6_K concatenated projection dimensions are invalid.");
+    }
+
+    // Q4_K and Q6_K projections consume the same signed Q8_K quantization.
+    // Quantize once into the Q4-compatible raw panel, then create the Q6
+    // unsigned-biased view by transforming the already-quantized bytes.
+    // Q4's paired 32-value block sums are also valid panel metadata; Q6's
+    // kernel uses its weight-side correction and does not read activation sums.
+    auto q4_panels = quantize_feature_major(input, batch_size, columns, false);
+    auto q6_panels = q4_panels;
+    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    for (auto& panel : q6_panels) {
+        for (std::size_t offset = 0;
+             offset < TILED_TILE_ROWS * TILED_TILE_K; offset += 32U) {
+            const __m256i values = _mm256_load_si256(
+                reinterpret_cast<const __m256i*>(panel.q + offset));
+            _mm256_store_si256(
+                reinterpret_cast<__m256i*>(panel.q + offset),
+                _mm256_xor_si256(values, activation_bias));
+        }
+    }
+
+    tiled_matmul_prepared_impl<false>(
+        q4_encoded, q4_rows, columns, batch_size, q4_output, q4_panels);
+    tiled_matmul_prepared_impl<true>(
+        q6_encoded, q6_rows, columns, batch_size, q6_output, q6_panels);
+}
 } // namespace
 
 void ggml_q4_k_matmul_tiled_avx2(
@@ -1072,6 +1131,22 @@ void ggml_q6_k_matmul_tiled_avx2(
     std::size_t batch_size,
     std::span<float> output) {
     tiled_matmul_impl<true>(encoded, rows, columns, input, batch_size, output);
+}
+
+
+void ggml_q4_k_q6_k_matmul_concat_tiled_avx2(
+    std::span<const std::byte> q4_encoded,
+    std::size_t q4_rows,
+    std::span<const std::byte> q6_encoded,
+    std::size_t q6_rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> q4_output,
+    std::span<float> q6_output) {
+    tiled_matmul_q4k_q6k_concat_impl(
+        q4_encoded, q4_rows, q6_encoded, q6_rows,
+        columns, input, batch_size, q4_output, q6_output);
 }
 
 } // namespace inference
