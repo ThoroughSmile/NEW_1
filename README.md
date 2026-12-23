@@ -63,6 +63,7 @@ It configures an x64 Release build with Vulkan disabled, builds the native runti
 - [First-model completion plan and acceptance gates](docs/COMPLETION_PLAN.md)
 - [Development roadmap](docs/ROADMAP.md)
 - [Local build and test workflow](docs/LOCAL_TESTING.md)
+- [Whole-runtime replacement experiments](docs/REPLACEMENT_EXPERIMENTS.md)
 
 The native daemon and generator are built when `INFERENCE_BUILD_RUNTIME=ON` (the default), independently of the optional microbenchmarks. `cmake --install build --prefix <install-dir>` places the executables in `bin` and the HTTP bridge script in `share/inference`.
 

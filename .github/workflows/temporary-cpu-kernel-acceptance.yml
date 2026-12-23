@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -247,6 +247,85 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             --reuse-existing 2>&1 | tee long_context_llama_cpp.log
+      - name: Build and benchmark full ik_llama.cpp CPU runtime on matched prompts
+        if: contains(github.event.head_commit.message, '[ik-runtime-swap]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/benchmark_ik_llama.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir ik-llama-cpu \
+            --token-ids-file short_prompt_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 2>&1 | tee short_context_ik_llama.log
+          python tools/benchmark_ik_llama.py \
+            --model Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir ik-llama-cpu \
+            --token-ids-file long_prompt_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 \
+            --reuse-existing 2>&1 | tee long_context_ik_llama.log
+      - name: Score whole-runtime replacement against protected engine and llama.cpp
+        if: contains(github.event.head_commit.message, '[ik-runtime-swap]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE)
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+
+          contexts = (
+              ("SHORT", "short_context"),
+              ("LONG", "long_context"),
+          )
+          vs_protected = []
+          vs_llama = []
+          for label, prefix in contexts:
+              protected_prefill = (
+                  metric(f"{prefix}_best.log", "PREFILL_MS")
+                  + metric(f"{prefix}_best_repeat.log", "PREFILL_MS")
+              ) / 2.0
+              protected_decode = (
+                  metric(f"{prefix}_best.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+                  + metric(f"{prefix}_best_repeat.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+              ) / 2.0
+              ik_prefill = metric(f"{prefix}_ik_llama.log", "IK_LLAMA_MATCHED_PREFILL_MS")
+              ik_decode = metric(f"{prefix}_ik_llama.log", "IK_LLAMA_MATCHED_DECODE_TOKENS_PER_SECOND")
+              llama_prefill = metric(f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_MS")
+              llama_decode = metric(f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+
+              protected_prefill_ratio = protected_prefill / ik_prefill
+              protected_decode_ratio = ik_decode / protected_decode
+              llama_prefill_ratio = llama_prefill / ik_prefill
+              llama_decode_ratio = ik_decode / llama_decode
+              vs_protected.extend((protected_prefill_ratio, protected_decode_ratio))
+              vs_llama.extend((llama_prefill_ratio, llama_decode_ratio))
+              print(
+                  f"{label}_IK_PREFILL_MS={ik_prefill:.3f} "
+                  f"PROTECTED_MS={protected_prefill:.3f} "
+                  f"VS_PROTECTED={protected_prefill_ratio * 100:.2f}% "
+                  f"VS_LLAMA_CPP={llama_prefill_ratio * 100:.2f}%"
+              )
+              print(
+                  f"{label}_IK_DECODE_TOKENS_PER_SECOND={ik_decode:.3f} "
+                  f"PROTECTED={protected_decode:.3f} "
+                  f"VS_PROTECTED={protected_decode_ratio * 100:.2f}% "
+                  f"VS_LLAMA_CPP={llama_decode_ratio * 100:.2f}%"
+              )
+
+          score = lambda values: math.prod(values) ** (1.0 / len(values))
+          print(f"IK_RUNTIME_VS_PROTECTED_SCORE={score(vs_protected) * 100:.2f}%")
+          print(f"IK_RUNTIME_VS_LLAMA_CPP_SCORE={score(vs_llama) * 100:.2f}%")
+          PY
       - name: Checkout immediately previous measured candidate for direct Q4 A/B
         if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
