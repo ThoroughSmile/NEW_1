@@ -1319,8 +1319,16 @@ void tiled_matmul_prepared_impl(
                                 tiled_run_q6k_microtile_2x8_avx2(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
-                            } else {
+                            } else if (batch_size >= 512U) {
+                                // The four-row kernel is profitable for large
+                                // prompt batches; preserve the 2x8 path for
+                                // shorter prompts where the extra weight-pair
+                                // traffic outweighs activation reuse.
                                 tiled_run_q4k_microtile_4x4_avx2(
+                                    weight_panel, activation_panel,
+                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
+                            } else {
+                                tiled_run_q4k_microtile_2x8_avx2(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             }
