@@ -8,9 +8,6 @@ import re
 import sys
 
 RULES: tuple[tuple[str, str], ...] = (
-    ("dequantize.", "INFERENCE_CPU_BRICK_DEQUANTIZE"),
-    ("linear_concat.", "INFERENCE_CPU_BRICK_LINEAR_CONCAT"),
-    ("linear.", "INFERENCE_CPU_BRICK_LINEAR"),
     ("f32_matmul.", "INFERENCE_CPU_BRICK_F32_MATMUL"),
     ("rms_norm_gated.", "INFERENCE_CPU_BRICK_RMS_NORM_GATED"),
     ("rms_norm.", "INFERENCE_CPU_BRICK_RMS_NORM"),
@@ -32,6 +29,14 @@ RULES: tuple[tuple[str, str], ...] = (
 
 
 def classify(name: str) -> str | None:
+    for operation, stem in (
+        ("dequantize", "INFERENCE_CPU_BRICK_DEQUANTIZE"),
+        ("linear", "INFERENCE_CPU_BRICK_LINEAR"),
+        ("linear_concat", "INFERENCE_CPU_BRICK_LINEAR_CONCAT"),
+    ):
+        match = re.match(rf"{operation}\\.type_(\\d+)", name)
+        if match:
+            return f"{stem}_TYPE_{match.group(1)}"
     for prefix, variable in RULES:
         if name.startswith(prefix):
             return variable

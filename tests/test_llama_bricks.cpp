@@ -117,6 +117,19 @@ void test_independent_brick_override() {
             == inference::CpuBrickBackend::Native,
         "unselected RMSNorm remains native");
 
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 12U, inference::CpuBrickBackend::LlamaCppCpu);
+    require(
+        inference::cpu_brick_backend(inference::CpuBrick::Linear, 12U)
+            == inference::CpuBrickBackend::LlamaCppCpu,
+        "Q4_K linear override selects llama.cpp");
+    require(
+        inference::cpu_brick_backend(inference::CpuBrick::Linear, 14U)
+            == inference::CpuBrickBackend::Native,
+        "Q6_K linear remains native when only Q4_K is overridden");
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 12U, inference::CpuBrickBackend::Inherit);
+
     const auto input = std::vector<float>{-4.0F, -1.0F, 0.0F, 0.5F, 3.0F};
     std::vector<float> output(input.size());
     inference::silu_f32(input, output);

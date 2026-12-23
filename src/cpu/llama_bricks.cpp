@@ -14,6 +14,7 @@
 #include <string_view>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -83,6 +84,30 @@ initial_brick_overrides() noexcept {
 std::atomic<CpuBrickBackend> selected_backend{initial_backend()};
 std::array<CpuBrickBackend, static_cast<std::size_t>(CpuBrick::Count)> brick_overrides =
     initial_brick_overrides();
+
+constexpr std::size_t max_ggml_type_overrides = 256U;
+using GgmlTypeOverrides = std::array<CpuBrickBackend, max_ggml_type_overrides>;
+
+GgmlTypeOverrides initial_type_overrides(const char* prefix) noexcept {
+    GgmlTypeOverrides values{};
+    values.fill(CpuBrickBackend::Inherit);
+    for (std::size_t type = 0; type < values.size(); ++type) {
+        char variable[96]{};
+        const int written = std::snprintf(
+            variable, sizeof(variable), "%s_TYPE_%zu", prefix, type);
+        if (written > 0 && static_cast<std::size_t>(written) < sizeof(variable)) {
+            values[type] = parse_backend_setting(std::getenv(variable));
+        }
+    }
+    return values;
+}
+
+GgmlTypeOverrides dequantize_type_overrides =
+    initial_type_overrides("INFERENCE_CPU_BRICK_DEQUANTIZE");
+GgmlTypeOverrides linear_type_overrides =
+    initial_type_overrides("INFERENCE_CPU_BRICK_LINEAR");
+GgmlTypeOverrides linear_concat_type_overrides =
+    initial_type_overrides("INFERENCE_CPU_BRICK_LINEAR_CONCAT");
 
 struct BackendOwner {
     ggml_backend_t backend{ggml_backend_cpu_init()};
@@ -380,6 +405,32 @@ CpuBrickBackend cpu_brick_backend(CpuBrick brick) noexcept {
         : override_backend;
 }
 
+void set_cpu_brick_backend(
+    CpuBrick brick, std::uint32_t ggml_type, CpuBrickBackend backend_value) noexcept {
+    if (ggml_type >= max_ggml_type_overrides) return;
+    auto* overrides = brick == CpuBrick::Dequantize ? &dequantize_type_overrides
+        : brick == CpuBrick::Linear ? &linear_type_overrides
+        : brick == CpuBrick::LinearConcat ? &linear_concat_type_overrides
+        : nullptr;
+    if (overrides != nullptr) {
+        (*overrides)[ggml_type] = backend_value;
+    }
+}
+
+CpuBrickBackend cpu_brick_backend(CpuBrick brick, std::uint32_t ggml_type) noexcept {
+    if (ggml_type < max_ggml_type_overrides) {
+        const auto type = static_cast<std::size_t>(ggml_type);
+        const auto* overrides = brick == CpuBrick::Dequantize ? &dequantize_type_overrides
+            : brick == CpuBrick::Linear ? &linear_type_overrides
+            : brick == CpuBrick::LinearConcat ? &linear_concat_type_overrides
+            : nullptr;
+        if (overrides != nullptr && (*overrides)[type] != CpuBrickBackend::Inherit) {
+            return (*overrides)[type];
+        }
+    }
+    return cpu_brick_backend(brick);
+}
+
 bool llama_bricks_supports_dequantize(std::uint32_t ggml_type) noexcept {
     return has_dequantizer(ggml_type);
 }
@@ -438,7 +489,6 @@ void llama_bricks_dequantize(
         if (encoded.size() != output.size() * sizeof(ggml_bf16_t)) {
             throw std::invalid_argument("BF16 GGML tensor byte count is invalid.");
         }
-        ggml_cpu_fp16_to_fp32(nullptr, nullptr, 0); // Keep CPU backend link visible on older toolchains.
         ggml_cpu_bf16_to_fp32(
             reinterpret_cast<const ggml_bf16_t*>(encoded.data()),
             output.data(), static_cast<std::int64_t>(output.size()));

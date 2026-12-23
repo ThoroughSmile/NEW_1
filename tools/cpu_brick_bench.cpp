@@ -688,6 +688,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
                 || second.dimensions[0] != first.dimensions[0]
                 || second.dimensions[1] == 0U
                 || second.name.find("token_embd") != std::string::npos
+                || second.ggml_type != first.ggml_type
                 || !inference::llama_bricks_supports_linear(second.ggml_type)) {
                 continue;
             }
@@ -718,7 +719,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
                 const auto upstream = time_operation(
                     inference::CpuBrickBackend::LlamaCppCpu, output_count, operation, 5U);
                 report_pair(
-                    "linear_concat.batch_" + std::to_string(batch) + "."
+                    "linear_concat.type_" + std::to_string(concat_first->ggml_type) + ".batch_" + std::to_string(batch) + "."
                         + concat_first->name + "+" + concat_second->name,
                     native, upstream, 5.0e-3F);
             }

@@ -206,7 +206,10 @@ void Qwen35WeightStore::linear_concat(
     const auto* first = model_.find_tensor(first_weight_name);
     const auto* second = model_.find_tensor(second_weight_name);
 #if INFERENCE_ENABLE_LLAMA_BRICKS
-    if (cpu_brick_backend(CpuBrick::LinearConcat) == CpuBrickBackend::LlamaCppCpu
+    const auto concat_backend = first && second && first->ggml_type == second->ggml_type
+        ? cpu_brick_backend(CpuBrick::LinearConcat, first->ggml_type)
+        : cpu_brick_backend(CpuBrick::LinearConcat);
+    if (concat_backend == CpuBrickBackend::LlamaCppCpu
         && first && second
         && first->dimensions.size() == 2 && second->dimensions.size() == 2
         && first->dimensions[0] == second->dimensions[0]
@@ -522,7 +525,7 @@ void Qwen35WeightStore::linear(
     bool upstream_linear_supported = false;
 #if INFERENCE_ENABLE_LLAMA_BRICKS
     upstream_linear_supported = descriptor
-        && cpu_brick_backend(CpuBrick::Linear) == CpuBrickBackend::LlamaCppCpu
+        && cpu_brick_backend(CpuBrick::Linear, descriptor->ggml_type) == CpuBrickBackend::LlamaCppCpu
         && llama_bricks_supports_linear(descriptor->ggml_type);
 #endif
     if (descriptor && descriptor->dimensions.size() == 2

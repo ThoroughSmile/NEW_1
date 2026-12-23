@@ -286,7 +286,7 @@ void dequantize_ggml_to_f32(
         throw std::invalid_argument("GGML payload byte count does not match tensor type and shape.");
     if (output.empty()) return;
 #if INFERENCE_ENABLE_LLAMA_BRICKS
-    if (cpu_brick_backend(CpuBrick::Dequantize) == CpuBrickBackend::LlamaCppCpu
+    if (cpu_brick_backend(CpuBrick::Dequantize, type) == CpuBrickBackend::LlamaCppCpu
         && llama_bricks_supports_dequantize(type)) {
         llama_bricks_dequantize(type, encoded, output);
         return;
