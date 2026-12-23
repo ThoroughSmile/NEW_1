@@ -213,9 +213,10 @@ void Qwen35WeightStore::linear_concat(
     const std::size_t input_features = static_cast<std::size_t>(first->dimensions[0]);
     const std::size_t first_rows = static_cast<std::size_t>(first->dimensions[1]);
     const std::size_t second_rows = static_cast<std::size_t>(second->dimensions[1]);
+    const bool use_tiled_batch = batch_size >= 64U;
     if (input_features == 0 || first_rows == 0 || second_rows == 0
         || input_features % 256U != 0U
-        || first_rows % 8U != 0U || second_rows % 8U != 0U
+        || (!use_tiled_batch && (first_rows % 8U != 0U || second_rows % 8U != 0U))
         || batch_size > std::numeric_limits<std::size_t>::max() / input_features
         || first_rows > std::numeric_limits<std::size_t>::max() / batch_size
         || second_rows > std::numeric_limits<std::size_t>::max() / batch_size
@@ -228,10 +229,11 @@ void Qwen35WeightStore::linear_concat(
     if (total_rows > std::numeric_limits<std::size_t>::max() / batch_size) {
         throw std::invalid_argument("Concatenated linear output dimensions overflow size_t.");
     }
-    if (total_rows > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || (batch_size != 1U && (batch_size < 4U || batch_size % 4U != 0U))) {
+    if (!use_tiled_batch
+        && (total_rows > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || (batch_size != 1U && (batch_size < 4U || batch_size % 4U != 0U)))) {
         fallback();
         return;
     }
