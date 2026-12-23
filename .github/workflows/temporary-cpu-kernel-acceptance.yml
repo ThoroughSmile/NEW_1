@@ -146,8 +146,8 @@ jobs:
         run: |
           set -euo pipefail
           for reps in 8 16 32; do
-            ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_\${reps}_best.log"
-            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_\${reps}_engine.log"
+            ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_${reps}_best.log"
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_${reps}_engine.log"
             python - "$reps" <<'PY'
           import pathlib, re, sys
           reps = sys.argv[1]
@@ -167,11 +167,11 @@ jobs:
             python tools/benchmark_llama_cpp.py \
               --model Qwen3.5-0.8B-Q4_K_M.gguf \
               --work-dir llama-cpp-baseline \
-              --token-ids-file "narrow_\${reps}_token_ids.txt" \
+              --token-ids-file "narrow_${reps}_token_ids.txt" \
               --threads 4 \
               --generation-tokens 32 \
               --repetitions 5 \
-              --reuse-existing 2>&1 | tee "narrow_\${reps}_llama_cpp.log"
+              --reuse-existing 2>&1 | tee "narrow_${reps}_llama_cpp.log"
           done
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
