@@ -199,9 +199,13 @@ void Qwen35WeightStore::linear_concat(
 
     const auto* first = model_.find_tensor(first_weight_name);
     const auto* second = model_.find_tensor(second_weight_name);
+    const bool supported_pair_types = first && second
+        && ((first->ggml_type == 12U && second->ggml_type == 12U)
+            || (first->ggml_type == 12U && second->ggml_type == 14U)
+            || (first->ggml_type == 14U && second->ggml_type == 12U));
     if (!first || !second || first->dimensions.size() != 2
         || second->dimensions.size() != 2
-        || first->ggml_type != 12U || second->ggml_type != 12U
+        || !supported_pair_types
         || first->dimensions[0] != second->dimensions[0]
         || first->dimensions[0] > std::numeric_limits<std::size_t>::max()
         || first->dimensions[1] > std::numeric_limits<std::size_t>::max()
@@ -258,6 +262,63 @@ void Qwen35WeightStore::linear_concat(
     fallback();
     return;
 #endif
+
+    // Mixed Q6_K/Q4_K recurrent-attention projections consume the same
+    // normalized activation batch. Prepare Q8_K activations once and share
+    // the result between the two format-specific tiled GEMMs.
+    if (first->ggml_type != second->ggml_type) {
+        if (!use_tiled_batch) {
+            fallback();
+            return;
+        }
+
+        const std::size_t first_output_count = first_rows * batch_size;
+        const std::span<float> first_output = output.first(first_output_count);
+        const std::span<float> second_output = output.subspan(
+            first_output_count, second_rows * batch_size);
+        const auto first_payload = model_.tensor_payload(*first);
+        const auto second_payload = model_.tensor_payload(*second);
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto mixed_started = std::chrono::steady_clock::now();
+#endif
+        if (first->ggml_type == 12U) {
+            ggml_q4_k_q6_k_matmul_concat_tiled_avx2(
+                first_payload, first_rows,
+                second_payload, second_rows,
+                input_features, input, batch_size,
+                first_output, second_output);
+        } else {
+            ggml_q4_k_q6_k_matmul_concat_tiled_avx2(
+                second_payload, second_rows,
+                first_payload, first_rows,
+                input_features, input, batch_size,
+                second_output, first_output);
+        }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto mixed_elapsed = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - mixed_started).count()));
+        {
+            const std::string first_profile_name(first_weight_name);
+            const std::string second_profile_name(second_weight_name);
+            std::lock_guard lock(kernel_profile_mutex_);
+            const auto first_share = mixed_elapsed / 2U;
+            auto& first_profile = kernel_profile_[first_profile_name];
+            first_profile.ggml_type = first->ggml_type;
+            ++first_profile.calls;
+            first_profile.elapsed_nanoseconds += first_share;
+            first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+            auto& second_profile = kernel_profile_[second_profile_name];
+            second_profile.ggml_type = second->ggml_type;
+            ++second_profile.calls;
+            second_profile.elapsed_nanoseconds += mixed_elapsed - first_share;
+            second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+        }
+#endif
+        return;
+    }
 
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
