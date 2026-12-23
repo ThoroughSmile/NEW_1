@@ -291,6 +291,59 @@ Q8KActivationBlock quantize_q8k_block(std::span<const float> source) {
     return block;
 }
 
+void transpose_feature_major_x4(
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::size_t token_start,
+    std::size_t feature_start,
+    float* token_major_tile) {
+    constexpr std::size_t tile_features = 256U;
+    if (input.empty() || batch_size < 4U
+        || token_start > batch_size - 4U
+        || feature_start > input.size() / batch_size
+        || tile_features > input.size() / batch_size - feature_start
+        || token_major_tile == nullptr) {
+        throw std::invalid_argument("Tiled activation transpose dimensions are invalid.");
+    }
+
+    // Feature-major input has four adjacent prompt tokens at each feature.
+    // Transpose an 8-feature by 4-token microtile into four contiguous rows,
+    // so Q8_K quantization no longer gathers one float from every long row.
+    for (std::size_t feature = 0; feature < tile_features; feature += 8U) {
+        __m128 a0 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 0U) * batch_size + token_start);
+        __m128 a1 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 1U) * batch_size + token_start);
+        __m128 a2 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 2U) * batch_size + token_start);
+        __m128 a3 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 3U) * batch_size + token_start);
+        __m128 b0 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 4U) * batch_size + token_start);
+        __m128 b1 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 5U) * batch_size + token_start);
+        __m128 b2 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 6U) * batch_size + token_start);
+        __m128 b3 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 7U) * batch_size + token_start);
+
+        _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+        _MM_TRANSPOSE4_PS(b0, b1, b2, b3);
+        _mm256_storeu_ps(
+            token_major_tile + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a0), b0, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 256U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a1), b1, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 512U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a2), b2, 1));
+        _mm256_storeu_ps(
+            token_major_tile + 768U + feature,
+            _mm256_insertf128_ps(_mm256_castps128_ps256(a3), b3, 1));
+    }
+}
+
 std::vector<Q8KActivationBlock> quantize_feature_major(
     std::span<const float> input,
     std::size_t batch_size,
@@ -306,16 +359,38 @@ std::vector<Q8KActivationBlock> quantize_feature_major(
         throw std::invalid_argument("Tiled quantized activation count overflows size_t.");
     }
     std::vector<Q8KActivationBlock> result(batch_size * blocks_per_token);
-    alignas(32) std::array<float, 256> column{};
-    for (std::size_t token = 0; token < batch_size; ++token) {
+    alignas(32) std::array<float, 1024> token_major_tile{};
+
+    // Quantize four adjacent tokens together. AVX2 loads each feature's
+    // contiguous token group and transposes an 8x4 microtile, avoiding the
+    // old one-float-per-feature strided gather for each token.
+    for (std::size_t token_start = 0; token_start < batch_size; token_start += 4U) {
+        const std::size_t actual_tokens =
+            std::min<std::size_t>(4U, batch_size - token_start);
         for (std::size_t block = 0; block < blocks_per_token; ++block) {
             const std::size_t feature_start = block * 256U;
-            for (std::size_t feature = 0; feature < 256U; ++feature) {
-                column[feature] =
-                    input[(feature_start + feature) * batch_size + token];
+            if (actual_tokens == 4U) {
+                transpose_feature_major_x4(
+                    input, batch_size, token_start, feature_start,
+                    token_major_tile.data());
+            } else {
+                // Preserve arbitrary batch tails without reading beyond the
+                // final token. The full groups use the AVX2 transpose above.
+                for (std::size_t token = 0; token < actual_tokens; ++token) {
+                    float* row = token_major_tile.data() + token * 256U;
+                    for (std::size_t feature = 0; feature < 256U; ++feature) {
+                        row[feature] =
+                            input[(feature_start + feature) * batch_size
+                                + token_start + token];
+                    }
+                }
             }
-            result[token * blocks_per_token + block] =
-                quantize_q8k_block(column);
+
+            for (std::size_t token = 0; token < actual_tokens; ++token) {
+                result[(token_start + token) * blocks_per_token + block] =
+                    quantize_q8k_block(std::span<const float>(
+                        token_major_tile.data() + token * 256U, 256U));
+            }
         }
     }
     return result;
