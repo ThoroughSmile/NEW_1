@@ -945,7 +945,7 @@ void unpack_q6k_panel(
     }
 }
 
-template <bool Q6>
+template <bool Q6, bool BIASED_ACTIVATIONS>
 void tiled_matmul_prepared_impl(
     std::span<const std::byte> encoded,
     std::size_t rows,
@@ -1023,7 +1023,8 @@ void tiled_matmul_prepared_impl(
                     for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
                         for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
                             if constexpr (Q6) {
-                                tiled_run_microtile_avx2<16, false, 32, 1, true>(
+                                tiled_run_microtile_avx2<
+                                    16, false, 32, 1, BIASED_ACTIVATIONS>(
                                     weight_panel, activation_panel,
                                     i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
                             } else {
@@ -1068,7 +1069,7 @@ void tiled_matmul_impl(
     }
     auto activation_panels =
         quantize_feature_major(input, batch_size, columns, Q6);
-    tiled_matmul_prepared_impl<Q6>(
+    tiled_matmul_prepared_impl<Q6, Q6>(
         encoded, rows, columns, batch_size, output, activation_panels);
 }
 
@@ -1092,29 +1093,17 @@ void tiled_matmul_q4k_q6k_concat_impl(
         throw std::invalid_argument("Mixed Q4_K/Q6_K concatenated projection dimensions are invalid.");
     }
 
-    // Q4_K and Q6_K projections consume the same signed Q8_K quantization.
-    // Quantize once into the Q4-compatible raw panel, then create the Q6
-    // unsigned-biased view by transforming the already-quantized bytes.
-    // Q4's paired 32-value block sums are also valid panel metadata; Q6's
-    // kernel uses its weight-side correction and does not read activation sums.
-    auto q4_panels = quantize_feature_major(input, batch_size, columns, false);
-    auto q6_panels = q4_panels;
-    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
-    for (auto& panel : q6_panels) {
-        for (std::size_t offset = 0;
-             offset < TILED_TILE_ROWS * TILED_TILE_K; offset += 32U) {
-            const __m256i values = _mm256_load_si256(
-                reinterpret_cast<const __m256i*>(panel.q + offset));
-            _mm256_store_si256(
-                reinterpret_cast<__m256i*>(panel.q + offset),
-                _mm256_xor_si256(values, activation_bias));
-        }
-    }
+    // Both kernels can consume the exact same signed Q8_K activation panel.
+    // Q4_K uses unsigned nibble weights directly. Q6_K uses its AVX2 sign-trick
+    // path (absolute weight bytes + activation sign) instead of +128-biased
+    // activations, so there is no second panel allocation or full-panel XOR pass.
+    const auto activation_panels =
+        quantize_feature_major(input, batch_size, columns, false);
 
-    tiled_matmul_prepared_impl<false>(
-        q4_encoded, q4_rows, columns, batch_size, q4_output, q4_panels);
-    tiled_matmul_prepared_impl<true>(
-        q6_encoded, q6_rows, columns, batch_size, q6_output, q6_panels);
+    tiled_matmul_prepared_impl<false, false>(
+        q4_encoded, q4_rows, columns, batch_size, q4_output, activation_panels);
+    tiled_matmul_prepared_impl<true, false>(
+        q6_encoded, q6_rows, columns, batch_size, q6_output, activation_panels);
 }
 } // namespace
 
