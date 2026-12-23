@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, perf/q6-actbias]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -45,6 +45,13 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: AddressSanitizer check for Q6 activation-bias projection
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
+          cmake --build build-asan --parallel 4 --target inference_qwen35_weights_tests
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 ./build-asan/inference_qwen35_weights_tests
       - name: Download and verify Qwen3.5 0.8B Q4_K_M
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
