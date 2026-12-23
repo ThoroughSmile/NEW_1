@@ -77,7 +77,6 @@ These remain explicit gaps, not assumed to be equivalent or fast:
 - Full-attention block step and prefill, including KV-cache management.
 - Fused flash-attention operation as a replacement for the complete attention core.
 - RoPE application and query/gate splitting.
-- Gated DeltaNet step timing as a separate case (it currently has correctness coverage).
 - Model executor/layer orchestration, residual paths, and scratch/cache management.
 - GGUF reading, tokenizer and chat-template processing.
 - Any quantized format not present in the tested GGUF is reported separately as unsupported/not exercised, not silently treated as covered.
