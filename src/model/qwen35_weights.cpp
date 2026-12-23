@@ -323,79 +323,6 @@ void Qwen35WeightStore::linear_concat(
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
 
-    // Use the upstream-style 8x8 Q4_K GEMM for long gate/up batches too.
-    // These pairs are the dominant Q4_K prefill work in the model; keeping
-    // them on the 2-row tiled path would bypass the larger row-reuse kernel.
-    if (batch_size >= 64U
-        && first_rows % 8U == 0U
-        && second_rows % 8U == 0U
-        && batch_size % 4U == 0U
-        && total_rows <= static_cast<std::size_t>(std::numeric_limits<int>::max())
-        && input_features <= static_cast<std::size_t>(std::numeric_limits<int>::max())
-        && batch_size <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        constexpr std::uint64_t max_interleaved_cache_bytes =
-            2ULL * 1024ULL * 1024ULL * 1024ULL;
-        auto interleaved_cached = q4k_interleaved8_pair_cache_.find(key);
-        if (interleaved_cached == q4k_interleaved8_pair_cache_.end()) {
-            const auto first_payload = model_.tensor_payload(*first);
-            const auto second_payload = model_.tensor_payload(*second);
-            const bool cache_fits =
-                first_payload.size() <= std::numeric_limits<std::size_t>::max()
-                    - second_payload.size()
-                && q4k_interleaved8_cached_bytes_ <= max_interleaved_cache_bytes
-                && first_payload.size() + second_payload.size()
-                    <= max_interleaved_cache_bytes - q4k_interleaved8_cached_bytes_;
-            if (cache_fits) {
-                std::vector<std::byte> joined(
-                    first_payload.size() + second_payload.size());
-                ggml_q4_k_repack_rows_interleaved8_avx2(
-                    first_payload, first_rows, input_features,
-                    std::span<std::byte>(joined).first(first_payload.size()));
-                ggml_q4_k_repack_rows_interleaved8_avx2(
-                    second_payload, second_rows, input_features,
-                    std::span<std::byte>(joined).subspan(first_payload.size()));
-                auto inserted =
-                    q4k_interleaved8_pair_cache_.emplace(key, std::move(joined));
-                interleaved_cached = inserted.first;
-                if (inserted.second) {
-                    q4k_interleaved8_cached_bytes_ += interleaved_cached->second.size();
-                }
-            }
-        }
-
-        if (interleaved_cached != q4k_interleaved8_pair_cache_.end()) {
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-            const auto interleaved_started = std::chrono::steady_clock::now();
-#endif
-            ggml_q4_k_matmul_interleaved8_f32_avx2(
-                interleaved_cached->second, total_rows, input_features,
-                input, batch_size, output);
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-            const auto interleaved_elapsed = static_cast<std::uint64_t>(
-                std::max<std::int64_t>(
-                    0, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - interleaved_started).count()));
-            {
-                const std::string first_profile_name(first_weight_name);
-                const std::string second_profile_name(second_weight_name);
-                std::lock_guard lock(kernel_profile_mutex_);
-                const auto first_share = interleaved_elapsed / 2U;
-                auto& first_profile = kernel_profile_[first_profile_name];
-                first_profile.ggml_type = first->ggml_type;
-                ++first_profile.calls;
-                first_profile.elapsed_nanoseconds += first_share;
-                first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
-                auto& second_profile = kernel_profile_[second_profile_name];
-                second_profile.ggml_type = second->ggml_type;
-                ++second_profile.calls;
-                second_profile.elapsed_nanoseconds += interleaved_elapsed - first_share;
-                second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
-            }
-#endif
-            return;
-        }
-    }
-
     if (batch_size >= 64U) {
         constexpr std::uint64_t max_tiled_pair_cache_bytes =
             2ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -605,14 +532,16 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                // Long-prefill batches retain the measured paired-row tiled
+                // kernel; the 8x8 interleaved path remains for smaller batches.
+                if (batch_size >= 64U) {
+                    ggml_q4_k_matmul_tiled_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                    return;
+                }
                 const bool interleaved_rows_supported = output_features % 8U == 0U;
                 const bool batch_supported =
                     batch_size == 1U || (batch_size >= 4U && batch_size % 4U == 0U);
-
-                // Prefer llama.cpp's AVX2 8-row interleaved Q4_K GEMM for
-                // long prefill batches. It computes eight output rows together
-                // and reuses each packed activation tile across those rows,
-                // instead of iterating over four independent 2-row kernels.
                 if (interleaved_rows_supported && batch_supported) {
                     constexpr std::uint64_t max_interleaved_cache_bytes =
                         2ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -645,16 +574,6 @@ void Qwen35WeightStore::linear(
                     }
                 }
 
-                // Retain the measured tiled path as a large-batch fallback
-                // when rows/tokens cannot use 8x8 interleaving or the packed
-                // weight cache reaches its cap.
-                if (batch_size >= 64U) {
-                    ggml_q4_k_matmul_tiled_avx2(
-                        payload, output_features, input_features, input, batch_size, output);
-                    return;
-                }
-
-                // Smaller unsupported shapes retain the standard AVX2 GEMM.
                 ggml_q4_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
