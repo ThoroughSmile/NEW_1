@@ -150,29 +150,18 @@ void test_q6_k_superblock() {
 
 
 void test_q4k_direct_pair_unpack_matches_reference() {
-    constexpr std::size_t rows = 35U;
     constexpr std::size_t columns = 512U;
     constexpr std::size_t batch = 64U;
     constexpr std::size_t row_bytes = 288U;
+    constexpr std::array<std::size_t, 7> row_counts{
+        1U, 16U, 17U, 31U, 32U, 33U, 35U,
+    };
 
-    std::vector<std::byte> encoded(rows * row_bytes);
     std::uint32_t state = 0x9e3779b9U;
     auto next_random = [&state]() {
         state = state * 1664525U + 1013904223U;
         return state;
     };
-
-    for (std::size_t row = 0; row < rows; ++row) {
-        for (std::size_t block = 0; block < columns / 256U; ++block) {
-            const std::size_t base = row * row_bytes + block * 144U;
-            put_u16(encoded, base, 0x3c00U);       // d = 1
-            put_u16(encoded, base + 2U, 0x3400U); // dmin = 0.25
-            for (std::size_t byte = 4U; byte < 144U; ++byte) {
-                encoded[base + byte] =
-                    static_cast<std::byte>(next_random() >> 24U);
-            }
-        }
-    }
 
     std::vector<float> input(columns * batch);
     for (float& value : input) {
@@ -180,20 +169,35 @@ void test_q4k_direct_pair_unpack_matches_reference() {
         value = static_cast<float>(sample) * (2.0F / 16777215.0F) - 1.0F;
     }
 
-    std::vector<float> reference(rows * batch);
-    std::vector<float> tiled(rows * batch);
-    inference::ggml_q4_k_matmul_f32_avx2(
-        encoded, rows, columns, input, batch, reference);
-    inference::ggml_q4_k_matmul_tiled_avx2(
-        encoded, rows, columns, input, batch, tiled);
+    for (const std::size_t rows : row_counts) {
+        std::vector<std::byte> encoded(rows * row_bytes);
+        for (std::size_t row = 0; row < rows; ++row) {
+            for (std::size_t block = 0; block < columns / 256U; ++block) {
+                const std::size_t base = row * row_bytes + block * 144U;
+                put_u16(encoded, base, 0x3c00U);       // d = 1
+                put_u16(encoded, base + 2U, 0x3400U); // dmin = 0.25
+                for (std::size_t byte = 4U; byte < 144U; ++byte) {
+                    encoded[base + byte] =
+                        static_cast<std::byte>(next_random() >> 24U);
+                }
+            }
+        }
 
-    for (std::size_t i = 0; i < reference.size(); ++i) {
-        require(std::isfinite(reference[i]) && std::isfinite(tiled[i]),
-                "Q4_K direct-pair unpack must produce finite values");
-        const float tolerance =
-            0.005F + 0.01F * std::max(std::abs(reference[i]), std::abs(tiled[i]));
-        require(std::abs(reference[i] - tiled[i]) <= tolerance,
-                "Q4_K direct-pair unpack must match the reference projection");
+        std::vector<float> reference(rows * batch);
+        std::vector<float> tiled(rows * batch);
+        inference::ggml_q4_k_matmul_f32_avx2(
+            encoded, rows, columns, input, batch, reference);
+        inference::ggml_q4_k_matmul_tiled_avx2(
+            encoded, rows, columns, input, batch, tiled);
+
+        for (std::size_t i = 0; i < reference.size(); ++i) {
+            require(std::isfinite(reference[i]) && std::isfinite(tiled[i]),
+                    "Q4_K direct-pair unpack must produce finite values");
+            const float tolerance =
+                0.005F + 0.01F * std::max(std::abs(reference[i]), std::abs(tiled[i]));
+            require(std::abs(reference[i] - tiled[i]) <= tolerance,
+                    "Q4_K direct-pair unpack must match the reference projection");
+        }
     }
 }
 
