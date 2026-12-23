@@ -500,6 +500,218 @@ static void tiled_run_q4k_microtile_2x8_avx2(
     }
 }
 
+
+static void tiled_run_q4k_microtile_4x4_avx2(
+    const tiled_tile_src0& src0,
+    const tiled_tile_src1& src1,
+    int i0,
+    int j0,
+    float* buf,
+    int buf_stride) {
+    // Four output rows share each four-token activation vector. Two packed
+    // row pairs occupy the AVX2 lanes, so every activation load feeds both
+    // pairs instead of being reloaded for each independent two-row kernel.
+    for (int row_offset = 0; row_offset < TILED_MICRO; row_offset += 4) {
+        const int row0 = i0 + row_offset;
+        const int row1 = row0 + 1;
+        const int row2 = row0 + 2;
+        const int row3 = row0 + 3;
+        const std::uint8_t* pair01 =
+            src0.q + (row0 / 2) * (2 * TILED_TILE_K);
+        const std::uint8_t* pair23 =
+            src0.q + (row2 / 2) * (2 * TILED_TILE_K);
+        const std::int32_t* scales0 = src0.scales + row0 * 8;
+        const std::int32_t* scales1 = src0.scales + row1 * 8;
+        const std::int32_t* scales2 = src0.scales + row2 * 8;
+        const std::int32_t* scales3 = src0.scales + row3 * 8;
+        const std::int32_t* mins0 = src0.mins + row0 * 8;
+        const std::int32_t* mins1 = src0.mins + row1 * 8;
+        const std::int32_t* mins2 = src0.mins + row2 * 8;
+        const std::int32_t* mins3 = src0.mins + row3 * 8;
+        const float d0 = src0.d[row0];
+        const float d1 = src0.d[row1];
+        const float d2 = src0.d[row2];
+        const float d3 = src0.d[row3];
+        const float dmin0 = src0.dmin[row0];
+        const float dmin1 = src0.dmin[row1];
+        const float dmin2 = src0.dmin[row2];
+        const float dmin3 = src0.dmin[row3];
+
+        for (int token_group = 0; token_group < TILED_MICRO; token_group += 4) {
+            const int token_begin = j0 + token_group;
+            __m256i accum01[4];
+            __m256i accum23[4];
+            for (int token = 0; token < 4; ++token) {
+                accum01[token] = _mm256_setzero_si256();
+                accum23[token] = _mm256_setzero_si256();
+            }
+            __m128i min_accum0 = _mm_setzero_si128();
+            __m128i min_accum1 = _mm_setzero_si128();
+            __m128i min_accum2 = _mm_setzero_si128();
+            __m128i min_accum3 = _mm_setzero_si128();
+
+            for (int subblock = 0; subblock < 8; ++subblock) {
+                const int weight_offset = subblock * 64;
+                const __m256i weights01_lo = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(pair01 + weight_offset));
+                const __m256i weights01_hi = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(pair01 + weight_offset + 32));
+                const __m256i weights23_lo = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(pair23 + weight_offset));
+                const __m256i weights23_hi = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(pair23 + weight_offset + 32));
+                const __m256i packed_scales01 = _mm256_set_m128i(
+                    _mm_set1_epi16(static_cast<std::int16_t>(scales1[subblock])),
+                    _mm_set1_epi16(static_cast<std::int16_t>(scales0[subblock])));
+                const __m256i packed_scales23 = _mm256_set_m128i(
+                    _mm_set1_epi16(static_cast<std::int16_t>(scales3[subblock])),
+                    _mm_set1_epi16(static_cast<std::int16_t>(scales2[subblock])));
+
+                const __m128i sums = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(
+                        src1.bsums + subblock * TILED_TILE_ROWS + token_begin));
+                min_accum0 = _mm_add_epi32(
+                    min_accum0,
+                    _mm_mullo_epi32(sums, _mm_set1_epi32(mins0[subblock])));
+                min_accum1 = _mm_add_epi32(
+                    min_accum1,
+                    _mm_mullo_epi32(sums, _mm_set1_epi32(mins1[subblock])));
+                min_accum2 = _mm_add_epi32(
+                    min_accum2,
+                    _mm_mullo_epi32(sums, _mm_set1_epi32(mins2[subblock])));
+                min_accum3 = _mm_add_epi32(
+                    min_accum3,
+                    _mm_mullo_epi32(sums, _mm_set1_epi32(mins3[subblock])));
+
+                for (int token = 0; token < 4; ++token) {
+                    const std::int8_t* activation =
+                        src1.q + (token_begin + token) * TILED_TILE_K
+                            + subblock * 32;
+                    const __m128i activation_lo = _mm_load_si128(
+                        reinterpret_cast<const __m128i*>(activation));
+                    const __m128i activation_hi = _mm_load_si128(
+                        reinterpret_cast<const __m128i*>(activation + 16));
+                    const __m256i duplicated_lo =
+                        _mm256_broadcastsi128_si256(activation_lo);
+                    const __m256i duplicated_hi =
+                        _mm256_broadcastsi128_si256(activation_hi);
+
+                    const __m256i partial01_lo = _mm256_madd_epi16(
+                        packed_scales01,
+                        _mm256_maddubs_epi16(weights01_lo, duplicated_lo));
+                    const __m256i partial01_hi = _mm256_madd_epi16(
+                        packed_scales01,
+                        _mm256_maddubs_epi16(weights01_hi, duplicated_hi));
+                    accum01[token] = _mm256_add_epi32(
+                        accum01[token],
+                        _mm256_add_epi32(partial01_lo, partial01_hi));
+
+                    const __m256i partial23_lo = _mm256_madd_epi16(
+                        packed_scales23,
+                        _mm256_maddubs_epi16(weights23_lo, duplicated_lo));
+                    const __m256i partial23_hi = _mm256_madd_epi16(
+                        packed_scales23,
+                        _mm256_maddubs_epi16(weights23_hi, duplicated_hi));
+                    accum23[token] = _mm256_add_epi32(
+                        accum23[token],
+                        _mm256_add_epi32(partial23_lo, partial23_hi));
+                }
+            }
+
+            alignas(16) std::int32_t dots0[4];
+            alignas(16) std::int32_t dots1[4];
+            alignas(16) std::int32_t dots2[4];
+            alignas(16) std::int32_t dots3[4];
+            for (int token = 0; token < 4; ++token) {
+                const __m128i low01 =
+                    _mm256_castsi256_si128(accum01[token]);
+                const __m128i high01 =
+                    _mm256_extracti128_si256(accum01[token], 1);
+                const __m128i low23 =
+                    _mm256_castsi256_si128(accum23[token]);
+                const __m128i high23 =
+                    _mm256_extracti128_si256(accum23[token], 1);
+
+                __m128i sum0 = _mm_hadd_epi32(low01, low01);
+                __m128i sum1 = _mm_hadd_epi32(high01, high01);
+                __m128i sum2 = _mm_hadd_epi32(low23, low23);
+                __m128i sum3 = _mm_hadd_epi32(high23, high23);
+                sum0 = _mm_hadd_epi32(sum0, sum0);
+                sum1 = _mm_hadd_epi32(sum1, sum1);
+                sum2 = _mm_hadd_epi32(sum2, sum2);
+                sum3 = _mm_hadd_epi32(sum3, sum3);
+                dots0[token] = _mm_cvtsi128_si32(sum0);
+                dots1[token] = _mm_cvtsi128_si32(sum1);
+                dots2[token] = _mm_cvtsi128_si32(sum2);
+                dots3[token] = _mm_cvtsi128_si32(sum3);
+            }
+
+            const __m128 activation_scales =
+                _mm_loadu_ps(src1.d + token_begin);
+            const __m128 dot0 = _mm_cvtepi32_ps(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(dots0)));
+            const __m128 dot1 = _mm_cvtepi32_ps(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(dots1)));
+            const __m128 dot2 = _mm_cvtepi32_ps(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(dots2)));
+            const __m128 dot3 = _mm_cvtepi32_ps(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(dots3)));
+
+            __m128 result0 = _mm_mul_ps(_mm_set1_ps(d0), dot0);
+            __m128 result1 = _mm_mul_ps(_mm_set1_ps(d1), dot1);
+            __m128 result2 = _mm_mul_ps(_mm_set1_ps(d2), dot2);
+            __m128 result3 = _mm_mul_ps(_mm_set1_ps(d3), dot3);
+#if defined(__FMA__)
+            result0 = _mm_fnmadd_ps(
+                _mm_set1_ps(dmin0), _mm_cvtepi32_ps(min_accum0), result0);
+            result1 = _mm_fnmadd_ps(
+                _mm_set1_ps(dmin1), _mm_cvtepi32_ps(min_accum1), result1);
+            result2 = _mm_fnmadd_ps(
+                _mm_set1_ps(dmin2), _mm_cvtepi32_ps(min_accum2), result2);
+            result3 = _mm_fnmadd_ps(
+                _mm_set1_ps(dmin3), _mm_cvtepi32_ps(min_accum3), result3);
+            result0 = _mm_fmadd_ps(
+                result0, activation_scales,
+                _mm_loadu_ps(buf + row0 * buf_stride + token_begin));
+            result1 = _mm_fmadd_ps(
+                result1, activation_scales,
+                _mm_loadu_ps(buf + row1 * buf_stride + token_begin));
+            result2 = _mm_fmadd_ps(
+                result2, activation_scales,
+                _mm_loadu_ps(buf + row2 * buf_stride + token_begin));
+            result3 = _mm_fmadd_ps(
+                result3, activation_scales,
+                _mm_loadu_ps(buf + row3 * buf_stride + token_begin));
+#else
+            result0 = _mm_sub_ps(
+                result0, _mm_mul_ps(_mm_set1_ps(dmin0), _mm_cvtepi32_ps(min_accum0)));
+            result1 = _mm_sub_ps(
+                result1, _mm_mul_ps(_mm_set1_ps(dmin1), _mm_cvtepi32_ps(min_accum1)));
+            result2 = _mm_sub_ps(
+                result2, _mm_mul_ps(_mm_set1_ps(dmin2), _mm_cvtepi32_ps(min_accum2)));
+            result3 = _mm_sub_ps(
+                result3, _mm_mul_ps(_mm_set1_ps(dmin3), _mm_cvtepi32_ps(min_accum3)));
+            result0 = _mm_add_ps(
+                _mm_mul_ps(result0, activation_scales),
+                _mm_loadu_ps(buf + row0 * buf_stride + token_begin));
+            result1 = _mm_add_ps(
+                _mm_mul_ps(result1, activation_scales),
+                _mm_loadu_ps(buf + row1 * buf_stride + token_begin));
+            result2 = _mm_add_ps(
+                _mm_mul_ps(result2, activation_scales),
+                _mm_loadu_ps(buf + row2 * buf_stride + token_begin));
+            result3 = _mm_add_ps(
+                _mm_mul_ps(result3, activation_scales),
+                _mm_loadu_ps(buf + row3 * buf_stride + token_begin));
+#endif
+            _mm_storeu_ps(buf + row0 * buf_stride + token_begin, result0);
+            _mm_storeu_ps(buf + row1 * buf_stride + token_begin, result1);
+            _mm_storeu_ps(buf + row2 * buf_stride + token_begin, result2);
+            _mm_storeu_ps(buf + row3 * buf_stride + token_begin, result3);
+        }
+    }
+}
+
 static void tiled_run_q6k_microtile_2x8_avx2(
     const tiled_tile_src0& src0,
     const tiled_tile_src1& src1,
@@ -1111,7 +1323,7 @@ void tiled_matmul_prepared_impl(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace->acc, TILED_TILE_ROWS);
                             } else {
-                                tiled_run_q4k_microtile_2x8_avx2(
+                                tiled_run_q4k_microtile_4x4_avx2(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace->acc, TILED_TILE_ROWS);
                             }
