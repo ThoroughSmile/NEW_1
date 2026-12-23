@@ -4,6 +4,7 @@
 #include "inference/model/qwen35_config.hpp"
 #include "inference/model/qwen35_weights.hpp"
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <vector>
@@ -63,6 +64,17 @@ void qwen35_attention_weighted_accumulate_f32(
     std::span<float> output,
     std::span<const float> value,
     float probability);
+
+// Four query heads that share one KV head. The key/value vector is loaded
+// once and reused across the four independent query/attention accumulators.
+void qwen35_attention_dot4_f32(
+    const std::array<std::span<const float>, 4>& queries,
+    std::span<const float> key,
+    std::array<float, 4>& scores);
+void qwen35_attention_weighted_accumulate4_f32(
+    const std::array<std::span<float>, 4>& outputs,
+    std::span<const float> value,
+    const std::array<float, 4>& probabilities);
 
 // Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
 // The text-only MRoPE position coordinates are equal, so its configured

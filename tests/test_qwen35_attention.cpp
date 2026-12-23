@@ -1,6 +1,7 @@
 #include "inference/cpu/qwen35_attention.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +76,58 @@ void test_attention_simd_primitives_accuracy_and_tails() {
     require(rejected, "attention dot product rejects mismatched spans");
 }
 
+void test_attention_grouped_simd_primitives_accuracy_and_tails() {
+    constexpr std::size_t count = 259;
+    std::array<std::vector<float>, 4> queries;
+    std::array<std::vector<float>, 4> outputs;
+    std::array<std::vector<float>, 4> expected_outputs;
+    std::vector<float> key(count), value(count);
+    for (std::size_t head = 0; head < 4U; ++head) {
+        queries[head].resize(count);
+        outputs[head].resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            queries[head][i] = static_cast<float>(
+                static_cast<int>((i * (13U + head * 4U)) % 107U) - 53) / 79.0F;
+            outputs[head][i] = static_cast<float>(
+                static_cast<int>((i * (7U + head * 3U)) % 37U) - 18) / 23.0F;
+        }
+        expected_outputs[head] = outputs[head];
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        key[i] = static_cast<float>(static_cast<int>((i * 29U) % 97U) - 48) / 83.0F;
+        value[i] = static_cast<float>(static_cast<int>((i * 11U) % 73U) - 36) / 59.0F;
+    }
+
+    std::array<std::span<const float>, 4> query_spans;
+    std::array<std::span<float>, 4> output_spans;
+    for (std::size_t head = 0; head < 4U; ++head) {
+        query_spans[head] = std::span<const float>(queries[head]);
+        output_spans[head] = std::span<float>(outputs[head]);
+    }
+
+    std::array<float, 4> actual_scores{};
+    inference::qwen35_attention_dot4_f32(query_spans, key, actual_scores);
+    for (std::size_t head = 0; head < 4U; ++head) {
+        double expected_score = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            expected_score += static_cast<double>(queries[head][i]) * key[i];
+        }
+        require(std::abs(actual_scores[head] - static_cast<float>(expected_score)) < 3.0e-5F,
+                "grouped attention dot products match independent double-precision references");
+    }
+
+    const std::array<float, 4> probabilities{0.13F, 0.27F, 0.41F, 0.19F};
+    inference::qwen35_attention_weighted_accumulate4_f32(
+        output_spans, value, probabilities);
+    for (std::size_t head = 0; head < 4U; ++head) {
+        for (std::size_t i = 0; i < count; ++i) {
+            expected_outputs[head][i] += probabilities[head] * value[i];
+            require(std::abs(outputs[head][i] - expected_outputs[head][i]) < 3.0e-6F,
+                    "grouped attention weighted accumulation matches independent references");
+        }
+    }
+}
+
 void test_query_gate_projection_is_split_per_head(){
  std::vector<float> interleaved{
   1.0F,2.0F, 10.0F,20.0F,
@@ -112,4 +165,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_attention_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

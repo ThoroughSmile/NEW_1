@@ -2,6 +2,7 @@
 
 #include "inference/cpu/operators_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #ifndef INFERENCE_HAS_AVX2_KERNEL
 #define INFERENCE_HAS_AVX2_KERNEL 0
@@ -13,6 +14,12 @@ float qwen35_attention_dot_f32_avx2(
     std::span<const float>, std::span<const float>);
 void qwen35_attention_weighted_accumulate_f32_avx2(
     std::span<float>, std::span<const float>, float);
+void qwen35_attention_dot4_f32_avx2(
+    const std::array<std::span<const float>, 4>&,
+    std::span<const float>, std::array<float, 4>&);
+void qwen35_attention_weighted_accumulate4_f32_avx2(
+    const std::array<std::span<float>, 4>&,
+    std::span<const float>, const std::array<float, 4>&);
 }
 #endif
 
@@ -275,6 +282,62 @@ void qwen35_attention_weighted_accumulate_f32(
     }
 }
 
+void qwen35_attention_dot4_f32(
+    const std::array<std::span<const float>, 4>& queries,
+    std::span<const float> key,
+    std::array<float, 4>& scores) {
+    for (const auto query : queries) {
+        if (query.size() != key.size()) {
+            throw std::invalid_argument(
+                "Grouped attention query/key spans have different sizes.");
+        }
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && key.size() >= 32U) {
+        qwen35_attention_dot4_f32_avx2(queries, key, scores);
+        return;
+    }
+#endif
+    for (std::size_t head = 0; head < 4U; ++head) {
+        float sum = 0.0F;
+        for (std::size_t index = 0; index < key.size(); ++index) {
+            sum += queries[head][index] * key[index];
+        }
+        scores[head] = sum;
+    }
+}
+
+void qwen35_attention_weighted_accumulate4_f32(
+    const std::array<std::span<float>, 4>& outputs,
+    std::span<const float> value,
+    const std::array<float, 4>& probabilities) {
+    for (std::size_t head = 0; head < 4U; ++head) {
+        if (outputs[head].size() != value.size()
+            || !std::isfinite(probabilities[head])) {
+            throw std::invalid_argument(
+                "Grouped attention weighted-accumulate spans or probabilities are invalid.");
+        }
+    }
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && value.size() >= 32U) {
+        qwen35_attention_weighted_accumulate4_f32_avx2(
+            outputs, value, probabilities);
+        return;
+    }
+#endif
+    for (std::size_t head = 0; head < 4U; ++head) {
+        for (std::size_t index = 0; index < value.size(); ++index) {
+            outputs[head][index] += probabilities[head] * value[index];
+        }
+    }
+}
+
 void qwen35_full_attention_block_step_f32(
     Qwen35WeightStore& weights,
     const Qwen35Config& config,
@@ -492,15 +555,21 @@ void qwen35_full_attention_block_prefill_f32(
         throw GGUFError("Qwen3.5 attention Q/K norm weights must match the head dimension.");
     }
 
+    const std::size_t initial_position = state.position;
+    const std::size_t attended_features = query_heads * head_dimension;
     std::vector<float> qkv(qkv_size);
     std::vector<float> queries(query_heads * head_dimension), gates(query_heads * head_dimension);
     std::vector<float> keys(kv_size), values(kv_size);
-    std::vector<float> attended(query_heads * head_dimension);
-    std::vector<float> scores, probabilities;
-    std::vector<float> gated_all(query_heads * head_dimension * batch_size);
+    std::vector<float> queries_batch(batch_size * attended_features);
+    std::vector<float> gates_batch(batch_size * attended_features);
+    std::vector<float> attended_batch(batch_size * attended_features);
+    std::vector<float> gated_all(attended_features * batch_size);
     const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
     constexpr std::size_t queries_per_kv_head = query_heads / kv_heads;
 
+    // First populate the complete KV cache and prepare the per-token queries.
+    // Attention for different query positions is independent once this phase
+    // has finished, so the quadratic causal phase can run across CPU workers.
     for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t feature = 0; feature < qkv_size; ++feature) {
             qkv[feature] = qkv_all[feature * batch_size + token];
@@ -511,7 +580,7 @@ void qwen35_full_attention_block_prefill_f32(
         std::copy_n(qkv.begin() + query_and_gate_size, kv_size, keys.begin());
         std::copy_n(qkv.begin() + query_and_gate_size + kv_size, kv_size, values.begin());
 
-        const auto position = state.position;
+        const auto position = initial_position + token;
         const auto rotary_dimensions = static_cast<std::size_t>(config.rope_dimension_count);
         prepare_text_rope(state, rotary_dimensions, position, config.rope_frequency_base);
         for (std::size_t head = 0; head < query_heads; ++head) {
@@ -530,37 +599,96 @@ void qwen35_full_attention_block_prefill_f32(
                   state.keys.begin() + static_cast<std::ptrdiff_t>(cache_base));
         std::copy(values.begin(), values.end(),
                   state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
-
-        std::fill(attended.begin(), attended.end(), 0.0F);
-        scores.resize(position + 1U);
-        probabilities.resize(position + 1U);
-        for (std::size_t head = 0; head < query_heads; ++head) {
-            const auto kv_head = head / queries_per_kv_head;
-            const auto query = std::span<const float>(queries)
-                .subspan(head * head_dimension, head_dimension);
-            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
-                const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
-                const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
-                const float score = qwen35_attention_dot_f32(query, key);
-                scores[key_position] = score * score_scale;
-            }
-            softmax_f32(scores, probabilities);
-            auto output_head = std::span<float>(attended)
-                .subspan(head * head_dimension, head_dimension);
-            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
-                const auto offset = (key_position * kv_heads + kv_head) * head_dimension;
-                const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
-                const float probability = probabilities[key_position];
-                qwen35_attention_weighted_accumulate_f32(
-                    output_head, value, probability);
-            }
-        }
         sigmoid_f32(gates, gates);
-        for (std::size_t i = 0; i < gated_all.size() / batch_size; ++i) {
-            gated_all[i * batch_size + token] = attended[i] * gates[i];
-        }
-        state.position += 1U;
+        const auto token_base = token * attended_features;
+        std::copy(queries.begin(), queries.end(),
+                  queries_batch.begin() + static_cast<std::ptrdiff_t>(token_base));
+        std::copy(gates.begin(), gates.end(),
+                  gates_batch.begin() + static_cast<std::ptrdiff_t>(token_base));
     }
+
+    // Four Q heads share each KV head in this Qwen3.5 profile. The grouped
+    // kernels share each K/V load across those four heads and process query
+    // positions in parallel once the causal cache has been populated.
+    auto& pool = CpuThreadPool::instance();
+    const auto attend_tokens = [&](std::size_t begin, std::size_t end) {
+        std::array<std::array<std::vector<float>, 4>, kv_heads> scores;
+        std::array<std::array<std::vector<float>, 4>, kv_heads> probabilities;
+        for (std::size_t kv_head = 0; kv_head < kv_heads; ++kv_head) {
+            for (std::size_t query = 0; query < queries_per_kv_head; ++query) {
+                scores[kv_head][query].resize(state.max_context);
+                probabilities[kv_head][query].resize(state.max_context);
+            }
+        }
+
+        for (std::size_t token = begin; token < end; ++token) {
+            const std::size_t position = initial_position + token;
+            const std::size_t token_base = token * attended_features;
+            for (std::size_t kv_head = 0; kv_head < kv_heads; ++kv_head) {
+                std::array<std::span<const float>, 4> query_group;
+                std::array<std::span<float>, 4> output_group;
+                for (std::size_t group = 0; group < queries_per_kv_head; ++group) {
+                    const std::size_t head = kv_head * queries_per_kv_head + group;
+                    const std::size_t offset = token_base + head * head_dimension;
+                    query_group[group] = std::span<const float>(queries_batch)
+                        .subspan(offset, head_dimension);
+                    output_group[group] = std::span<float>(attended_batch)
+                        .subspan(offset, head_dimension);
+                }
+
+                for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                    const auto offset =
+                        (key_position * kv_heads + kv_head) * head_dimension;
+                    const auto key = std::span<const float>(state.keys)
+                        .subspan(offset, head_dimension);
+                    std::array<float, 4> score_values{};
+                    qwen35_attention_dot4_f32(query_group, key, score_values);
+                    for (std::size_t group = 0; group < queries_per_kv_head; ++group) {
+                        scores[kv_head][group][key_position] =
+                            score_values[group] * score_scale;
+                    }
+                }
+
+                for (std::size_t group = 0; group < queries_per_kv_head; ++group) {
+                    softmax_f32(
+                        std::span<const float>(scores[kv_head][group]).first(position + 1U),
+                        std::span<float>(probabilities[kv_head][group]).first(position + 1U));
+                }
+
+                for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                    const auto offset =
+                        (key_position * kv_heads + kv_head) * head_dimension;
+                    const auto value = std::span<const float>(state.values)
+                        .subspan(offset, head_dimension);
+                    std::array<float, 4> probability_values{};
+                    for (std::size_t group = 0; group < queries_per_kv_head; ++group) {
+                        probability_values[group] =
+                            probabilities[kv_head][group][key_position];
+                    }
+                    qwen35_attention_weighted_accumulate4_f32(
+                        output_group, value, probability_values);
+                }
+            }
+        }
+    };
+
+    if (batch_size >= pool.concurrency() * 2U && pool.concurrency() > 1U) {
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (batch_size + pool.concurrency() * 4U - 1U)
+                / (pool.concurrency() * 4U));
+        pool.parallel_for(batch_size, grain, attend_tokens);
+    } else {
+        attend_tokens(0U, batch_size);
+    }
+
+    for (std::size_t feature = 0; feature < attended_features; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const std::size_t source = token * attended_features + feature;
+            gated_all[feature * batch_size + token] =
+                attended_batch[source] * gates_batch[source];
+        }
+    }
+    state.position = initial_position + batch_size;
 
     std::vector<float> projected(embedding * batch_size);
     weights.linear(name("attn_output", "weight"), gated_all, batch_size, projected);
