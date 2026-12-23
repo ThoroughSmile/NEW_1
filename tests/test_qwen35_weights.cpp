@@ -460,7 +460,7 @@ inference::GGUFLoadedModel make_q5k_model() {
 void test_q5k_parallel_q8_activation_integer_dot_matches_reference() {
     constexpr std::size_t rows = 1024U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t batch_size = 5U; // four-token transpose group plus one-token tail
     constexpr std::size_t blocks_per_row = columns / 256U;
     constexpr std::size_t row_bytes = blocks_per_row * 176U;
 
