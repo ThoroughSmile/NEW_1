@@ -157,7 +157,7 @@ void test_q4k_tiled_four_row_activation_reuse() {
 
     std::vector<std::byte> encoded(rows * row_bytes);
     std::uint32_t state = 0x9e3779b9U;
-    const auto next_random = [&state]() mutable {
+    auto next_random = [&state]() {
         state = state * 1664525U + 1013904223U;
         return state;
     };
