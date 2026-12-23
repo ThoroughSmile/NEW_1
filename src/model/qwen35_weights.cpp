@@ -263,6 +263,72 @@ void Qwen35WeightStore::linear_concat(
     return;
 #endif
 
+    // Q4_K pairs use the four-row R4 layout for large prompt-prefill batches.
+    // The packed tensor is cached: repacking happens once per model/weight pair,
+    // not once per prompt. The original 2x8 tiled route remains the safe fallback.
+    if (use_tiled_batch && first->ggml_type == 12U && second->ggml_type == 12U
+        && total_rows % 4U == 0U) {
+        const auto r4_key = std::make_pair(
+            std::string(first_weight_name), std::string(second_weight_name));
+        auto r4_cached = q4k_interleaved4_pair_cache_.find(r4_key);
+        constexpr std::uint64_t max_r4_cache_bytes =
+            2ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (r4_cached == q4k_interleaved4_pair_cache_.end()
+            && q4k_interleaved4_cached_bytes_ <= max_r4_cache_bytes) {
+            const auto first_payload = model_.tensor_payload(*first);
+            const auto second_payload = model_.tensor_payload(*second);
+            if (first_payload.size() <= std::numeric_limits<std::size_t>::max()
+                    - second_payload.size()
+                && first_payload.size() + second_payload.size()
+                    <= max_r4_cache_bytes - q4k_interleaved4_cached_bytes_) {
+                std::vector<std::byte> joined(first_payload.size() + second_payload.size());
+                std::copy(first_payload.begin(), first_payload.end(), joined.begin());
+                std::copy(second_payload.begin(), second_payload.end(),
+                          joined.begin() + static_cast<std::ptrdiff_t>(first_payload.size()));
+                std::vector<std::byte> repacked(joined.size());
+                ggml_q4_k_repack_rows_interleaved4_avx2(
+                    joined, total_rows, input_features, repacked);
+                auto inserted = q4k_interleaved4_pair_cache_.emplace(
+                    r4_key, std::move(repacked));
+                r4_cached = inserted.first;
+                if (inserted.second) {
+                    q4k_interleaved4_cached_bytes_ += r4_cached->second.size();
+                }
+            }
+        }
+        if (r4_cached != q4k_interleaved4_pair_cache_.end()) {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+            const auto r4_started = std::chrono::steady_clock::now();
+#endif
+            ggml_q4_k_matmul_interleaved4_tiled_avx2(
+                r4_cached->second, total_rows, input_features,
+                input, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+            const auto r4_elapsed = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(
+                    0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - r4_started).count()));
+            {
+                const std::string first_profile_name(first_weight_name);
+                const std::string second_profile_name(second_weight_name);
+                std::lock_guard lock(kernel_profile_mutex_);
+                const auto first_share = r4_elapsed / 2U;
+                auto& first_profile = kernel_profile_[first_profile_name];
+                first_profile.ggml_type = first->ggml_type;
+                ++first_profile.calls;
+                first_profile.elapsed_nanoseconds += first_share;
+                first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+                auto& second_profile = kernel_profile_[second_profile_name];
+                second_profile.ggml_type = second->ggml_type;
+                ++second_profile.calls;
+                second_profile.elapsed_nanoseconds += r4_elapsed - first_share;
+                second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+            }
+#endif
+            return;
+        }
+    }
+
     // Mixed Q6_K/Q4_K recurrent-attention projections consume the same
     // normalized activation batch. Prepare Q8_K activations once and share
     // the result between the two format-specific tiled GEMMs.
@@ -532,13 +598,35 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                // Long prefill batches retain the faster measured 2x8 paired-row
-                // tiled Q4_K path. The packed-row batched kernel remains available
-                // for smaller batches, where it avoids the expanded weight panel.
-                // Benchmark gate: test the upstream 8-token tiled minimum on individual Q4_K/Q6_K projections.
                 if (batch_size >= 8U) {
-                    // Retain the measured 2x8 paired-row tiled kernel for long
-                    // prefill batches; the packed-row route was slower end to end.
+                    if (output_features % 4U == 0U
+                        && input_features % 256U == 0U) {
+                        constexpr std::uint64_t max_r4_cache_bytes =
+                            2ULL * 1024ULL * 1024ULL * 1024ULL;
+                        auto r4_cached = q4k_interleaved4_cache_.find(weight_name);
+                        if (r4_cached == q4k_interleaved4_cache_.end()
+                            && q4k_interleaved4_cached_bytes_ <= max_r4_cache_bytes
+                            && payload.size() <= max_r4_cache_bytes
+                                - q4k_interleaved4_cached_bytes_) {
+                            std::vector<std::byte> repacked(payload.size());
+                            ggml_q4_k_repack_rows_interleaved4_avx2(
+                                payload, output_features, input_features, repacked);
+                            auto inserted = q4k_interleaved4_cache_.emplace(
+                                std::string(weight_name), std::move(repacked));
+                            r4_cached = inserted.first;
+                            if (inserted.second) {
+                                q4k_interleaved4_cached_bytes_ += r4_cached->second.size();
+                            }
+                        }
+                        if (r4_cached != q4k_interleaved4_cache_.end()) {
+                            ggml_q4_k_matmul_interleaved4_tiled_avx2(
+                                r4_cached->second, output_features, input_features,
+                                input, batch_size, output);
+                            return;
+                        }
+                    }
+                    // Keep the verified 2x8 tiled kernel as the fallback when
+                    // row alignment or the R4 cache budget is not available.
                     ggml_q4_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
