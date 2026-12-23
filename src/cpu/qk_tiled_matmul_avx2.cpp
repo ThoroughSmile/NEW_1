@@ -842,6 +842,9 @@ std::vector<tiled_tile_src1> quantize_feature_major(
                     reinterpret_cast<std::uint8_t*>(
                         panel.q + local_token * TILED_TILE_K);
                 if (bias_activations) {
+                    // Q6_K's AVX2 microkernel consumes these bytes directly
+                    // as unsigned Q8 values in [1, 255]. The +128 transform
+                    // happens exactly once here; the kernel must not repeat it.
                     for (std::size_t i = 0; i < 256U; i += 32U) {
                         const __m256i values = _mm256_loadu_si256(
                             reinterpret_cast<const __m256i*>(
