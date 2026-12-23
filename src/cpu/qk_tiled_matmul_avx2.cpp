@@ -5,7 +5,7 @@
 // (MIT; see THIRD_PARTY_LICENSES/llama.cpp-MIT.txt). Tile unpacking,
 // activation packing, and task scheduling are engine-specific.
 //
-// Each decoded 256-weight block is reused across up to 256 prompt tokens.
+// A 256x256 macrotile keeps one decoded weight window hot while 16x16 AVX2 microtiles accumulate prompt outputs.
 #include "inference/model/dequantize.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
@@ -28,7 +28,7 @@ namespace {
 #define TILED_TILE_K 256
 #define TILED_TILE_ROWS 256
 #define TILED_MICRO 16
-#define TILED_WEIGHT_ROWS TILED_MICRO
+#define TILED_WEIGHT_ROWS TILED_TILE_ROWS
 
 // Weight/output row panels span one 16-row microkernel task. Activation
 // panels retain 256 tokens so each decoded weight panel is reused across a
@@ -1072,41 +1072,50 @@ void tiled_matmul_prepared_impl(
     const std::size_t token_tiles =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
     if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token
-        || activation_panels.size() != token_tiles * blocks_per_token) {
+        || activation_panels.size() != token_tiles * blocks_per_token
+        || row_tiles > std::numeric_limits<std::size_t>::max() / token_tiles) {
         throw std::invalid_argument("Prepared Q8_K activation panel dimensions are invalid.");
     }
+    const std::size_t total_macrotiles = row_tiles * token_tiles;
 
-    // One persistent scratch set per calling/worker thread. The row tasks
-    // are dynamically scheduled, so thread-local storage lets a worker reuse
-    // its 16x256 accumulator and decoded-weight panels across many tasks instead
-    // of allocating both buffers for every 16-row tile.
+    // A worker owns one 256x256 macrotile at a time. The decoded weight
+    // panel is reused by all 16x16 microtiles inside that window.
     struct worker_scratch {
         tiled_workspace workspace;
         std::vector<tiled_tile_src0> weight_panels;
     };
     static thread_local worker_scratch scratch;
 
-    // Assign independent 16-row output tiles. Keep roughly four tasks per
-    // worker, matching the upstream scheduler's oversubscription target while
-    // retaining enough parallel chunks for load balancing.
+    // Distribute independent 256-row x 256-token windows over both matrix
+    // dimensions, following llama.cpp's dynamic 2D macrotile schedule.
     auto& pool = CpuThreadPool::instance();
     const std::size_t available_threads = pool.concurrency();
     const std::size_t target_chunks = available_threads * 4U;
     const std::size_t grain_size = std::max<std::size_t>(
-        1U, (row_tiles + target_chunks - 1U) / target_chunks);
+        1U, (total_macrotiles + target_chunks - 1U) / target_chunks);
     const auto run = [&](std::size_t begin, std::size_t end) {
         if (scratch.weight_panels.size() < blocks_per_token) {
             scratch.weight_panels.resize(blocks_per_token);
         }
         auto& workspace = scratch.workspace;
         auto& weight_panels = scratch.weight_panels;
-        for (std::size_t row_tile = begin; row_tile < end; ++row_tile) {
+
+        for (std::size_t tile_index = begin; tile_index < end; ++tile_index) {
+            const std::size_t row_tile = tile_index % row_tiles;
+            const std::size_t token_tile = tile_index / row_tiles;
             const std::size_t row_begin = row_tile * TILED_WEIGHT_ROWS;
             const std::size_t actual_rows =
                 std::min<std::size_t>(TILED_WEIGHT_ROWS, rows - row_begin);
             const int padded_rows = static_cast<int>(
                 (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
+            const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
+            const std::size_t actual_tokens =
+                std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
+            const int padded_tokens = static_cast<int>(
+                (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
 
+            // Decode the whole 256-row weight window once for this token
+            // window, then reuse it across every 16-token microtile.
             for (std::size_t block_index = 0;
                  block_index < blocks_per_token; ++block_index) {
                 if constexpr (Q6) {
@@ -1120,52 +1129,46 @@ void tiled_matmul_prepared_impl(
                 }
             }
 
-            for (std::size_t token_tile = 0; token_tile < token_tiles; ++token_tile) {
-                const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
-                const std::size_t actual_tokens =
-                    std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
-                const int padded_tokens = static_cast<int>(
-                    (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
-                std::fill_n(
-                    workspace.acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
+            std::fill_n(
+                workspace.acc, TILED_WEIGHT_ROWS * TILED_TILE_ROWS, 0.0F);
 
-                for (std::size_t block_index = 0;
-                     block_index < blocks_per_token; ++block_index) {
-                    const auto& weight_panel = weight_panels[block_index];
-                    const auto& activation_panel =
-                        activation_panels[token_tile * blocks_per_token + block_index];
-                    for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
-                        for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
-                            if constexpr (Q6) {
-                                tiled_run_q6k_microtile_2x8_avx2(
-                                    weight_panel, activation_panel,
-                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
-                            } else {
-                                tiled_run_q4k_microtile_2x8_packed_avx2(
-                                    encoded, row_bytes, row_begin, actual_rows,
-                                    block_index, weight_panel, activation_panel,
-                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
-                            }
+            for (std::size_t block_index = 0;
+                 block_index < blocks_per_token; ++block_index) {
+                const auto& weight_panel = weight_panels[block_index];
+                const auto& activation_panel =
+                    activation_panels[token_tile * blocks_per_token + block_index];
+                for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
+                    for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
+                        if constexpr (Q6) {
+                            tiled_run_q6k_microtile_2x8_avx2(
+                                weight_panel, activation_panel,
+                                i0, j0, workspace.acc, TILED_TILE_ROWS);
+                        } else {
+                            tiled_run_q4k_microtile_2x8_packed_avx2(
+                                encoded, row_bytes, row_begin, actual_rows,
+                                block_index, weight_panel, activation_panel,
+                                i0, j0, workspace.acc, TILED_TILE_ROWS);
                         }
                     }
                 }
+            }
 
-                for (std::size_t row = 0; row < actual_rows; ++row) {
-                    const float* tile_row =
-                        workspace.acc + row * TILED_TILE_ROWS;
-                    float* output_row =
-                        output.data() + (row_begin + row) * batch_size + token_begin;
-                    std::copy_n(tile_row, actual_tokens, output_row);
-                }
+            for (std::size_t row = 0; row < actual_rows; ++row) {
+                const float* tile_row =
+                    workspace.acc + row * TILED_TILE_ROWS;
+                float* output_row =
+                    output.data() + (row_begin + row) * batch_size + token_begin;
+                std::copy_n(tile_row, actual_tokens, output_row);
             }
         }
     };
 
-    if (row_tiles >= 2U && available_threads > 1U) {
-        pool.parallel_for(row_tiles, grain_size, run);
+    if (total_macrotiles >= 2U && available_threads > 1U) {
+        pool.parallel_for(total_macrotiles, grain_size, run);
     } else {
-        run(0U, row_tiles);
+        run(0U, total_macrotiles);
     }
+
 }
 
 template <bool Q6>
