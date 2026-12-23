@@ -344,17 +344,19 @@ void qwen35_recurrent_block_prefill_f32(
     const auto fused_projection_name = name("attn_qkv_gate", "weight");
     const auto qkv_projection_name = name("attn_qkv", "weight");
     const auto z_projection_name = name("attn_gate", "weight");
-    std::vector<float> qkv_all(qkv_size * batch_size);
-    std::vector<float> z_all(gate_size * batch_size);
+    std::vector<float> qkv_z_all((qkv_size + gate_size) * batch_size);
+    auto qkv_all = std::span<float>(qkv_z_all).first(qkv_size * batch_size);
+    auto z_all = std::span<float>(qkv_z_all).subspan(
+        qkv_size * batch_size, gate_size * batch_size);
     if (weights.has_tensor(fused_projection_name)) {
-        std::vector<float> fused((qkv_size + gate_size) * batch_size);
-        weights.linear(fused_projection_name, normalized, batch_size, fused);
-        std::copy_n(fused.begin(), qkv_size * batch_size, qkv_all.begin());
-        std::copy_n(fused.begin() + static_cast<std::ptrdiff_t>(qkv_size * batch_size),
-                    gate_size * batch_size, z_all.begin());
+        weights.linear(fused_projection_name, normalized, batch_size, qkv_z_all);
     } else {
-        weights.linear(qkv_projection_name, normalized, batch_size, qkv_all);
-        weights.linear(z_projection_name, normalized, batch_size, z_all);
+        // QKV and gate projections share the normalized input. For the common
+        // Q6_K + Q4_K combination, linear_concat quantizes that activation
+        // once and feeds both format-specific tiled kernels.
+        weights.linear_concat(
+            qkv_projection_name, z_projection_name,
+            normalized, batch_size, qkv_z_all);
     }
 
     std::vector<float> beta_alpha_all(beta_alpha_size * batch_size);
