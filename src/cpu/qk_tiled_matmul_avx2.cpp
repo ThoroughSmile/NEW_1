@@ -512,6 +512,7 @@ static void tiled_run_q4k_microtile_2x8_avx2(
 // weight loads for half as many activation loads across the same 4x4 outputs.
 // Keep the Q4 minimum correction in a separate pass so the dot-product hot
 // loop stays within the AVX2 register budget.
+// Full-model acceptance compares this prefill path with the exact prior revision.
 static void tiled_run_q4k_microtile_4x4_avx2(
     const tiled_tile_src0& src0,
     const tiled_tile_src1& src1,
