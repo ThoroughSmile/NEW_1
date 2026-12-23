@@ -574,26 +574,32 @@ static void tiled_run_q4k_microtile_4x4_avx2(
                             reinterpret_cast<const __m128i*>(activation));
                     }
 
-                    for (int pair = 0; pair < 2; ++pair) {
-                        const int first_row = pair * 2;
-                        const __m256i weights = _mm256_load_si256(
-                            reinterpret_cast<const __m256i*>(
-                                paired_weights[pair] + weight_offset + half * 32));
-                        const __m256i packed_scales = _mm256_set_m128i(
-                            _mm_set1_epi16(static_cast<std::int16_t>(
-                                scales[first_row + 1][subblock])),
-                            _mm_set1_epi16(static_cast<std::int16_t>(
-                                scales[first_row][subblock])));
+                    // Load both row-pair weight vectors once, then broadcast
+                    // each shared activation only once for both pairs.
+                    const __m256i weights0 = _mm256_load_si256(
+                        reinterpret_cast<const __m256i*>(
+                            paired_weights[0] + weight_offset + half * 32));
+                    const __m256i weights1 = _mm256_load_si256(
+                        reinterpret_cast<const __m256i*>(
+                            paired_weights[1] + weight_offset + half * 32));
+                    const __m256i scales0 = _mm256_set_m128i(
+                        _mm_set1_epi16(static_cast<std::int16_t>(scales[1][subblock])),
+                        _mm_set1_epi16(static_cast<std::int16_t>(scales[0][subblock])));
+                    const __m256i scales1 = _mm256_set_m128i(
+                        _mm_set1_epi16(static_cast<std::int16_t>(scales[3][subblock])),
+                        _mm_set1_epi16(static_cast<std::int16_t>(scales[2][subblock])));
 
-                        for (int token = 0; token < 4; ++token) {
-                            const __m256i duplicated_activation =
-                                _mm256_broadcastsi128_si256(activation_values[token]);
-                            const __m256i partial = _mm256_madd_epi16(
-                                packed_scales,
-                                _mm256_maddubs_epi16(weights, duplicated_activation));
-                            accum[pair][token] = _mm256_add_epi32(
-                                accum[pair][token], partial);
-                        }
+                    for (int token = 0; token < 4; ++token) {
+                        const __m256i duplicated_activation =
+                            _mm256_broadcastsi128_si256(activation_values[token]);
+                        const __m256i partial0 = _mm256_madd_epi16(
+                            scales0,
+                            _mm256_maddubs_epi16(weights0, duplicated_activation));
+                        const __m256i partial1 = _mm256_madd_epi16(
+                            scales1,
+                            _mm256_maddubs_epi16(weights1, duplicated_activation));
+                        accum[0][token] = _mm256_add_epi32(accum[0][token], partial0);
+                        accum[1][token] = _mm256_add_epi32(accum[1][token], partial1);
                     }
                 }
             }
