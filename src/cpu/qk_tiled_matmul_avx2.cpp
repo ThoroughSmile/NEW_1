@@ -1159,11 +1159,11 @@ void tiled_matmul_prepared_impl(
                             if constexpr (Q6) {
                                 tiled_run_q6k_microtile_2x8_avx2(
                                     weight_panel, activation_panel,
-                                    i0, j0, workspace->acc, TILED_TILE_ROWS);
+                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
                             } else {
                                 tiled_run_q4k_microtile_2x8_avx2(
                                     weight_panel, activation_panel,
-                                    i0, j0, workspace->acc, TILED_TILE_ROWS);
+                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
                             }
                         }
                     }
@@ -1171,7 +1171,7 @@ void tiled_matmul_prepared_impl(
 
                 for (std::size_t row = 0; row < actual_rows; ++row) {
                     const float* tile_row =
-                        workspace->acc + row * TILED_TILE_ROWS;
+                        workspace.acc + row * TILED_TILE_ROWS;
                     float* output_row =
                         output.data() + (row_begin + row) * batch_size + token_begin;
                     std::copy_n(tile_row, actual_tokens, output_row);
