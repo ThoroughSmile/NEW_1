@@ -515,7 +515,6 @@ static void tiled_run_q6k_microtile_2x8_avx2(
     alignas(32) std::int32_t dots0[8];
     alignas(32) std::int32_t dots1[8];
     const __m256i weight_bias = _mm256_set1_epi8(32);
-    const __m128i activation_bias = _mm_set1_epi8(static_cast<char>(0x80));
 
     for (int row_offset = 0; row_offset < TILED_MICRO; row_offset += 2) {
         const int row0 = i0 + row_offset;
@@ -554,12 +553,13 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                     const std::int8_t* activation =
                         src1.q + (token_begin + token) * TILED_TILE_K
                             + weight_offset;
+                    // Activation panels are already stored in unsigned
+                    // (+128-biased) form by quantize_feature_major(Q6=true).
+                    // Do not apply the bias a second time here.
                     const __m128i activation_values = _mm_load_si128(
                         reinterpret_cast<const __m128i*>(activation));
-                    const __m128i unsigned_activation =
-                        _mm_xor_si128(activation_values, activation_bias);
                     const __m256i duplicated_activation =
-                        _mm256_broadcastsi128_si256(unsigned_activation);
+                        _mm256_broadcastsi128_si256(activation_values);
                     const __m256i partial = _mm256_madd_epi16(
                         packed_scales,
                         _mm256_maddubs_epi16(
