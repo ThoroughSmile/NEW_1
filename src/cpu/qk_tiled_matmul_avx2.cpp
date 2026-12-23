@@ -1291,9 +1291,15 @@ void tiled_matmul_prepared_impl(
                     for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
                         for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
                             if constexpr (Q6) {
-                                tiled_run_q6k_microtile_4x4_avx2(
-                                    weight_panel, activation_panel,
-                                    i0, j0, workspace.acc, TILED_TILE_ROWS);
+                                if (batch_size >= 512U) {
+                                    tiled_run_q6k_microtile_4x4_avx2(
+                                        weight_panel, activation_panel,
+                                        i0, j0, workspace.acc, TILED_TILE_ROWS);
+                                } else {
+                                    tiled_run_q6k_microtile_2x8_avx2(
+                                        weight_panel, activation_panel,
+                                        i0, j0, workspace.acc, TILED_TILE_ROWS);
+                                }
                             } else {
                                 tiled_run_q4k_microtile_2x8_avx2(
                                     weight_panel, activation_panel,
