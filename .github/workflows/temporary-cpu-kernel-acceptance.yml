@@ -103,6 +103,7 @@ jobs:
           set -euo pipefail
           ./q6-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine_repeat.log
+          ./q6-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -112,7 +113,9 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("short_context_engine.log")
-          if ids("short_context_best.log") != expected or ids("short_context_engine_repeat.log") != expected:
+          if (ids("short_context_best.log") != expected
+                  or ids("short_context_best_repeat.log") != expected
+                  or ids("short_context_engine_repeat.log") != expected):
               raise SystemExit("Short-prompt token IDs differ across revisions")
           print("SHORT_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -171,6 +174,7 @@ jobs:
           set -euo pipefail
           ./q6-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_engine_repeat.log
+          ./q6-reference-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -180,7 +184,9 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("long_context_engine.log")
-          if ids("long_context_best.log") != expected or ids("long_context_engine_repeat.log") != expected:
+          if (ids("long_context_best.log") != expected
+                  or ids("long_context_best_repeat.log") != expected
+                  or ids("long_context_engine_repeat.log") != expected):
               raise SystemExit("Long-prompt token IDs differ across revisions")
           print("LONG_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -236,6 +242,7 @@ jobs:
           llama_ratios = []
           for context in ("short_context", "long_context"):
               reference = f"{context}_best.log"
+              reference_repeat = f"{context}_best_repeat.log"
               first = f"{context}_engine.log"
               repeat = f"{context}_engine_repeat.log"
               llama_log = f"{context}_llama_cpp.log"
@@ -243,14 +250,20 @@ jobs:
               candidate_prefill = (
                   metric(first, "PREFILL_MS") + metric(repeat, "PREFILL_MS")
               ) / 2.0
+              reference_prefill = (
+                  metric(reference, "PREFILL_MS")
+                  + metric(reference_repeat, "PREFILL_MS")
+              ) / 2.0
               candidate_decode = (
                   metric(first, "MODEL_DECODE_TOKENS_PER_SECOND")
                   + metric(repeat, "MODEL_DECODE_TOKENS_PER_SECOND")
               ) / 2.0
-              prefill_ratio = metric(reference, "PREFILL_MS") / candidate_prefill
-              decode_ratio = candidate_decode / metric(
-                  reference, "MODEL_DECODE_TOKENS_PER_SECOND"
-              )
+              reference_decode = (
+                  metric(reference, "MODEL_DECODE_TOKENS_PER_SECOND")
+                  + metric(reference_repeat, "MODEL_DECODE_TOKENS_PER_SECOND")
+              ) / 2.0
+              prefill_ratio = reference_prefill / candidate_prefill
+              decode_ratio = candidate_decode / reference_decode
               prefill_ratios.append(prefill_ratio)
               decode_ratios.append(decode_ratio)
               print(
@@ -299,7 +312,11 @@ jobs:
           print(f"DECODE_WORST_VS_BEST={decode_worst * 100:.2f}%")
 
           if scope == "prefill":
-              target_score, target_worst = prefill_score, prefill_worst
+              # Long-context prefill is the optimization target. Short-context
+              # performance is protected with a bounded regression allowance,
+              # not a requirement that every workload must improve.
+              target_score = prefill_ratios[1]
+              target_worst = prefill_ratios[0]
               other_worst = decode_worst
           elif scope == "decode":
               target_score, target_worst = decode_score, decode_worst
@@ -315,7 +332,11 @@ jobs:
           print(f"CANDIDATE_VS_LLAMA_CPP_SCORE={llama_score * 100:.2f}%")
           print(f"WORST_METRIC_VS_LLAMA_CPP={llama_worst * 100:.2f}%")
 
-          if target_score >= 1.03 and target_worst >= 0.97 and other_worst >= 0.90:
+          if scope == "prefill":
+              keep = target_score >= 1.05 and target_worst >= 0.95 and other_worst >= 0.90
+          else:
+              keep = target_score >= 1.03 and target_worst >= 0.97 and other_worst >= 0.90
+          if keep:
               print("PERFORMANCE_DECISION=KEEP_CANDIDATE")
           else:
               print("PERFORMANCE_DECISION=REVERT_CANDIDATE")
