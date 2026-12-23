@@ -555,9 +555,11 @@ Q8KActivationBlock quantize_q8k_block(std::span<const float> source) {
     for (std::size_t i = 0; i < 256U; i += 8U) {
         const __m256 values = _mm256_loadu_ps(source.data() + i);
         const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
-        const __m256 finite = _mm256_cmp_ps(absolute_values, finite_limit, _CMP_LE_OQ);
+        const __m256 finite = _mm256_cmp_ps(
+            absolute_values, finite_limit, _CMP_LE_OQ);
         if (_mm256_movemask_ps(finite) != 0xff) {
-            throw std::invalid_argument("Q8_K activation input contains a non-finite value.");
+            throw std::invalid_argument(
+                "Q8_K activation input contains a non-finite value.");
         }
         maximum_lanes = _mm256_max_ps(maximum_lanes, absolute_values);
     }
@@ -568,37 +570,69 @@ Q8KActivationBlock quantize_q8k_block(std::span<const float> source) {
         std::begin(lane_maxima), std::end(lane_maxima));
     if (absolute_max == 0.0F) return block;
 
+    // Preserve the reference quantizer's first-occurrence tie break, but
+    // locate the signed extremum eight floats at a time instead of scanning
+    // all 256 values with scalar abs/compare operations.
     float signed_max = 0.0F;
-    for (const float value : source) {
-        if (std::abs(value) == absolute_max) {
-            signed_max = value;
+    const __m256 target_max = _mm256_set1_ps(absolute_max);
+    for (std::size_t i = 0; i < 256U; i += 8U) {
+        const __m256 values = _mm256_loadu_ps(source.data() + i);
+        const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
+        const __m256 matches = _mm256_cmp_ps(
+            absolute_values, target_max, _CMP_EQ_OQ);
+        const unsigned int mask = static_cast<unsigned int>(
+            _mm256_movemask_ps(matches));
+        if (mask != 0U) {
+            const unsigned int lane = std::countr_zero(mask);
+            signed_max = source[i + lane];
             break;
         }
     }
+
     const float inverse_scale = -127.0F / signed_max;
     block.scale = 1.0F / inverse_scale;
 
     const __m256 inverse_scale_lanes = _mm256_set1_ps(inverse_scale);
     const __m256i minimum_quant = _mm256_set1_epi32(-127);
     const __m256i maximum_quant = _mm256_set1_epi32(127);
-    alignas(32) std::int32_t quantized[8];
-    for (std::size_t i = 0; i < 256U; i += 8U) {
-        const __m256 values = _mm256_loadu_ps(source.data() + i);
-        __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(values, inverse_scale_lanes));
-        q = _mm256_min_epi32(q, maximum_quant);
-        q = _mm256_max_epi32(q, minimum_quant);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(quantized), q);
-        for (std::size_t lane = 0; lane < 8U; ++lane) {
-            const int value = quantized[lane];
-            block.values[i + lane] = static_cast<std::int8_t>(value);
-            const std::size_t subblock = (i + lane) / 16U;
-            block.sums[subblock] = static_cast<std::int16_t>(
-                static_cast<int>(block.sums[subblock]) + value);
-        }
+    const __m128i ones16 = _mm_set1_epi16(1);
+    const __m128i zero = _mm_setzero_si128();
+
+    // Quantize sixteen values per iteration. Pack and store the sixteen
+    // signed bytes as one vector, and derive the matching Q8_K sum with
+    // integer pairwise dot products rather than sixteen scalar updates.
+    for (std::size_t i = 0; i < 256U; i += 16U) {
+        __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(
+            _mm256_loadu_ps(source.data() + i), inverse_scale_lanes));
+        __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(
+            _mm256_loadu_ps(source.data() + i + 8U), inverse_scale_lanes));
+        q0 = _mm256_min_epi32(q0, maximum_quant);
+        q0 = _mm256_max_epi32(q0, minimum_quant);
+        q1 = _mm256_min_epi32(q1, maximum_quant);
+        q1 = _mm256_max_epi32(q1, minimum_quant);
+
+        const __m128i q16_0 = _mm_packs_epi32(
+            _mm256_castsi256_si128(q0),
+            _mm256_extracti128_si256(q0, 1));
+        const __m128i q16_1 = _mm_packs_epi32(
+            _mm256_castsi256_si128(q1),
+            _mm256_extracti128_si256(q1, 1));
+        const __m128i q8_0 = _mm_packs_epi16(q16_0, zero);
+        const __m128i q8_1 = _mm_packs_epi16(q16_1, zero);
+        _mm_storeu_si128(
+            reinterpret_cast<__m128i*>(block.values.data() + i),
+            _mm_unpacklo_epi64(q8_0, q8_1));
+
+        __m128i pair_sums = _mm_add_epi32(
+            _mm_madd_epi16(q16_0, ones16),
+            _mm_madd_epi16(q16_1, ones16));
+        pair_sums = _mm_hadd_epi32(pair_sums, pair_sums);
+        pair_sums = _mm_hadd_epi32(pair_sums, pair_sums);
+        block.sums[i / 16U] = static_cast<std::int16_t>(
+            _mm_cvtsi128_si32(pair_sums));
     }
     return block;
 }
-
 void transpose_feature_major_x4(
     std::span<const float> input,
     std::size_t batch_size,
