@@ -1,5 +1,7 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
+#include "inference/cpu/cpu_thread_pool.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -185,6 +187,67 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     }
 }
 
+
+void qwen35_gated_delta_prefill_f32_avx2_unchecked(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> decays,
+    std::span<const float> beta,
+    std::size_t batch_size,
+    Qwen35GatedDeltaState& state,
+    std::span<float> output) {
+    const std::size_t heads = state.heads;
+    const std::size_t dimension = state.dimension;
+    const std::size_t matrix_size = dimension * dimension;
+    const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
+
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(heads, 1U, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> q_head(dimension), k_head(dimension), v_head(dimension);
+        std::vector<float> scaled_key(dimension), delta(dimension);
+        for (std::size_t head = begin; head < end; ++head) {
+            float* matrix = state.values.data() + head * matrix_size;
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                for (std::size_t feature = 0; feature < dimension; ++feature) {
+                    const std::size_t source = (head * dimension + feature) * batch_size + token;
+                    q_head[feature] = q[source];
+                    k_head[feature] = k[source];
+                    v_head[feature] = v[source];
+                }
+
+                const float decay = decays[head * batch_size + token];
+                const float beta_value = beta[head * batch_size + token];
+                const __m256 decay_factor = _mm256_set1_ps(decay);
+                std::size_t row = 0;
+                for (; row + 7U < dimension; row += 8U) {
+                    _mm256_storeu_ps(
+                        scaled_key.data() + row,
+                        _mm256_mul_ps(
+                            _mm256_loadu_ps(k_head.data() + row), decay_factor));
+                }
+                for (; row < dimension; ++row) {
+                    scaled_key[row] = k_head[row] * decay;
+                }
+
+                for (std::size_t column = 0; column < dimension; ++column) {
+                    const float* state_column = matrix + column * dimension;
+                    const float predicted = dot_product_avx2(
+                        state_column, scaled_key.data(), dimension);
+                    delta[column] = (v_head[column] - predicted) * beta_value;
+                }
+
+                for (std::size_t column = 0; column < dimension; ++column) {
+                    float* state_column = matrix + column * dimension;
+                    output[(head * dimension + column) * batch_size + token] =
+                        update_state_column_and_dot(
+                            state_column, k_head.data(), q_head.data(),
+                            dimension, decay, delta[column]) * output_scale;
+                }
+            }
+        }
+    });
+}
 
 void qwen35_ssm_conv_step_f32_avx2_unchecked(
     std::span<const float> input,

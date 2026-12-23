@@ -1,6 +1,7 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
 #include "inference/cpu/cpu_features.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,15 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     std::span<const float> k,
     std::span<const float> v,
     std::span<const float> beta,
+    Qwen35GatedDeltaState& state,
+    std::span<float> output);
+void qwen35_gated_delta_prefill_f32_avx2_unchecked(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> decays,
+    std::span<const float> beta,
+    std::size_t batch_size,
     Qwen35GatedDeltaState& state,
     std::span<float> output);
 #endif
@@ -156,6 +166,104 @@ void qwen35_gated_delta_step_f32(
             out_head[column] = value * scale;
         }
     }
+}
+
+void qwen35_gated_delta_prefill_f32(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> gate,
+    std::span<const float> beta,
+    std::size_t batch_size,
+    Qwen35GatedDeltaState& state,
+    std::span<float> output) {
+    if (batch_size == 0 || state.heads == 0 || state.dimension == 0
+        || state.heads > std::numeric_limits<std::size_t>::max() / state.dimension) {
+        throw std::invalid_argument("GDN prefill dimensions are invalid.");
+    }
+    const std::size_t vector_size = state.heads * state.dimension;
+    const std::size_t activation_count =
+        checked_product(vector_size, batch_size, "GDN prefill activations");
+    const std::size_t gate_count =
+        checked_product(state.heads, batch_size, "GDN prefill gates");
+    const std::size_t state_size =
+        checked_product(vector_size, state.dimension, "GDN prefill state");
+    if (state.values.size() != state_size
+        || q.size() != activation_count || k.size() != activation_count
+        || v.size() != activation_count || output.size() != activation_count
+        || gate.size() != gate_count || beta.size() != gate_count) {
+        throw std::invalid_argument("GDN prefill input, output or state dimensions do not match.");
+    }
+    require_finite(q, "GDN prefill query");
+    require_finite(k, "GDN prefill key");
+    require_finite(v, "GDN prefill value");
+    require_finite(gate, "GDN prefill gate");
+    require_finite(beta, "GDN prefill beta");
+
+    // Validate and materialize every decay before any head mutates its state.
+    std::vector<float> decays(gate_count);
+    for (std::size_t i = 0; i < gate_count; ++i) {
+        decays[i] = std::exp(gate[i]);
+        if (!std::isfinite(decays[i])) {
+            throw std::invalid_argument("GDN prefill gate produces a non-finite state decay.");
+        }
+    }
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && state.dimension >= 8U && state.dimension % 8U == 0U) {
+        qwen35_gated_delta_prefill_f32_avx2_unchecked(
+            q, k, v, decays, beta, batch_size, state, output);
+        return;
+    }
+#endif
+
+    const std::size_t dimension = state.dimension;
+    const std::size_t matrix_size = dimension * dimension;
+    const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(state.heads, 1U, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> q_head(dimension), k_head(dimension), v_head(dimension);
+        std::vector<float> delta(dimension);
+        for (std::size_t head = begin; head < end; ++head) {
+            float* matrix = state.values.data() + head * matrix_size;
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                for (std::size_t feature = 0; feature < dimension; ++feature) {
+                    const std::size_t source = (head * dimension + feature) * batch_size + token;
+                    q_head[feature] = q[source];
+                    k_head[feature] = k[source];
+                    v_head[feature] = v[source];
+                }
+                const float decay = decays[head * batch_size + token];
+                const float beta_value = beta[head * batch_size + token];
+
+                for (std::size_t column = 0; column < dimension; ++column) {
+                    const float* state_column = matrix + column * dimension;
+                    float predicted = 0.0F;
+                    for (std::size_t row = 0; row < dimension; ++row) {
+                        const float decayed = state_column[row] * decay;
+                        predicted += decayed * k_head[row];
+                    }
+                    delta[column] = (v_head[column] - predicted) * beta_value;
+                }
+
+                for (std::size_t column = 0; column < dimension; ++column) {
+                    float* state_column = matrix + column * dimension;
+                    float value = 0.0F;
+                    for (std::size_t row = 0; row < dimension; ++row) {
+                        const float decayed = state_column[row] * decay;
+                        const float updated = decayed + k_head[row] * delta[column];
+                        state_column[row] = updated;
+                        value += updated * q_head[row];
+                    }
+                    output[(head * dimension + column) * batch_size + token] =
+                        value * output_scale;
+                }
+            }
+        }
+    });
 }
 
 Qwen35ConvState::Qwen35ConvState(std::size_t channel_count, std::size_t kernel)

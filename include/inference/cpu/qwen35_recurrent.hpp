@@ -32,6 +32,19 @@ void qwen35_gated_delta_step_f32(
     Qwen35GatedDeltaState& state,
     std::span<float> output);
 
+ // Process a complete feature-major prompt batch. Tokens remain sequential
+ // within each head, while independent recurrent heads execute in parallel.
+ // q/k/v/output are [head * dimension + feature, token]; gate/beta are [head, token].
+ void qwen35_gated_delta_prefill_f32(
+     std::span<const float> q,
+     std::span<const float> k,
+     std::span<const float> v,
+     std::span<const float> gate,
+     std::span<const float> beta,
+     std::size_t batch_size,
+     Qwen35GatedDeltaState& state,
+     std::span<float> output);
+
 struct Qwen35ConvState {
     std::size_t channels{0};
     std::size_t kernel_size{0};

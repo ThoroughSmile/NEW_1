@@ -381,19 +381,24 @@ void qwen35_recurrent_block_prefill_f32(
         throw GGUFError("Qwen3.5 recurrent prefill state weights have incompatible dimensions.");
     }
 
-    std::vector<float> qkv(qkv_size), z(gate_size), convolved(qkv_size);
-    std::vector<float> beta_alpha(beta_alpha_size);
+    const std::size_t head_vector_size = heads * head_dimension;
+    const std::size_t batch_vector_size = head_vector_size * batch_size;
+    std::vector<float> qkv(qkv_size), convolved(qkv_size);
     std::vector<float> q(qkv_size / 3), k(qkv_size / 3), v(qkv_size / 3);
-    std::vector<float> beta(heads), gate(heads), recurrent_output(q.size());
+    std::vector<float> q_all(batch_vector_size), k_all(batch_vector_size);
+    std::vector<float> v_all(batch_vector_size), recurrent_output_all(batch_vector_size);
+    std::vector<float> beta_all(heads * batch_size), gate_all(heads * batch_size);
+    std::vector<float> beta_alpha(beta_alpha_size);
     std::vector<float> normalized_head(head_dimension), gated_head(head_dimension);
+    std::vector<float> q_head(head_dimension), z_head(head_dimension);
     std::vector<float> gated_all(gate_size * batch_size);
 
+    // Depthwise convolution is causal and remains token ordered. After it
+    // produces all Q/K/V vectors, each head owns an independent recurrent
+    // matrix and can consume its complete prompt on one persistent worker.
     for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t feature = 0; feature < qkv_size; ++feature) {
             qkv[feature] = qkv_all[feature * batch_size + token];
-        }
-        for (std::size_t feature = 0; feature < gate_size; ++feature) {
-            z[feature] = z_all[feature * batch_size + token];
         }
         for (std::size_t feature = 0; feature < beta_alpha_size; ++feature) {
             beta_alpha[feature] = beta_alpha_all[feature * batch_size + token];
@@ -417,20 +422,35 @@ void qwen35_recurrent_block_prefill_f32(
                 std::span<const float>(k).subspan(offset, head_dimension),
                 1.0e-6F,
                 std::span<float>(k).subspan(offset, head_dimension));
-            beta[head] = 1.0F / (1.0F + std::exp(-beta_alpha[head]));
-            gate[head] = qwen35_ssm_decay_gate_f32(
+            const auto beta_index = head * batch_size + token;
+            beta_all[beta_index] =
+                1.0F / (1.0F + std::exp(-beta_alpha[head]));
+            gate_all[beta_index] = qwen35_ssm_decay_gate_f32(
                 beta_alpha[heads + head], dt_bias[head], a[head]);
+            for (std::size_t i = 0; i < head_dimension; ++i) {
+                const auto feature = offset + i;
+                q_all[feature * batch_size + token] = q[feature];
+                k_all[feature * batch_size + token] = k[feature];
+                v_all[feature * batch_size + token] = v[feature];
+            }
         }
+    }
 
-        qwen35_gated_delta_step_f32(
-            q, k, v, gate, beta, state.delta, recurrent_output);
+    qwen35_gated_delta_prefill_f32(
+        q_all, k_all, v_all, gate_all, beta_all,
+        batch_size, state.delta, recurrent_output_all);
 
+    // Recurrent state is finished. The remaining per-head normalization and
+    // gate application are independent pointwise work over token/head pairs.
+    for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t head = 0; head < heads; ++head) {
             const auto offset = head * head_dimension;
-            const auto recurrent_head = std::span<const float>(recurrent_output)
-                .subspan(offset, head_dimension);
-            rms_norm_f32(recurrent_head, recurrent_norm, 1.0e-6F, normalized_head);
-            const auto z_head = std::span<const float>(z).subspan(offset, head_dimension);
+            for (std::size_t i = 0; i < head_dimension; ++i) {
+                const auto feature = offset + i;
+                q_head[i] = recurrent_output_all[feature * batch_size + token];
+                z_head[i] = z_all[feature * batch_size + token];
+            }
+            rms_norm_f32(q_head, recurrent_norm, 1.0e-6F, normalized_head);
             silu_f32(z_head, gated_head);
             for (std::size_t i = 0; i < head_dimension; ++i) {
                 gated_all[(offset + i) * batch_size + token] =
