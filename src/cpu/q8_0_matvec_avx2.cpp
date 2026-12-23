@@ -309,45 +309,99 @@ void q8_rows_batched(
     std::size_t row_end) {
     constexpr std::size_t block_elements = 32U;
     constexpr std::size_t block_bytes = 34U;
+    constexpr std::size_t token_tile = 4U;
     const auto weight_row_bytes = *ggml_storage_size_bytes(8, columns);
     const auto blocks_per_token = columns / block_elements;
-    std::vector<std::array<float, 8>> dot_accumulators(batch_size);
 
     for (std::size_t row = row_begin; row < row_end; ++row) {
         const auto row_data = encoded.subspan(row * weight_row_bytes, weight_row_bytes);
-        for (auto& lanes : dot_accumulators) lanes.fill(0.0F);
 
-        // Read each compressed weight block once, then reuse it across all
-        // prompt tokens rather than decoding the same Q8_0 block per token.
-        for (std::size_t block = 0; block < blocks_per_token; ++block) {
-            const auto packed = row_data.subspan(block * block_bytes, block_bytes);
-            const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
-            const auto weight_values = packed.subspan(2U, 32U);
-            // One packed weight vector is reused for every token in this
-            // prompt tile. The previous path reloaded and widened it for
-            // every activation row.
-            const __m256i weight_vector = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(weight_values.data()));
-            for (std::size_t token = 0; token < batch_size; ++token) {
-                const auto& activation = activations[token * blocks_per_token + block];
-                if (activation.scale == 0.0F) continue;
-                const __m256i dot_lanes =
-                    q8_integer_dot_lanes_32(weight_vector, activation);
-                __m256 accumulated = _mm256_loadu_ps(dot_accumulators[token].data());
-                accumulated = _mm256_fmadd_ps(
-                    _mm256_set1_ps(weight_scale * activation.scale),
-                    _mm256_cvtepi32_ps(dot_lanes), accumulated);
-                _mm256_storeu_ps(dot_accumulators[token].data(), accumulated);
+        // Keep four independent token accumulators in registers while streaming
+        // the row's Q8_0 blocks. The former token-wide scratch array performed
+        // one 32-byte load and store per token for every K block; for long
+        // prompts that created gigabytes of avoidable accumulator traffic.
+        // Four tokens match the activation packer's transpose tile and fit
+        // comfortably in the AVX2 register file alongside the dot temporaries.
+        for (std::size_t token_start = 0; token_start < batch_size;
+             token_start += token_tile) {
+            const std::size_t actual_tokens =
+                std::min(token_tile, batch_size - token_start);
+            __m256 accumulated0 = _mm256_setzero_ps();
+            __m256 accumulated1 = _mm256_setzero_ps();
+            __m256 accumulated2 = _mm256_setzero_ps();
+            __m256 accumulated3 = _mm256_setzero_ps();
+
+            for (std::size_t block = 0; block < blocks_per_token; ++block) {
+                const auto packed = row_data.subspan(block * block_bytes, block_bytes);
+                const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
+                const auto weight_values = packed.subspan(2U, block_elements);
+                const __m256i weight_vector = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(weight_values.data()));
+                const std::size_t activation_base =
+                    token_start * blocks_per_token + block;
+
+                if (actual_tokens > 0U) {
+                    const auto& activation = activations[activation_base];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot_lanes =
+                            q8_integer_dot_lanes_32(weight_vector, activation);
+                        accumulated0 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot_lanes), accumulated0);
+                    }
+                }
+                if (actual_tokens > 1U) {
+                    const auto& activation =
+                        activations[activation_base + blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot_lanes =
+                            q8_integer_dot_lanes_32(weight_vector, activation);
+                        accumulated1 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot_lanes), accumulated1);
+                    }
+                }
+                if (actual_tokens > 2U) {
+                    const auto& activation =
+                        activations[activation_base + 2U * blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot_lanes =
+                            q8_integer_dot_lanes_32(weight_vector, activation);
+                        accumulated2 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot_lanes), accumulated2);
+                    }
+                }
+                if (actual_tokens > 3U) {
+                    const auto& activation =
+                        activations[activation_base + 3U * blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot_lanes =
+                            q8_integer_dot_lanes_32(weight_vector, activation);
+                        accumulated3 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot_lanes), accumulated3);
+                    }
+                }
             }
-        }
 
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            output[row * batch_size + token] =
-                horizontal_sum_8(_mm256_loadu_ps(dot_accumulators[token].data()));
+            output[row * batch_size + token_start] =
+                horizontal_sum_8(accumulated0);
+            if (actual_tokens > 1U) {
+                output[row * batch_size + token_start + 1U] =
+                    horizontal_sum_8(accumulated1);
+            }
+            if (actual_tokens > 2U) {
+                output[row * batch_size + token_start + 2U] =
+                    horizontal_sum_8(accumulated2);
+            }
+            if (actual_tokens > 3U) {
+                output[row * batch_size + token_start + 3U] =
+                    horizontal_sum_8(accumulated3);
+            }
         }
     }
 }
-
 } // namespace
 
 void ggml_q8_0_matvec_f32_avx2(
