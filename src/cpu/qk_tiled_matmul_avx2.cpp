@@ -1176,10 +1176,9 @@ void q4k_r4_matmul_prepared(
                                         * activation_scale;
                                 }
                             }
-                            minimum_correction[4] = minimum_correction[0];
-                            minimum_correction[5] = minimum_correction[1];
-                            minimum_correction[6] = minimum_correction[2];
-                            minimum_correction[7] = minimum_correction[3];
+                            // The final accumulator reduction adds low and high
+                            // YMM halves. Keep the complete scalar minimum correction
+                            // in the low half only so it is applied exactly once.
                             accum[token] = _mm256_add_ps(
                                 accum[token], _mm256_load_ps(minimum_correction));
                         }
