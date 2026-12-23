@@ -353,7 +353,10 @@ void Qwen35WeightStore::linear_concat(
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
         const auto tiled_started = std::chrono::steady_clock::now();
 #endif
-        ggml_q4_k_matmul_tiled_avx2(
+        // Compare the packed-row Q4_K batched kernel for long prompts. It
+        // reuses decoded Q4 groups across two eight-token tiles and avoids
+        // materializing the expanded 8-bit weight panels used by the tiled path.
+        ggml_q4_k_matmul_f32_avx2(
             tiled_cached->second, total_rows, input_features,
             input, batch_size, output);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
@@ -532,11 +535,12 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                // Retain the measured 2x8 paired-row tiled kernel for large
-                // Qwen prefill batches. The upstream 8x8 interleaved GEMM is
-                // kept as a tested alternate, but measured slower for Q4_K here.
+                // Long prompts use the packed-row batched Q4_K kernel, which
+                // keeps compressed weights packed and reuses each decoded group
+                // over sixteen tokens. The 2x8 tiled kernel remains available
+                // as a tested alternative through its public entry point.
                 if (batch_size >= 64U) {
-                    ggml_q4_k_matmul_tiled_avx2(
+                    ggml_q4_k_matmul_f32_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
                 }
