@@ -140,6 +140,39 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             "${REUSE_ARGS[@]}" 2>&1 | tee short_context_llama_cpp.log
+      - name: Benchmark narrow 8/16/32-repeat Qwen3.5 prompts against protected best and llama.cpp
+        if: contains(github.event.head_commit.message, '[narrow-batch]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for reps in 8 16 32; do
+            ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_\${reps}_best.log"
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_\${reps}_engine.log"
+            python - "$reps" <<'PY'
+          import pathlib, re, sys
+          reps = sys.argv[1]
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not report prompt token IDs")
+              return found[-1]
+          best = ids(f"narrow_{reps}_best.log")
+          engine = ids(f"narrow_{reps}_engine.log")
+          if best != engine:
+              raise SystemExit(f"Prompt token IDs differ for {reps} repeated words")
+          pathlib.Path(f"narrow_{reps}_token_ids.txt").write_text(engine + "\n", encoding="utf-8")
+          print(f"NARROW_{reps}_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+            python tools/benchmark_llama_cpp.py \
+              --model Qwen3.5-0.8B-Q4_K_M.gguf \
+              --work-dir llama-cpp-baseline \
+              --token-ids-file "narrow_\${reps}_token_ids.txt" \
+              --threads 4 \
+              --generation-tokens 32 \
+              --repetitions 5 \
+              --reuse-existing 2>&1 | tee "narrow_\${reps}_llama_cpp.log"
+          done
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
