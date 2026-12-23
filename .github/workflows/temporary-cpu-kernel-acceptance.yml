@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, perf/q6-actbias]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, perf/q6-actbias, research/q6-actbias-upstream]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
