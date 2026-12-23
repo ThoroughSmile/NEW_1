@@ -1098,7 +1098,7 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
 }
 
 void test_q4k_256_token_tiled_prefill_matches_dequantized_reference() {
-    constexpr std::size_t rows = 272U;
+    constexpr std::size_t rows = 273U;
     constexpr std::size_t columns = 256U;
     constexpr std::size_t batch_size = 257U;
     inference::GGUFLoadedModel model;
@@ -1147,7 +1147,7 @@ void test_q4k_256_token_tiled_prefill_matches_dequantized_reference() {
             }
             const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
             require(std::abs(output[row * batch_size + token] - expected) <= tolerance,
-                    "256-token tiled Q4_K prefill agrees with decoded reference");
+                    "257-token tiled Q4_K prefill agrees with decoded reference, including odd-row tail");
         }
     }
     require(weights.decoded_bytes() == 0U,
