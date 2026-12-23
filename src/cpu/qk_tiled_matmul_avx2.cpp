@@ -358,12 +358,6 @@ static void tiled_run_q4k_microtile_2x4_avx2(
 }
 
 
-inline std::int32_t tiled_reduce_i32x4_avx2(__m128i values) noexcept {
-    values = _mm_hadd_epi32(values, values);
-    values = _mm_hadd_epi32(values, values);
-    return _mm_cvtsi128_si32(values);
-}
-
 // Q4_K two-row/eight-token AVX2 kernel using paired-row weight storage.
 // Each aligned 256-bit load provides one 128-bit weight vector per output
 // row, eliminating repeated scalar-lane assembly in the inner subblock loop.
@@ -453,11 +447,19 @@ static void tiled_run_q4k_microtile_2x8_avx2(
                 }
             }
 
-            for (int token = 0; token < 8; ++token) {
-                dots0[token] = tiled_reduce_i32x4_avx2(
-                    _mm256_castsi256_si128(accum[token]));
-                dots1[token] = tiled_reduce_i32x4_avx2(
-                    _mm256_extracti128_si256(accum[token], 1));
+            // Reduce two token accumulators at once. Each 128-bit lane
+            // holds one output row, so two horizontal-add instructions
+            // produce both rows' two token sums in parallel.
+            for (int token = 0; token < 8; token += 2) {
+                const __m256i pair = _mm256_hadd_epi32(
+                    accum[token], accum[token + 1]);
+                const __m256i reduced = _mm256_hadd_epi32(pair, pair);
+                _mm_storel_epi64(
+                    reinterpret_cast<__m128i*>(dots0 + token),
+                    _mm256_castsi256_si128(reduced));
+                _mm_storel_epi64(
+                    reinterpret_cast<__m128i*>(dots1 + token),
+                    _mm256_extracti128_si256(reduced, 1));
             }
 
             const __m256 dot0 = _mm256_cvtepi32_ps(
