@@ -148,4 +148,17 @@ void ggml_q6_k_matmul_tiled_avx2(
     std::size_t batch_size,
     std::span<float> output);
 
+// Q4_K and Q6_K projections sharing one feature-major activation batch.
+// Q8_K activations are quantized once, then packed into each kernel's view.
+void ggml_q4_k_q6_k_matmul_concat_tiled_avx2(
+    std::span<const std::byte> q4_encoded,
+    std::size_t q4_rows,
+    std::span<const std::byte> q6_encoded,
+    std::size_t q6_rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> q4_output,
+    std::span<float> q6_output);
+
 } // namespace inference
