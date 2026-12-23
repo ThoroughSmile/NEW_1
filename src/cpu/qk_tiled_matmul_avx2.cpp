@@ -686,10 +686,11 @@ void transpose_feature_major_x4(
     }
 }
 
-std::vector<Q8KActivationBlock> quantize_feature_major(
+std::vector<tiled_tile_src1> quantize_feature_major(
     std::span<const float> input,
     std::size_t batch_size,
-    std::size_t columns) {
+    std::size_t columns,
+    bool bias_activations) {
     if (batch_size == 0U || columns == 0U || columns % 256U != 0U
         || batch_size > std::numeric_limits<std::size_t>::max() / columns
         || input.size() != columns * batch_size) {
@@ -697,20 +698,32 @@ std::vector<Q8KActivationBlock> quantize_feature_major(
     }
 
     const std::size_t blocks_per_token = columns / 256U;
-    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
-        throw std::invalid_argument("Tiled quantized activation count overflows size_t.");
+    const std::size_t token_tiles =
+        (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+        throw std::invalid_argument("Tiled activation panel count overflows size_t.");
     }
-    std::vector<Q8KActivationBlock> result(batch_size * blocks_per_token);
-    alignas(32) std::array<float, 1024> token_major_tile{};
 
-    // Quantize four adjacent tokens together. AVX2 loads each feature's
-    // contiguous token group and transposes an 8x4 microtile, avoiding the
-    // old one-float-per-feature strided gather for each token.
+    // Build the final microkernel-ready panels directly. The previous path
+    // first materialized every Q8_K block in a second full-size vector, then
+    // copied and transposed that data into these panels for each matrix.
+    std::vector<tiled_tile_src1> panels(token_tiles * blocks_per_token);
+    for (auto& panel : panels) {
+        std::memset(&panel, 0, sizeof(panel));
+    }
+
+    alignas(32) std::array<float, 1024> token_major_tile{};
+    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+
+    // Quantize four adjacent tokens together. The source is feature-major;
+    // transpose each 8x4 patch, quantize each row, and write directly to its
+    // final token-major activation panel.
     for (std::size_t token_start = 0; token_start < batch_size; token_start += 4U) {
         const std::size_t actual_tokens =
             std::min<std::size_t>(4U, batch_size - token_start);
-        for (std::size_t block = 0; block < blocks_per_token; ++block) {
-            const std::size_t feature_start = block * 256U;
+        for (std::size_t block_index = 0;
+             block_index < blocks_per_token; ++block_index) {
+            const std::size_t feature_start = block_index * 256U;
             if (actual_tokens == 4U) {
                 transpose_feature_major_x4(
                     input, batch_size, token_start, feature_start,
@@ -729,15 +742,53 @@ std::vector<Q8KActivationBlock> quantize_feature_major(
             }
 
             for (std::size_t token = 0; token < actual_tokens; ++token) {
-                result[(token_start + token) * blocks_per_token + block] =
-                    quantize_q8k_block(std::span<const float>(
+                const std::size_t global_token = token_start + token;
+                const std::size_t token_tile = global_token / TILED_TILE_ROWS;
+                const std::size_t local_token = global_token % TILED_TILE_ROWS;
+                auto& panel =
+                    panels[token_tile * blocks_per_token + block_index];
+                const Q8KActivationBlock block = quantize_q8k_block(
+                    std::span<const float>(
                         token_major_tile.data() + token * 256U, 256U));
+
+                panel.d[local_token] = block.scale;
+                std::uint8_t* destination =
+                    reinterpret_cast<std::uint8_t*>(
+                        panel.q + local_token * TILED_TILE_K);
+                if (bias_activations) {
+                    for (std::size_t i = 0; i < 256U; i += 32U) {
+                        const __m256i values = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(
+                                block.values.data() + i));
+                        _mm256_storeu_si256(
+                            reinterpret_cast<__m256i*>(destination + i),
+                            _mm256_xor_si256(values, activation_bias));
+                    }
+                } else {
+                    std::memcpy(destination, block.values.data(), 256U);
+                }
+
+                if (bias_activations) {
+                    // Q6_K consumes sixteen independent 16-value sums.
+                    for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+                        panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
+                            static_cast<std::int32_t>(block.sums[subblock]);
+                    }
+                } else {
+                    // Q4_K minima cover 32 weights, so combine each adjacent
+                    // pair of Q8_K 16-value sums while writing the final panel.
+                    for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                        panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
+                            static_cast<std::int32_t>(block.sums[subblock * 2U])
+                            + static_cast<std::int32_t>(
+                                block.sums[subblock * 2U + 1U]);
+                    }
+                }
             }
         }
     }
-    return result;
+    return panels;
 }
-
 void q4_scale_min(
     const std::uint8_t* packed,
     std::size_t index,
@@ -889,49 +940,6 @@ void unpack_q6k_panel(
     }
 }
 
-void pack_activation_panel(
-    tiled_tile_src1& tile,
-    const std::vector<Q8KActivationBlock>& activations,
-    std::size_t blocks_per_token,
-    std::size_t token_begin,
-    std::size_t tokens,
-    std::size_t block_index,
-    bool bias_activations) {
-    std::memset(&tile, 0, sizeof(tile));
-    for (std::size_t token = 0; token < tokens; ++token) {
-        const auto& block =
-            activations[(token_begin + token) * blocks_per_token + block_index];
-        tile.d[token] = block.scale;
-        const std::size_t q_offset = token * TILED_TILE_K;
-        for (std::size_t i = 0; i < TILED_TILE_K; ++i) {
-            if (bias_activations) {
-                const std::uint8_t biased = static_cast<std::uint8_t>(
-                    static_cast<int>(block.values[i]) + 128);
-                tile.q[q_offset + i] = std::bit_cast<std::int8_t>(biased);
-            } else {
-                tile.q[q_offset + i] = block.values[i];
-            }
-        }
-        if (bias_activations) {
-            // Q6_K consumes sixteen independent 16-value sums.
-            for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-                tile.bsums[subblock * TILED_TILE_ROWS + token] =
-                    static_cast<std::int32_t>(block.sums[subblock]);
-            }
-        } else {
-            // Q4_K minima cover 32 weights, so combine each adjacent pair
-            // of Q8_K 16-value sums once while packing the activation panel.
-            for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
-                const std::int32_t sum =
-                    static_cast<std::int32_t>(block.sums[subblock * 2U])
-                    + static_cast<std::int32_t>(block.sums[subblock * 2U + 1U]);
-                tile.bsums[subblock * TILED_TILE_ROWS + token] = sum;
-            }
-        }
-    }
-}
-
-
 template <bool Q6>
 void tiled_matmul_impl(
     std::span<const std::byte> encoded,
@@ -957,32 +965,16 @@ void tiled_matmul_impl(
 
     const std::size_t row_bytes = *ggml_storage_size_bytes(ggml_type, columns);
     const std::size_t blocks_per_token = columns / TILED_TILE_K;
-    const auto activations = quantize_feature_major(input, batch_size, columns);
-
     const std::size_t row_tiles =
         (rows + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
     const std::size_t token_tiles =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
-    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
-        throw std::invalid_argument("Tiled Q4_K/Q6_K activation panel count overflows size_t.");
-    }
 
-    // Activation panels are identical for every output-row tile. Pack them
-    // once, then share the read-only tiled representation across all workers.
-    // The previous task grid repacked each panel once per row tile.
-    std::vector<tiled_tile_src1> activation_panels(token_tiles * blocks_per_token);
-    for (std::size_t token_tile = 0; token_tile < token_tiles; ++token_tile) {
-        const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
-        const std::size_t actual_tokens =
-            std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
-        for (std::size_t block_index = 0;
-             block_index < blocks_per_token; ++block_index) {
-            pack_activation_panel(
-                activation_panels[token_tile * blocks_per_token + block_index],
-                activations, blocks_per_token,
-                token_begin, actual_tokens, block_index, Q6);
-        }
-    }
+    // Quantize directly into the final microkernel-ready panels, shared by
+    // every output-row tile. This removes the full Q8_K intermediate vector
+    // and its second copy/transpose pass.
+    auto activation_panels =
+        quantize_feature_major(input, batch_size, columns, Q6);
 
     // Assign work by output-row tile rather than by the row/token tile pair.
     // Each worker unpacks a weight panel once, then reuses it across every
