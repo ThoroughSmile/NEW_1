@@ -962,8 +962,6 @@ void q4k_repack_interleaved4_impl(
     }
 
     constexpr std::size_t source_block_bytes = 144U;
-    constexpr std::size_t blocks_per_row = TILED_TILE_K / TILED_TILE_K;
-    (void)blocks_per_row;
     const std::size_t k_blocks = columns / TILED_TILE_K;
     const auto* source = reinterpret_cast<const std::uint8_t*>(encoded.data());
     auto* destination = reinterpret_cast<q4k_interleaved4_block*>(repacked.data());
@@ -1099,8 +1097,8 @@ void q4k_r4_matmul_prepared(
                         const __m128i high_scales128 =
                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(weight.scales_h));
                         const __m256i high_scales = _mm256_insertf128_si256(
-                            _mm256_castsi128_si256(high_scales128),
-                            _mm_slli_epi16(high_scales128, 4), 1);
+                            _mm256_castsi128_si256(_mm_slli_epi16(high_scales128, 4)),
+                            high_scales128, 1);
                         packed_scales.vector = _mm256_or_si256(
                             _mm256_and_si256(low_scales, nibble_mask),
                             _mm256_and_si256(high_scales, _mm256_set1_epi8(0x30)));
@@ -1536,6 +1534,33 @@ void ggml_q4_k_matmul_tiled_avx2(
     std::size_t batch_size,
     std::span<float> output) {
     tiled_matmul_impl<false>(encoded, rows, columns, input, batch_size, output);
+}
+
+
+void ggml_q4_k_repack_rows_interleaved4_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked) {
+    q4k_repack_interleaved4_impl(encoded, rows, columns, repacked);
+}
+
+void ggml_q4_k_matmul_interleaved4_tiled_avx2(
+    std::span<const std::byte> interleaved,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (batch_size == 0U || columns == 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / columns
+        || input.size() != columns * batch_size) {
+        throw std::invalid_argument("Q4_K R4 activation dimensions are invalid.");
+    }
+    const auto activation_panels =
+        quantize_feature_major(input, batch_size, columns, false);
+    q4k_r4_matmul_prepared(
+        interleaved, rows, columns, batch_size, output, activation_panels);
 }
 
 void ggml_q6_k_matmul_tiled_avx2(
