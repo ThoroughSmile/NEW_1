@@ -1053,7 +1053,6 @@ void q4k_r4_matmul_prepared(
     const std::size_t grain = std::max<std::size_t>(
         1U, (row_groups + target_chunks - 1U) / target_chunks);
     const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
-    const __m256i ones16 = _mm256_set1_epi16(1);
 
     const auto run = [&](std::size_t begin, std::size_t end) {
         for (std::size_t group = begin; group < end; ++group) {
@@ -1106,8 +1105,12 @@ void q4k_r4_matmul_prepared(
                             _mm256_and_si256(high_scales, _mm256_set1_epi8(0x30)));
 
                         for (int subblock = 0; subblock < 8; ++subblock) {
-                            const __m256i scales_d = _mm256_cvtepi8_epi32(
-                                _mm_set1_epi32(static_cast<int>(packed_scales.value[subblock])));
+                            __m128i scale_words = _mm_set1_epi32(
+                                static_cast<int>(packed_scales.value[subblock]));
+                            scale_words = _mm_cvtepu8_epi16(
+                                _mm_unpacklo_epi8(scale_words, scale_words));
+                            const __m256i scales_d = _mm256_insertf128_si256(
+                                _mm256_castsi128_si256(scale_words), scale_words, 1);
                             const __m256i bits1 = _mm256_loadu_si256(
                                 reinterpret_cast<const __m256i*>(weight.qs + 64 * subblock));
                             const __m256i bits2 = _mm256_loadu_si256(
@@ -1136,11 +1139,10 @@ void q4k_r4_matmul_prepared(
                                         qx2, _mm256_shuffle_epi32(y, 0xaa)),
                                     _mm256_maddubs_epi16(
                                         qx3, _mm256_shuffle_epi32(y, 0xff)));
-                                const __m256i dot = _mm256_madd_epi16(
-                                    ones16, _mm256_add_epi16(sumi1, sumi2));
+                                const __m256i scaled_dot = _mm256_madd_epi16(
+                                    scales_d, _mm256_add_epi16(sumi1, sumi2));
                                 sum_q[token] = _mm256_add_epi32(
-                                    sum_q[token],
-                                    _mm256_mullo_epi32(scales_d, dot));
+                                    sum_q[token], scaled_dot);
                             }
                         }
 
