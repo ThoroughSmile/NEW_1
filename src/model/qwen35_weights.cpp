@@ -217,7 +217,7 @@ void Qwen35WeightStore::linear_concat(
     const std::size_t input_features = static_cast<std::size_t>(first->dimensions[0]);
     const std::size_t first_rows = static_cast<std::size_t>(first->dimensions[1]);
     const std::size_t second_rows = static_cast<std::size_t>(second->dimensions[1]);
-    const bool use_tiled_batch = batch_size >= 8U;
+    const bool use_tiled_batch = batch_size >= 64U;
     if (input_features == 0 || first_rows == 0 || second_rows == 0
         || input_features % 256U != 0U
         || (!use_tiled_batch && (first_rows % 8U != 0U || second_rows % 8U != 0U))
@@ -323,7 +323,7 @@ void Qwen35WeightStore::linear_concat(
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
 
-    if (batch_size >= 8U) {
+    if (batch_size >= 64U) {
         constexpr std::uint64_t max_tiled_pair_cache_bytes =
             2ULL * 1024ULL * 1024ULL * 1024ULL;
         auto tiled_cached = q4k_tiled_pair_cache_.find(key);
