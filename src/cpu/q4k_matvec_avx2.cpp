@@ -2083,6 +2083,301 @@ void q4k_rows_q8k_batched_token_tiles(
     }
 }
 
+
+void q4k_rows_q8k_batched_token_tiles_paired(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const Q4KActivationTile> activations,
+    std::size_t token_tiles,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    constexpr std::size_t block_elements = 256U;
+    constexpr std::size_t block_bytes = 144U;
+    const auto weight_row_bytes = *ggml_storage_size_bytes(12, columns);
+    const auto blocks_per_row = columns / block_elements;
+    if (token_tiles == 0U
+        || blocks_per_row > std::numeric_limits<std::size_t>::max() / token_tiles
+        || activations.size() != blocks_per_row * token_tiles
+        || batch_size > token_tiles * 8U
+        || row_begin > row_end || row_end > output.size() / batch_size) {
+        throw std::invalid_argument("Q4_K paired-row activation tile dimensions are invalid.");
+    }
+
+    // Process two output rows together. The same packed Q8 activation vector
+    // is multiplied by both rows' Q4 groups before it is discarded. Weight
+    // groups are decoded once per K block and reused over the complete token
+    // batch, preserving the packed-weight path while doubling activation reuse.
+    for (std::size_t row_base = row_begin; row_base < row_end; row_base += 2U) {
+        const std::size_t active_rows =
+            std::min<std::size_t>(2U, row_end - row_base);
+        const auto row0 = encoded.subspan(
+            row_base * weight_row_bytes, weight_row_bytes);
+        const auto row1 = active_rows == 2U
+            ? encoded.subspan((row_base + 1U) * weight_row_bytes, weight_row_bytes)
+            : std::span<const std::byte>{};
+
+        std::vector<std::array<float, 8>> dots0(token_tiles);
+        std::vector<std::array<float, 8>> minimums0(token_tiles);
+        std::vector<std::array<float, 8>> dots1(token_tiles);
+        std::vector<std::array<float, 8>> minimums1(token_tiles);
+        for (std::size_t tile = 0; tile < token_tiles; ++tile) {
+            dots0[tile].fill(0.0F);
+            minimums0[tile].fill(0.0F);
+            dots1[tile].fill(0.0F);
+            minimums1[tile].fill(0.0F);
+        }
+
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            const auto packed0 = row0.subspan(block_index * block_bytes, block_bytes);
+            const auto [d0, dmin0] = q4_half_pair_to_float(packed0);
+            const auto scales0 = packed0.subspan(4U, 12U);
+            const auto quants0 = packed0.subspan(16U, 128U);
+            std::array<__m256i, 8> decoded_groups0{};
+            std::array<int, 8> group_scales0{};
+            std::array<int, 8> group_minimums0{};
+            q4k_prepare_groups(
+                quants0, scales0, decoded_groups0, group_scales0, group_minimums0);
+
+            alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q4_bytes0{};
+            std::array<std::array<std::uint32_t, 8>, 8> q4_patterns0{};
+            for (std::size_t group = 0; group < 8U; ++group) {
+                _mm256_store_si256(
+                    reinterpret_cast<__m256i*>(q4_bytes0[group].data()),
+                    decoded_groups0[group]);
+                for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                    std::memcpy(
+                        &q4_patterns0[group][chunk],
+                        q4_bytes0[group].data() + chunk * 4U,
+                        sizeof(std::uint32_t));
+                }
+            }
+
+            float d1 = 0.0F;
+            float dmin1 = 0.0F;
+            std::array<int, 8> group_scales1{};
+            std::array<int, 8> group_minimums1{};
+            std::array<std::array<std::uint32_t, 8>, 8> q4_patterns1{};
+            if (active_rows == 2U) {
+                const auto packed1 = row1.subspan(
+                    block_index * block_bytes, block_bytes);
+                const auto half_pair1 = q4_half_pair_to_float(packed1);
+                d1 = half_pair1.first;
+                dmin1 = half_pair1.second;
+                std::array<__m256i, 8> decoded_groups1{};
+                q4k_prepare_groups(
+                    packed1.subspan(16U, 128U),
+                    packed1.subspan(4U, 12U),
+                    decoded_groups1, group_scales1, group_minimums1);
+                alignas(32) std::array<std::array<std::uint8_t, 32>, 8> q4_bytes1{};
+                for (std::size_t group = 0; group < 8U; ++group) {
+                    _mm256_store_si256(
+                        reinterpret_cast<__m256i*>(q4_bytes1[group].data()),
+                        decoded_groups1[group]);
+                    for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                        std::memcpy(
+                            &q4_patterns1[group][chunk],
+                            q4_bytes1[group].data() + chunk * 4U,
+                            sizeof(std::uint32_t));
+                    }
+                }
+            }
+
+            // Adjacent eight-token tiles are processed together. Each Q8
+            // vector load is shared across the two output rows; when a second
+            // tile exists, its activation vector is likewise shared.
+            for (std::size_t tile_index = 0; tile_index < token_tiles;
+                 tile_index += 2U) {
+                const auto& activation0 =
+                    activations[block_index * token_tiles + tile_index];
+                const bool has_second_tile = tile_index + 1U < token_tiles;
+                const Q4KActivationTile* activation1 = has_second_tile
+                    ? &activations[block_index * token_tiles + tile_index + 1U]
+                    : nullptr;
+
+                __m256i dot00 = _mm256_setzero_si256();
+                __m256i dot10 = _mm256_setzero_si256();
+                __m256i dot01 = _mm256_setzero_si256();
+                __m256i dot11 = _mm256_setzero_si256();
+                __m256i min00 = _mm256_setzero_si256();
+                __m256i min10 = _mm256_setzero_si256();
+                __m256i min01 = _mm256_setzero_si256();
+                __m256i min11 = _mm256_setzero_si256();
+
+                for (std::size_t group = 0; group < 8U; ++group) {
+                    const __m256i scale0 =
+                        _mm256_set1_epi16(static_cast<short>(group_scales0[group]));
+                    const __m256i minimum0 =
+                        _mm256_set1_epi16(static_cast<short>(group_minimums0[group]));
+                    const __m256i scale1 =
+                        _mm256_set1_epi16(static_cast<short>(group_scales1[group]));
+                    const __m256i minimum1 =
+                        _mm256_set1_epi16(static_cast<short>(group_minimums1[group]));
+
+                    for (std::size_t chunk = 0; chunk < 8U; ++chunk) {
+                        const auto activation_offset = (group * 8U + chunk) * 32U;
+                        const __m256i q8_values0 = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(
+                                activation0.values.data() + activation_offset));
+                        const __m256i weights00 = _mm256_set1_epi32(
+                            static_cast<int>(q4_patterns0[group][chunk]));
+                        const __m256i products00 =
+                            _mm256_maddubs_epi16(weights00, q8_values0);
+                        dot00 = _mm256_add_epi32(
+                            dot00, _mm256_madd_epi16(products00, scale0));
+
+                        if (active_rows == 2U) {
+                            const __m256i weights10 = _mm256_set1_epi32(
+                                static_cast<int>(q4_patterns1[group][chunk]));
+                            const __m256i products10 =
+                                _mm256_maddubs_epi16(weights10, q8_values0);
+                            dot10 = _mm256_add_epi32(
+                                dot10, _mm256_madd_epi16(products10, scale1));
+                        }
+
+                        if (has_second_tile) {
+                            const __m256i q8_values1 = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(
+                                    activation1->values.data() + activation_offset));
+                            const __m256i products01 =
+                                _mm256_maddubs_epi16(weights00, q8_values1);
+                            dot01 = _mm256_add_epi32(
+                                dot01, _mm256_madd_epi16(products01, scale0));
+                            if (active_rows == 2U) {
+                                const __m256i weights11 = _mm256_set1_epi32(
+                                    static_cast<int>(q4_patterns1[group][chunk]));
+                                const __m256i products11 =
+                                    _mm256_maddubs_epi16(weights11, q8_values1);
+                                dot11 = _mm256_add_epi32(
+                                    dot11, _mm256_madd_epi16(products11, scale1));
+                            }
+                        }
+                    }
+
+                    const __m256i sums0 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(
+                            activation0.paired_sums.data() + group * 16U));
+                    min00 = _mm256_add_epi32(
+                        min00, _mm256_madd_epi16(minimum0, sums0));
+                    if (active_rows == 2U) {
+                        min10 = _mm256_add_epi32(
+                            min10, _mm256_madd_epi16(minimum1, sums0));
+                    }
+                    if (has_second_tile) {
+                        const __m256i sums1 = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(
+                                activation1->paired_sums.data() + group * 16U));
+                        min01 = _mm256_add_epi32(
+                            min01, _mm256_madd_epi16(minimum0, sums1));
+                        if (active_rows == 2U) {
+                            min11 = _mm256_add_epi32(
+                                min11, _mm256_madd_epi16(minimum1, sums1));
+                        }
+                    }
+                }
+
+                const __m256 activation_scales0 =
+                    _mm256_loadu_ps(activation0.scales.data());
+                const __m256 dot_scale00 =
+                    _mm256_mul_ps(activation_scales0, _mm256_set1_ps(d0));
+                const __m256 min_scale00 =
+                    _mm256_mul_ps(activation_scales0, _mm256_set1_ps(dmin0));
+                __m256 acc00 = _mm256_loadu_ps(dots0[tile_index].data());
+                acc00 = _mm256_fmadd_ps(
+                    dot_scale00, _mm256_cvtepi32_ps(dot00), acc00);
+                _mm256_storeu_ps(dots0[tile_index].data(), acc00);
+                __m256 macc00 = _mm256_loadu_ps(minimums0[tile_index].data());
+                macc00 = _mm256_fmadd_ps(
+                    min_scale00, _mm256_cvtepi32_ps(min00), macc00);
+                _mm256_storeu_ps(minimums0[tile_index].data(), macc00);
+
+                if (active_rows == 2U) {
+                    const __m256 dot_scale10 =
+                        _mm256_mul_ps(activation_scales0, _mm256_set1_ps(d1));
+                    const __m256 min_scale10 =
+                        _mm256_mul_ps(activation_scales0, _mm256_set1_ps(dmin1));
+                    __m256 acc10 = _mm256_loadu_ps(dots1[tile_index].data());
+                    acc10 = _mm256_fmadd_ps(
+                        dot_scale10, _mm256_cvtepi32_ps(dot10), acc10);
+                    _mm256_storeu_ps(dots1[tile_index].data(), acc10);
+                    __m256 macc10 = _mm256_loadu_ps(minimums1[tile_index].data());
+                    macc10 = _mm256_fmadd_ps(
+                        min_scale10, _mm256_cvtepi32_ps(min10), macc10);
+                    _mm256_storeu_ps(minimums1[tile_index].data(), macc10);
+                }
+
+                if (has_second_tile) {
+                    const __m256 activation_scales1 =
+                        _mm256_loadu_ps(activation1->scales.data());
+                    const __m256 dot_scale01 =
+                        _mm256_mul_ps(activation_scales1, _mm256_set1_ps(d0));
+                    const __m256 min_scale01 =
+                        _mm256_mul_ps(activation_scales1, _mm256_set1_ps(dmin0));
+                    __m256 acc01 = _mm256_loadu_ps(dots0[tile_index + 1U].data());
+                    acc01 = _mm256_fmadd_ps(
+                        dot_scale01, _mm256_cvtepi32_ps(dot01), acc01);
+                    _mm256_storeu_ps(dots0[tile_index + 1U].data(), acc01);
+                    __m256 macc01 =
+                        _mm256_loadu_ps(minimums0[tile_index + 1U].data());
+                    macc01 = _mm256_fmadd_ps(
+                        min_scale01, _mm256_cvtepi32_ps(min01), macc01);
+                    _mm256_storeu_ps(
+                        minimums0[tile_index + 1U].data(), macc01);
+
+                    if (active_rows == 2U) {
+                        const __m256 dot_scale11 =
+                            _mm256_mul_ps(activation_scales1, _mm256_set1_ps(d1));
+                        const __m256 min_scale11 =
+                            _mm256_mul_ps(activation_scales1, _mm256_set1_ps(dmin1));
+                        __m256 acc11 =
+                            _mm256_loadu_ps(dots1[tile_index + 1U].data());
+                        acc11 = _mm256_fmadd_ps(
+                            dot_scale11, _mm256_cvtepi32_ps(dot11), acc11);
+                        _mm256_storeu_ps(
+                            dots1[tile_index + 1U].data(), acc11);
+                        __m256 macc11 =
+                            _mm256_loadu_ps(minimums1[tile_index + 1U].data());
+                        macc11 = _mm256_fmadd_ps(
+                            min_scale11, _mm256_cvtepi32_ps(min11), macc11);
+                        _mm256_storeu_ps(
+                            minimums1[tile_index + 1U].data(), macc11);
+                    }
+                }
+            }
+        }
+
+        for (std::size_t tile = 0; tile < token_tiles; ++tile) {
+            alignas(32) float result0[8];
+            _mm256_store_ps(
+                result0,
+                _mm256_sub_ps(
+                    _mm256_loadu_ps(dots0[tile].data()),
+                    _mm256_loadu_ps(minimums0[tile].data())));
+            for (std::size_t lane = 0; lane < 8U; ++lane) {
+                const std::size_t token = tile * 8U + lane;
+                if (token < batch_size) {
+                    output[row_base * batch_size + token] = result0[lane];
+                }
+            }
+            if (active_rows == 2U) {
+                alignas(32) float result1[8];
+                _mm256_store_ps(
+                    result1,
+                    _mm256_sub_ps(
+                        _mm256_loadu_ps(dots1[tile].data()),
+                        _mm256_loadu_ps(minimums1[tile].data())));
+                for (std::size_t lane = 0; lane < 8U; ++lane) {
+                    const std::size_t token = tile * 8U + lane;
+                    if (token < batch_size) {
+                        output[(row_base + 1U) * batch_size + token] = result1[lane];
+                    }
+                }
+            }
+        }
+    }
+}
+
 void q4k_rows_q8k_single(
     std::span<const std::byte> encoded,
     std::size_t columns,
@@ -2367,6 +2662,22 @@ void ggml_q4_k_matmul_f32_avx2(
         const std::size_t token_tiles = (batch_size + 7U) / 8U;
         auto tiled_activations = q4k_make_activation_tiles(
             activations, batch_size, blocks_per_row);
+        if (batch_size >= 64U) {
+            if (operations >= 750'000U && rows >= available_threads * 2U) {
+                const auto grain = std::max<std::size_t>(
+                    8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+                pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+                    q4k_rows_q8k_batched_token_tiles_paired(
+                        encoded, columns, tiled_activations, token_tiles, batch_size,
+                        output, begin, end);
+                });
+                return;
+            }
+            q4k_rows_q8k_batched_token_tiles_paired(
+                encoded, columns, tiled_activations, token_tiles, batch_size,
+                output, 0U, rows);
+            return;
+        }
         if (operations >= 750'000U && rows >= available_threads * 2U) {
             const auto grain = std::max<std::size_t>(
                 8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
