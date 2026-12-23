@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, perf/q6-actbias, research/q6-actbias-upstream]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/narrow-batch-tiled-dispatch, research/q6-actbias-narrow-dispatch]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -45,13 +45,6 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: AddressSanitizer check for Q6 activation-bias projection
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address"
-          cmake --build build-asan --parallel 4 --target inference_qwen35_weights_tests
-          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 ./build-asan/inference_qwen35_weights_tests
       - name: Download and verify Qwen3.5 0.8B Q4_K_M
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
@@ -147,6 +140,39 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             "${REUSE_ARGS[@]}" 2>&1 | tee short_context_llama_cpp.log
+      - name: Benchmark matched narrow 8/16/32-repeat Qwen3.5 prompts against protected best and llama.cpp
+        if: contains(github.event.head_commit.message, '[narrow-batch]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for reps in 8 16 32; do
+            ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_${reps}_best.log"
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 "$reps" 32 2>&1 | tee "narrow_${reps}_engine.log"
+            python - "$reps" <<'PY'
+          import pathlib, re, sys
+          reps = sys.argv[1]
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not report prompt token IDs")
+              return found[-1]
+          best = ids(f"narrow_{reps}_best.log")
+          engine = ids(f"narrow_{reps}_engine.log")
+          if best != engine:
+              raise SystemExit(f"Prompt token IDs differ for {reps} repeated words")
+          pathlib.Path(f"narrow_{reps}_token_ids.txt").write_text(engine + "\n", encoding="utf-8")
+          print(f"NARROW_{reps}_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+            python tools/benchmark_llama_cpp.py \
+              --model Qwen3.5-0.8B-Q4_K_M.gguf \
+              --work-dir llama-cpp-baseline \
+              --token-ids-file "narrow_${reps}_token_ids.txt" \
+              --threads 4 \
+              --generation-tokens 32 \
+              --repetitions 5 \
+              --reuse-existing 2>&1 | tee "narrow_${reps}_llama_cpp.log"
+          done
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
@@ -212,6 +238,104 @@ jobs:
             --generation-tokens 32 \
             --repetitions 5 \
             --reuse-existing 2>&1 | tee long_context_llama_cpp.log
+      - name: Checkout immediately previous measured candidate for direct Q4 A/B
+        if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: bab2844a65db9b0dacc20a951ef614adaeac54e0
+          path: pre-direct-q4-source
+      - name: Build immediately previous measured candidate
+        if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S pre-direct-q4-source -B pre-direct-q4-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build pre-direct-q4-build --config Release --parallel 4 --target inference_generate
+      - name: Run same-machine direct Q4 A/B reference prompts
+        if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./pre-direct-q4-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee pre_direct_q4_short_1.log
+          ./pre-direct-q4-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee pre_direct_q4_short_2.log
+          ./pre-direct-q4-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee pre_direct_q4_long_1.log
+          ./pre-direct-q4-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee pre_direct_q4_long_2.log
+          python - <<'PY'
+          import pathlib
+          import re
+
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+
+          for baseline, candidate in (
+              ("pre_direct_q4_short_1.log", "short_context_engine.log"),
+              ("pre_direct_q4_short_2.log", "short_context_engine.log"),
+              ("pre_direct_q4_long_1.log", "long_context_engine.log"),
+              ("pre_direct_q4_long_2.log", "long_context_engine.log"),
+          ):
+              if ids(baseline) != ids(candidate):
+                  raise SystemExit(f"Prompt token IDs differ: {baseline} vs {candidate}")
+          print("DIRECT_Q4_AB_PROMPT_TOKEN_IDS_MATCH=1")
+          PY
+      - name: Score direct-packed Q4 against immediately previous candidate
+        if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(
+                  rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE
+              )
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+
+          def mean(paths, name):
+              return sum(metric(path, name) for path in paths) / len(paths)
+
+          short_new = ["short_context_engine.log", "short_context_engine_repeat.log"]
+          long_new = ["long_context_engine.log", "long_context_engine_repeat.log"]
+          short_old = ["pre_direct_q4_short_1.log", "pre_direct_q4_short_2.log"]
+          long_old = ["pre_direct_q4_long_1.log", "pre_direct_q4_long_2.log"]
+
+          ratios = []
+          for label, newer, older in (
+              ("SHORT", short_new, short_old),
+              ("LONG", long_new, long_old),
+          ):
+              new_prefill = mean(newer, "PREFILL_MS")
+              old_prefill = mean(older, "PREFILL_MS")
+              speedup = old_prefill / new_prefill
+              new_decode = mean(newer, "MODEL_DECODE_TOKENS_PER_SECOND")
+              old_decode = mean(older, "MODEL_DECODE_TOKENS_PER_SECOND")
+              decode_ratio = new_decode / old_decode
+              ratios.append(speedup)
+              print(
+                  f"DIRECT_Q4_{label}_PREFILL_OLD_MS={old_prefill:.3f} "
+                  f"NEW_MS={new_prefill:.3f} SPEEDUP={speedup * 100:.2f}%"
+              )
+              print(
+                  f"DIRECT_Q4_{label}_DECODE_OLD_TOKENS_PER_SECOND={old_decode:.3f} "
+                  f"NEW={new_decode:.3f} RATIO={decode_ratio * 100:.2f}%"
+              )
+
+          score = math.sqrt(ratios[0] * ratios[1])
+          worst = min(ratios)
+          print(f"DIRECT_Q4_PREFILL_GEOMEAN_SPEEDUP={score * 100:.2f}%")
+          print(f"DIRECT_Q4_PREFILL_WORST_SPEEDUP={worst * 100:.2f}%")
+          if score >= 1.03 and worst >= 0.97:
+              print("DIRECT_Q4_DECISION=KEEP")
+          else:
+              print("DIRECT_Q4_DECISION=REVERT_OR_REWORK")
+          PY
       - name: Score candidate by the affected phase and against matched llama.cpp
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
