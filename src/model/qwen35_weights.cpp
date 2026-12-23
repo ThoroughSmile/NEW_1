@@ -302,14 +302,16 @@ void Qwen35WeightStore::linear_concat(
             0, std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now() - started).count()));
     {
+        const std::string first_profile_name(first_weight_name);
+        const std::string second_profile_name(second_weight_name);
         std::lock_guard lock(kernel_profile_mutex_);
         const auto first_share = elapsed / 2U;
-        auto& first_profile = kernel_profile_[first_weight_name];
+        auto& first_profile = kernel_profile_[first_profile_name];
         first_profile.ggml_type = first->ggml_type;
         ++first_profile.calls;
         first_profile.elapsed_nanoseconds += first_share;
         first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
-        auto& second_profile = kernel_profile_[second_weight_name];
+        auto& second_profile = kernel_profile_[second_profile_name];
         second_profile.ggml_type = second->ggml_type;
         ++second_profile.calls;
         second_profile.elapsed_nanoseconds += elapsed - first_share;
