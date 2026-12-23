@@ -110,6 +110,7 @@ jobs:
           set -euo pipefail
           ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_engine_repeat.log
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee short_context_best_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -119,7 +120,7 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("short_context_engine.log")
-          if ids("short_context_best.log") != expected or ids("short_context_engine_repeat.log") != expected:
+          if ids("short_context_best.log") != expected or ids("short_context_engine_repeat.log") != expected or ids("short_context_best_repeat.log") != expected:
               raise SystemExit("Short-prompt token IDs differ across revisions")
           print("SHORT_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -211,6 +212,7 @@ jobs:
           set -euo pipefail
           ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best.log
           ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_engine_repeat.log
+          ./previous-best-build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee long_context_best_repeat.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -220,7 +222,7 @@ jobs:
                   raise SystemExit(f"{path} did not emit prompt token IDs")
               return found[-1]
           expected = ids("long_context_engine.log")
-          if ids("long_context_best.log") != expected or ids("long_context_engine_repeat.log") != expected:
+          if ids("long_context_best.log") != expected or ids("long_context_engine_repeat.log") != expected or ids("long_context_best_repeat.log") != expected:
               raise SystemExit("Long-prompt token IDs differ across revisions")
           print("LONG_PROMPT_TOKEN_IDS_MATCH=1")
           PY
@@ -373,22 +375,25 @@ jobs:
           decode_ratios = []
           llama_ratios = []
           for context in ("short_context", "long_context"):
-              reference = f"{context}_best.log"
-              first = f"{context}_engine.log"
-              repeat = f"{context}_engine_repeat.log"
+              references = [
+                  f"{context}_best.log",
+                  f"{context}_best_repeat.log",
+              ]
+              candidates = [
+                  f"{context}_engine.log",
+                  f"{context}_engine_repeat.log",
+              ]
               llama_log = f"{context}_llama_cpp.log"
 
-              candidate_prefill = (
-                  metric(first, "PREFILL_MS") + metric(repeat, "PREFILL_MS")
-              ) / 2.0
-              candidate_decode = (
-                  metric(first, "MODEL_DECODE_TOKENS_PER_SECOND")
-                  + metric(repeat, "MODEL_DECODE_TOKENS_PER_SECOND")
-              ) / 2.0
-              prefill_ratio = metric(reference, "PREFILL_MS") / candidate_prefill
-              decode_ratio = candidate_decode / metric(
-                  reference, "MODEL_DECODE_TOKENS_PER_SECOND"
-              )
+              def mean(paths, name):
+                  return sum(metric(path, name) for path in paths) / len(paths)
+
+              candidate_prefill = mean(candidates, "PREFILL_MS")
+              candidate_decode = mean(candidates, "MODEL_DECODE_TOKENS_PER_SECOND")
+              reference_prefill = mean(references, "PREFILL_MS")
+              reference_decode = mean(references, "MODEL_DECODE_TOKENS_PER_SECOND")
+              prefill_ratio = reference_prefill / candidate_prefill
+              decode_ratio = candidate_decode / reference_decode
               prefill_ratios.append(prefill_ratio)
               decode_ratios.append(decode_ratio)
               print(
