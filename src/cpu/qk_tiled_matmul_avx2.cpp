@@ -416,15 +416,11 @@ static void tiled_run_q4k_microtile_2x8_avx2(
                     _mm256_set1_epi32(mins0[subblock]);
                 const __m256i minimum_scale1 =
                     _mm256_set1_epi32(mins1[subblock]);
-                const __m256i sums_lo = _mm256_load_si256(
+                // Q4_K activation packing precombines the two Q8_K
+                // sixteen-value sums for this thirty-two-weight subblock.
+                const __m256i sums = _mm256_load_si256(
                     reinterpret_cast<const __m256i*>(
-                        src1.bsums
-                            + (subblock * 2) * TILED_TILE_ROWS + token_begin));
-                const __m256i sums_hi = _mm256_load_si256(
-                    reinterpret_cast<const __m256i*>(
-                        src1.bsums
-                            + (subblock * 2 + 1) * TILED_TILE_ROWS + token_begin));
-                const __m256i sums = _mm256_add_epi32(sums_lo, sums_hi);
+                        src1.bsums + subblock * TILED_TILE_ROWS + token_begin));
                 min_accum0 = _mm256_add_epi32(
                     min_accum0, _mm256_mullo_epi32(sums, minimum_scale0));
                 min_accum1 = _mm256_add_epi32(
@@ -885,9 +881,21 @@ void pack_activation_panel(
                 tile.q[q_offset + i] = block.values[i];
             }
         }
-        for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-            tile.bsums[subblock * TILED_TILE_ROWS + token] =
-                static_cast<std::int32_t>(block.sums[subblock]);
+        if (bias_activations) {
+            // Q6_K consumes sixteen independent 16-value sums.
+            for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+                tile.bsums[subblock * TILED_TILE_ROWS + token] =
+                    static_cast<std::int32_t>(block.sums[subblock]);
+            }
+        } else {
+            // Q4_K minima cover 32 weights, so combine each adjacent pair
+            // of Q8_K 16-value sums once while packing the activation panel.
+            for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                const std::int32_t sum =
+                    static_cast<std::int32_t>(block.sums[subblock * 2U])
+                    + static_cast<std::int32_t>(block.sums[subblock * 2U + 1U]);
+                tile.bsums[subblock * TILED_TILE_ROWS + token] = sum;
+            }
         }
     }
 }
