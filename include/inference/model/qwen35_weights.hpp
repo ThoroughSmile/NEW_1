@@ -52,7 +52,7 @@ public:
         std::span<float> output);
 
     // Concatenate two projections of the same activation batch. Q4_K pairs
-    // share one activation pack and one row-parallel GEMM dispatch.
+    // use one tiled GEMM; mixed Q4_K/Q6_K pairs share one Q8_K activation pack.
     // output stores [first projection rows, then second projection rows].
     void linear_concat(
         std::string_view first_weight_name,
