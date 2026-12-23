@@ -30,23 +30,23 @@ namespace {
 #define TILED_MICRO 16
 
 struct tiled_tile_src0 {
-    alignas(64) std::uint8_t q[TILED_TILE_ROWS * TILED_TILE_K]{};
-    float d[TILED_TILE_ROWS]{};
-    float dmin[TILED_TILE_ROWS]{};
-    std::int32_t scales[TILED_TILE_ROWS * 16]{};
-    std::int32_t mins[TILED_TILE_ROWS * 16]{};
+    alignas(64) std::uint8_t q[TILED_TILE_ROWS * TILED_TILE_K];
+    float d[TILED_TILE_ROWS];
+    float dmin[TILED_TILE_ROWS];
+    std::int32_t scales[TILED_TILE_ROWS * 16];
+    std::int32_t mins[TILED_TILE_ROWS * 16];
 };
 
 struct tiled_tile_src1 {
-    alignas(64) std::int8_t q[TILED_TILE_ROWS * TILED_TILE_K]{};
-    alignas(64) std::int32_t bsums[(TILED_TILE_K / 16) * TILED_TILE_ROWS]{};
-    alignas(64) float d[TILED_TILE_ROWS]{};
+    alignas(64) std::int8_t q[TILED_TILE_ROWS * TILED_TILE_K];
+    alignas(64) std::int32_t bsums[(TILED_TILE_K / 16) * TILED_TILE_ROWS];
+    alignas(64) float d[TILED_TILE_ROWS];
 };
 
 struct tiled_workspace {
     tiled_tile_src0 src0;
     tiled_tile_src1 src1;
-    alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS]{};
+    alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
 };
 static_assert(sizeof(tiled_workspace) <= 512U * 1024U);
 
@@ -504,9 +504,9 @@ void tiled_matmul_impl(
             const std::size_t row_begin = row_tile * TILED_TILE_ROWS;
             const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
             const std::size_t actual_rows =
-                std::min(TILED_TILE_ROWS, rows - row_begin);
+                std::min<std::size_t>(TILED_TILE_ROWS, rows - row_begin);
             const std::size_t actual_tokens =
-                std::min(TILED_TILE_ROWS, batch_size - token_begin);
+                std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
             const int padded_rows = static_cast<int>(
                 (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
             const int padded_tokens = static_cast<int>(
