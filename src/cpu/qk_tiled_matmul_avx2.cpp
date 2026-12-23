@@ -514,8 +514,6 @@ static void tiled_run_q6k_microtile_2x8_avx2(
     int buf_stride) {
     alignas(32) std::int32_t dots0[8];
     alignas(32) std::int32_t dots1[8];
-    const __m256i weight_bias = _mm256_set1_epi8(32);
-    const __m128i activation_bias = _mm_set1_epi8(static_cast<char>(0x80));
 
     for (int row_offset = 0; row_offset < TILED_MICRO; row_offset += 2) {
         const int row0 = i0 + row_offset;
@@ -541,11 +539,9 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                 const __m128i weight1 = _mm_load_si128(
                     reinterpret_cast<const __m128i*>(weights1 + weight_offset));
                 const __m256i paired_weights = _mm256_set_m128i(weight1, weight0);
-                // Q6_K codes are stored as unsigned [0,63]. Center the
-                // weights once per subblock; bias each signed Q8 activation
-                // to unsigned in-register before the unsigned*signed dot.
-                const __m256i centered_weights =
-                    _mm256_sub_epi8(paired_weights, weight_bias);
+                // Q6_K weights are centered during panel unpack. Activations
+                // are already +128 biased in the shared Q8_K panel.
+                const __m256i centered_weights = paired_weights;
                 const __m256i packed_scales = _mm256_set_m128i(
                     _mm_set1_epi16(static_cast<std::int16_t>(scales1[subblock])),
                     _mm_set1_epi16(static_cast<std::int16_t>(scales0[subblock])));
@@ -556,10 +552,8 @@ static void tiled_run_q6k_microtile_2x8_avx2(
                             + weight_offset;
                     const __m128i activation_values = _mm_load_si128(
                         reinterpret_cast<const __m128i*>(activation));
-                    const __m128i unsigned_activation =
-                        _mm_xor_si128(activation_values, activation_bias);
                     const __m256i duplicated_activation =
-                        _mm256_broadcastsi128_si256(unsigned_activation);
+                        _mm256_broadcastsi128_si256(activation_values);
                     const __m256i partial = _mm256_madd_epi16(
                         packed_scales,
                         _mm256_maddubs_epi16(
@@ -875,6 +869,22 @@ std::vector<tiled_tile_src1> quantize_feature_major(
     }
     return panels;
 }
+
+void bias_q8_activation_panels(std::vector<tiled_tile_src1>& panels) noexcept {
+    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    constexpr std::size_t panel_bytes = TILED_TILE_ROWS * TILED_TILE_K;
+    for (auto& panel : panels) {
+        auto* values = reinterpret_cast<std::uint8_t*>(panel.q);
+        for (std::size_t offset = 0; offset < panel_bytes; offset += 32U) {
+            const __m256i packed = _mm256_load_si256(
+                reinterpret_cast<const __m256i*>(values + offset));
+            _mm256_store_si256(
+                reinterpret_cast<__m256i*>(values + offset),
+                _mm256_xor_si256(packed, activation_bias));
+        }
+    }
+}
+
 void q4_scale_min(
     const std::uint8_t* packed,
     std::size_t index,
@@ -1077,6 +1087,17 @@ void unpack_q6k_panel(
             bias_correction += 128 * scale * centered_sum;
         }
         row_corrections[0] = bias_correction;
+
+        // Keep Q6_K weights centered in the reusable panel. This moves the
+        // per-subblock -32 adjustment out of every token microkernel.
+        const __m256i q6_weight_bias = _mm256_set1_epi8(32);
+        for (std::size_t offset = 0; offset < TILED_TILE_K; offset += 32U) {
+            const __m256i packed = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(q + offset));
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(q + offset),
+                _mm256_sub_epi8(packed, q6_weight_bias));
+        }
     }
 }
 
@@ -1220,7 +1241,7 @@ void tiled_matmul_impl(
         throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
     }
     auto activation_panels =
-        quantize_feature_major(input, batch_size, columns, false);
+        quantize_feature_major(input, batch_size, columns, Q6);
     tiled_matmul_prepared_impl<Q6>(
         encoded, rows, columns, batch_size, output, activation_panels);
 }
@@ -1245,15 +1266,15 @@ void tiled_matmul_q4k_q6k_concat_impl(
         throw std::invalid_argument("Mixed Q4_K/Q6_K concatenated projection dimensions are invalid.");
     }
 
-    // Both kernels can consume the exact same signed Q8_K activation panel.
-    // Q4_K uses unsigned nibble weights directly. Q6_K uses its AVX2 sign-trick
-    // path (absolute weight bytes + activation sign) instead of +128-biased
-    // activations, so there is no second panel allocation or full-panel XOR pass.
-    const auto activation_panels =
+    // Both kernels share one activation panel: Q4_K consumes signed Q8_K
+    // codes, then the same panel is biased once for Q6_K. This avoids a second
+    // quantization/allocation and removes the per-token XOR from the Q6 hot loop.
+    auto activation_panels =
         quantize_feature_major(input, batch_size, columns, false);
 
     tiled_matmul_prepared_impl<false>(
         q4_encoded, q4_rows, columns, batch_size, q4_output, activation_panels);
+    bias_q8_activation_panels(activation_panels);
     tiled_matmul_prepared_impl<true>(
         q6_encoded, q6_rows, columns, batch_size, q6_output, activation_panels);
 }
