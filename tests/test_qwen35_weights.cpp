@@ -1060,7 +1060,7 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
 
     constexpr std::size_t rows = 128U;
     constexpr std::size_t columns = 512U;
-    constexpr std::size_t batch_size = 20U;
+    constexpr std::size_t batch_size = 260U;
     std::vector<std::byte> encoded;
     for (std::size_t row = 0; row < rows; ++row) {
         for (std::size_t block = 0; block < columns / 256U; ++block) {
@@ -1093,7 +1093,7 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
     for (std::size_t i = 0; i < actual.size(); ++i) {
         const float tolerance = 2.0e-3F + std::abs(reference[i]) * 3.0e-4F;
         require(std::abs(actual[i] - reference[i]) <= tolerance,
-                "Q4_K upstream interleaved GEMM matches existing batched projection");
+                "Q4_K upstream 8x8 interleaved GEMM matches long-batch reference projection");
     }
 }
 
