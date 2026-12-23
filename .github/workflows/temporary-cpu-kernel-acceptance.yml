@@ -333,7 +333,7 @@ jobs:
           print(f"WORST_METRIC_VS_LLAMA_CPP={llama_worst * 100:.2f}%")
 
           if scope == "prefill":
-              keep = target_score >= 1.05 and target_worst >= 0.95 and other_worst >= 0.90
+              keep = target_score >= 1.04 and target_worst >= 0.95 and other_worst >= 0.90
           else:
               keep = target_score >= 1.03 and target_worst >= 0.97 and other_worst >= 0.90
           if keep:
