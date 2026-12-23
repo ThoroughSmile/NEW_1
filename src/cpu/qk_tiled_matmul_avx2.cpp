@@ -456,10 +456,14 @@ inline std::int32_t q6k_sum_centered_16_avx2(
     const __m256i widened = _mm256_cvtepi8_epi16(centered);
     const __m256i pairs = _mm256_madd_epi16(
         widened, _mm256_set1_epi16(1));
-    __m256i total = _mm256_hadd_epi32(pairs, pairs);
-    total = _mm256_hadd_epi32(total, total);
-    const __m128i lower = _mm256_castsi256_si128(total);
-    return _mm_cvtsi128_si32(lower);
+    // Reduce both 128-bit halves; horizontal-add within each half alone
+    // would silently omit the upper eight values of the Q6_K subblock.
+    const __m128i lower = _mm256_castsi256_si128(pairs);
+    const __m128i upper = _mm256_extracti128_si256(pairs, 1);
+    __m128i total = _mm_add_epi32(lower, upper);
+    total = _mm_hadd_epi32(total, total);
+    total = _mm_hadd_epi32(total, total);
+    return _mm_cvtsi128_si32(total);
 }
 
 void unpack_q4k_panel(
