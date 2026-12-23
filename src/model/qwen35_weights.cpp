@@ -282,7 +282,28 @@ void Qwen35WeightStore::linear_concat(
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
         const auto mixed_started = std::chrono::steady_clock::now();
 #endif
-        if (first->ggml_type == 12U) {
+        if (batch_size >= 512U) {
+            // Large-prompt experiment: route the Q4 half through the existing
+            // packed-row two-tile kernel, while retaining the accepted
+            // prebiased-panel Q6 tiled kernel. These are independent projections
+            // over the same normalized input; each prepares its own activation
+            // layout so their hot paths remain specialized.
+            if (first->ggml_type == 12U) {
+                ggml_q4_k_matmul_f32_avx2(
+                    first_payload, first_rows,
+                    input_features, input, batch_size, first_output);
+                ggml_q6_k_matmul_tiled_avx2(
+                    second_payload, second_rows,
+                    input_features, input, batch_size, second_output);
+            } else {
+                ggml_q6_k_matmul_tiled_avx2(
+                    first_payload, first_rows,
+                    input_features, input, batch_size, first_output);
+                ggml_q4_k_matmul_f32_avx2(
+                    second_payload, second_rows,
+                    input_features, input, batch_size, second_output);
+            }
+        } else if (first->ggml_type == 12U) {
             ggml_q4_k_q6_k_matmul_concat_tiled_avx2(
                 first_payload, first_rows,
                 second_payload, second_rows,
@@ -353,9 +374,15 @@ void Qwen35WeightStore::linear_concat(
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
         const auto tiled_started = std::chrono::steady_clock::now();
 #endif
-        ggml_q4_k_matmul_tiled_avx2(
-            tiled_cached->second, total_rows, input_features,
-            input, batch_size, output);
+        if (batch_size >= 512U) {
+            ggml_q4_k_matmul_f32_avx2(
+                tiled_cached->second, total_rows, input_features,
+                input, batch_size, output);
+        } else {
+            ggml_q4_k_matmul_tiled_avx2(
+                tiled_cached->second, total_rows, input_features,
+                input, batch_size, output);
+        }
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
         const auto tiled_elapsed = static_cast<std::uint64_t>(
             std::max<std::int64_t>(
@@ -535,9 +562,15 @@ void Qwen35WeightStore::linear(
                 // Long prefill batches retain the faster measured 2x8 paired-row
                 // tiled Q4_K path. The packed-row batched kernel remains available
                 // for smaller batches, where it avoids the expanded weight panel.
+                if (batch_size >= 512U) {
+                    // Large-prompt experiment: compare the existing packed-row
+                    // Q4 kernel, which reuses each decoded Q4 group across two
+                    // eight-token tiles, against the paired-row tiled path.
+                    ggml_q4_k_matmul_f32_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                    return;
+                }
                 if (batch_size >= 64U) {
-                    // Retain the measured 2x8 paired-row tiled kernel for long
-                    // prefill batches; the packed-row route was slower end to end.
                     ggml_q4_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
