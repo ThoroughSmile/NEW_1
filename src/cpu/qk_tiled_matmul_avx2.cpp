@@ -1220,7 +1220,7 @@ void tiled_matmul_impl(
         throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
     }
     auto activation_panels =
-        quantize_feature_major(input, batch_size, columns, false);
+        quantize_feature_major(input, batch_size, columns, Q6);
     tiled_matmul_prepared_impl<Q6>(
         encoded, rows, columns, batch_size, output, activation_panels);
 }
@@ -1249,11 +1249,30 @@ void tiled_matmul_q4k_q6k_concat_impl(
     // Q4_K uses unsigned nibble weights directly. Q6_K uses its AVX2 sign-trick
     // path (absolute weight bytes + activation sign) instead of +128-biased
     // activations, so there is no second panel allocation or full-panel XOR pass.
-    const auto activation_panels =
+    auto activation_panels =
         quantize_feature_major(input, batch_size, columns, false);
 
     tiled_matmul_prepared_impl<false>(
         q4_encoded, q4_rows, columns, batch_size, q4_output, activation_panels);
+
+    // Q4_K consumes signed Q8_K activation bytes. Q6_K's act-bias microkernel
+    // consumes the same quantized values shifted into unsigned-byte space.
+    // Convert the shared panel in place only after Q4 has finished, avoiding
+    // a second full activation quantization or a second panel allocation.
+    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    for (auto& panel : activation_panels) {
+        for (std::size_t token = 0; token < TILED_TILE_ROWS; ++token) {
+            auto* values = reinterpret_cast<std::uint8_t*>(
+                panel.q + token * TILED_TILE_K);
+            for (std::size_t offset = 0; offset < TILED_TILE_K; offset += 32U) {
+                const __m256i signed_values = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(values + offset));
+                _mm256_store_si256(
+                    reinterpret_cast<__m256i*>(values + offset),
+                    _mm256_xor_si256(signed_values, activation_bias));
+            }
+        }
+    }
     tiled_matmul_prepared_impl<true>(
         q6_encoded, q6_rows, columns, batch_size, q6_output, activation_panels);
 }
