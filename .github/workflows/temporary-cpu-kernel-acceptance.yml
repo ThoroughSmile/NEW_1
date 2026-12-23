@@ -94,7 +94,7 @@ jobs:
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
-          cmake -S previous-best-source -B q6-reference-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake -S q6-reference-source -B q6-reference-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
           cmake --build q6-reference-build --config Release --parallel 4 --target inference_generate
       - name: Benchmark protected best and repeat candidate on short context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
