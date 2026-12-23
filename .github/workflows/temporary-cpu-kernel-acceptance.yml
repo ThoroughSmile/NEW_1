@@ -82,14 +82,14 @@ jobs:
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
         with:
-          ref: 67328c53b006b53a3b0af47fa670feea52f2ef29
+          ref: 9f7edc04051986842e9e83f4c9b2d92e08e57744
           path: previous-best-source
       - name: Restore protected-best CMake build cache
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: previous-best-build
-          key: cpu-inference-protected-best-${{ runner.os }}-67328c53b006b53a3b0af47fa670feea52f2ef29-avx2-v1
+          key: cpu-inference-protected-best-${{ runner.os }}-9f7edc04051986842e9e83f4c9b2d92e08e57744-avx2-v1
       - name: Build protected-best reference snapshot
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
