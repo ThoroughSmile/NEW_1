@@ -6,6 +6,8 @@
 // activation packing, and task scheduling are engine-specific.
 //
 // Each decoded 256-weight block is reused across up to 256 prompt tokens.
+// The four-row Q4_K R4 packing and AVX2 dot-product layout are adapted from
+// ikawrakow/ik_llama.cpp (MIT; see THIRD_PARTY_LICENSES/ik_llama.cpp-MIT.txt).
 #include "inference/model/dequantize.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
