@@ -269,9 +269,12 @@ void Qwen35WeightStore::linear_concat(
             const auto second_payload = model_.tensor_payload(*second);
             if (first_payload.size() > std::numeric_limits<std::size_t>::max()
                     - second_payload.size()
-                || q4k_tiled_pair_cached_bytes_ > max_tiled_pair_cache_bytes
+                || q4k_interleaved8_cached_bytes_ > max_tiled_pair_cache_bytes
+                || q4k_tiled_pair_cached_bytes_
+                    > max_tiled_pair_cache_bytes - q4k_interleaved8_cached_bytes_
                 || first_payload.size() + second_payload.size()
-                    > max_tiled_pair_cache_bytes - q4k_tiled_pair_cached_bytes_) {
+                    > max_tiled_pair_cache_bytes - q4k_interleaved8_cached_bytes_
+                        - q4k_tiled_pair_cached_bytes_) {
                 fallback();
                 return;
             }
