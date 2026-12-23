@@ -212,6 +212,117 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
     return block;
 }
 
+
+QuantizedQ8KActivationBlock quantize_q8k_activation_block_avx2(
+    std::span<const float> source) {
+    constexpr std::size_t block_elements = 256U;
+    if (source.size() != block_elements) {
+        throw std::invalid_argument("Q5_K Q8_K activation block must contain 256 values.");
+    }
+
+    QuantizedQ8KActivationBlock block;
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
+    __m256 maximum_lanes = _mm256_setzero_ps();
+
+    for (std::size_t i = 0; i < block_elements; i += 8U) {
+        const __m256 values = _mm256_loadu_ps(source.data() + i);
+        const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
+        const __m256 finite = _mm256_cmp_ps(
+            absolute_values, finite_limit, _CMP_LE_OQ);
+        if (_mm256_movemask_ps(finite) != 0xff) {
+            throw std::invalid_argument(
+                "Q5_K activation contains a non-finite value.");
+        }
+        maximum_lanes = _mm256_max_ps(maximum_lanes, absolute_values);
+    }
+
+    alignas(32) float lane_maxima[8];
+    _mm256_store_ps(lane_maxima, maximum_lanes);
+    const float absolute_max = *std::max_element(
+        std::begin(lane_maxima), std::end(lane_maxima));
+    if (absolute_max == 0.0F) return block;
+
+    // Match the reference Q8_K signed-maximum tie break: choose the first
+    // source value whose absolute magnitude equals the block maximum.
+    float signed_max = 0.0F;
+    const __m256 target_max = _mm256_set1_ps(absolute_max);
+    for (std::size_t i = 0; i < block_elements; i += 8U) {
+        const __m256 values = _mm256_loadu_ps(source.data() + i);
+        const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
+        const __m256 matches = _mm256_cmp_ps(
+            absolute_values, target_max, _CMP_EQ_OQ);
+        const unsigned int mask = static_cast<unsigned int>(
+            _mm256_movemask_ps(matches));
+        if (mask != 0U) {
+            signed_max = source[i + std::countr_zero(mask)];
+            break;
+        }
+    }
+
+    const float inverse_scale = -127.0F / signed_max;
+    block.scale = 1.0F / inverse_scale;
+    const __m256 inverse_scale_lanes = _mm256_set1_ps(inverse_scale);
+    const __m256i minimum_quant = _mm256_set1_epi32(-127);
+    const __m256i maximum_quant = _mm256_set1_epi32(127);
+    const __m128i ones16 = _mm_set1_epi16(1);
+    const __m128i zero = _mm_setzero_si128();
+
+    // Quantize and pack sixteen signed Q8_K bytes per iteration. Calculate
+    // each 16-value block sum with integer pairwise reductions, matching
+    // the scalar reference quantizer exactly.
+    for (std::size_t i = 0; i < block_elements; i += 16U) {
+        __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(
+            _mm256_loadu_ps(source.data() + i), inverse_scale_lanes));
+        __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(
+            _mm256_loadu_ps(source.data() + i + 8U), inverse_scale_lanes));
+        q0 = _mm256_min_epi32(_mm256_max_epi32(q0, minimum_quant), maximum_quant);
+        q1 = _mm256_min_epi32(_mm256_max_epi32(q1, minimum_quant), maximum_quant);
+
+        const __m128i q16_0 = _mm_packs_epi32(
+            _mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+        const __m128i q16_1 = _mm_packs_epi32(
+            _mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+        const __m128i q8_0 = _mm_packs_epi16(q16_0, zero);
+        const __m128i q8_1 = _mm_packs_epi16(q16_1, zero);
+        _mm_storeu_si128(
+            reinterpret_cast<__m128i*>(block.values.data() + i),
+            _mm_unpacklo_epi64(q8_0, q8_1));
+
+        __m128i pair_sums = _mm_add_epi32(
+            _mm_madd_epi16(q16_0, ones16),
+            _mm_madd_epi16(q16_1, ones16));
+        pair_sums = _mm_hadd_epi32(pair_sums, pair_sums);
+        pair_sums = _mm_hadd_epi32(pair_sums, pair_sums);
+        block.sums[i / 16U] = static_cast<std::int16_t>(
+            _mm_cvtsi128_si32(pair_sums));
+    }
+    return block;
+}
+
+void transpose_feature_major_x4_q5k(
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::size_t token_start,
+    std::size_t feature_start,
+    float* token_major) noexcept {
+    for (std::size_t feature = 0; feature < 256U; feature += 4U) {
+        __m128 row0 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 0U) * batch_size + token_start);
+        __m128 row1 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 1U) * batch_size + token_start);
+        __m128 row2 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 2U) * batch_size + token_start);
+        __m128 row3 = _mm_loadu_ps(
+            input.data() + (feature_start + feature + 3U) * batch_size + token_start);
+        _MM_TRANSPOSE4_PS(row0, row1, row2, row3);
+        _mm_storeu_ps(token_major + 0U * 256U + feature, row0);
+        _mm_storeu_ps(token_major + 1U * 256U + feature, row1);
+        _mm_storeu_ps(token_major + 2U * 256U + feature, row2);
+        _mm_storeu_ps(token_major + 3U * 256U + feature, row3);
+    }
+}
+
 std::vector<QuantizedQ8KActivationBlock> quantize_q8k_activations(
     std::span<const float> input) {
     constexpr std::size_t block_elements = 256U;
@@ -556,18 +667,39 @@ void ggml_q5_k_matmul_f32_avx2(
         return;
     }
 
-    std::vector<float> activation_column(columns);
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < columns; ++feature) {
-            const float value = input[feature * batch_size + token];
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Q5_K batched input contains a non-finite activation.");
+    // Transpose four adjacent tokens directly from feature-major storage,
+    // then quantize each 256-value Q8_K block into its final batch slot. This
+    // removes the per-token full-vector gather and the intermediate block copy.
+    alignas(32) std::array<float, 4U * 256U> token_major_tile{};
+    for (std::size_t token_start = 0; token_start < batch_size; token_start += 4U) {
+        const std::size_t actual_tokens =
+            std::min<std::size_t>(4U, batch_size - token_start);
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const std::size_t feature_start = block * 256U;
+            if (actual_tokens == 4U) {
+                transpose_feature_major_x4_q5k(
+                    input, batch_size, token_start, feature_start,
+                    token_major_tile.data());
+            } else {
+                for (std::size_t token = 0; token < actual_tokens; ++token) {
+                    float* row = token_major_tile.data() + token * 256U;
+                    for (std::size_t feature = 0; feature < 256U; ++feature) {
+                        const float value =
+                            input[(feature_start + feature) * batch_size
+                                + token_start + token];
+                        row[feature] = value;
+                    }
+                }
             }
-            activation_column[feature] = value;
+
+            for (std::size_t token = 0; token < actual_tokens; ++token) {
+                const std::size_t global_token = token_start + token;
+                activations[global_token * blocks_per_row + block] =
+                    quantize_q8k_activation_block_avx2(
+                        std::span<const float>(
+                            token_major_tile.data() + token * 256U, 256U));
+            }
         }
-        const auto packed = quantize_q8k_activations(activation_column);
-        std::copy(packed.begin(), packed.end(),
-                  activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
     }
 
     auto& pool = CpuThreadPool::instance();
