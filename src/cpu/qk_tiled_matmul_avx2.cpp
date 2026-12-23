@@ -923,9 +923,10 @@ void unpack_q4k_panel(
     std::size_t row_begin,
     std::size_t rows,
     std::size_t block_index) {
-    // Every full 256-row panel is overwritten completely. For a partial
-    // final tile, clear only the padded rows up to the 16-row microkernel
-    // boundary; rows beyond that boundary are never read.
+    // Every full 256-row panel is overwritten completely. Avoid clearing
+    // its ~100 KB backing storage before rewriting it. For a partial final
+    // tile, clear only the padded rows up to the 16-row microkernel boundary;
+    // rows beyond that boundary are never read.
     const std::size_t padded_rows =
         (rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO;
     for (std::size_t row = rows; row < padded_rows; ++row) {
