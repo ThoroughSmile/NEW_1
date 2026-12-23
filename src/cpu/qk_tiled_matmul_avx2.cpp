@@ -5,7 +5,7 @@
 // (MIT; see THIRD_PARTY_LICENSES/llama.cpp-MIT.txt). Tile unpacking,
 // activation packing, and task scheduling are engine-specific.
 //
-// A 256x256 macrotile keeps one decoded weight window hot while 16x16 AVX2 microtiles accumulate prompt outputs.
+// A 256x256 macrotile streams one K=256 weight panel through 16x16 AVX2 microtiles.
 #include "inference/model/dequantize.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
