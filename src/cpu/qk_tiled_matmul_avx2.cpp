@@ -1,0 +1,591 @@
+// Large-batch Q4_K/Q6_K AVX2 tiled GEMM.
+//
+// The 16x16 microkernel and integer-dot schedule are adapted from
+// ggml-org/llama.cpp commit 5c9cd370bbf6c9fa4aaf4a73fd28c89df47d6098
+// (MIT; see THIRD_PARTY_LICENSES/llama.cpp-MIT.txt). Tile unpacking,
+// activation packing, and task scheduling are engine-specific.
+//
+// Each decoded 256-weight block is reused across up to 256 prompt tokens.
+#include "inference/model/dequantize.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace inference {
+namespace {
+
+#define TILED_TILE_K 256
+#define TILED_TILE_ROWS 256
+#define TILED_MICRO 16
+
+struct tiled_tile_src0 {
+    alignas(64) std::uint8_t q[TILED_TILE_ROWS * TILED_TILE_K]{};
+    float d[TILED_TILE_ROWS]{};
+    float dmin[TILED_TILE_ROWS]{};
+    std::int32_t scales[TILED_TILE_ROWS * 16]{};
+    std::int32_t mins[TILED_TILE_ROWS * 16]{};
+};
+
+struct tiled_tile_src1 {
+    alignas(64) std::int8_t q[TILED_TILE_ROWS * TILED_TILE_K]{};
+    alignas(64) std::int32_t bsums[(TILED_TILE_K / 16) * TILED_TILE_ROWS]{};
+    alignas(64) float d[TILED_TILE_ROWS]{};
+};
+
+struct tiled_workspace {
+    tiled_tile_src0 src0;
+    tiled_tile_src1 src1;
+    alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS]{};
+};
+static_assert(sizeof(tiled_workspace) <= 512U * 1024U);
+
+struct Q8KActivationBlock {
+    float scale{0.0F};
+    std::array<std::int8_t, 256> values{};
+    std::array<std::int16_t, 16> sums{};
+};
+
+template <int SUBBLK, bool HAS_MIN, int BIAS, int NK, bool ACTBIAS>
+static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                     int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+    constexpr int NB = TILED_TILE_K / SUBBLK;
+    constexpr int GROUP = 8; // Process 8 src1 columns concurrently (1 YMM vector)
+
+    static_assert(SUBBLK == 16 || SUBBLK == 32, "unsupported SUBBLK");
+
+    // num_k/slab: the narrow path holds num_k slabs at row stride num_k*256 (num_k=1, slab=0 = standard)
+    // NK: 1 = standard single-slab (offsets 0, strides compile-time); 0 = runtime
+    // (num_k/slab from the args). The narrow path is memory-bound, so one runtime
+    // version serves all of it.
+    const int nkr  = (NK > 0) ? NK : num_k;
+    const int seff = (NK > 0) ? 0 : slab;
+    const int qk_stride = nkr * TILED_TILE_K;
+    const int qk_off = seff * TILED_TILE_K;
+    const int nb_stride = NB * nkr;
+    const int nb_off = seff * NB;
+    const int bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
+    const int bs_off = seff * TILED_MICRO;
+
+    for (int i = 0; i < TILED_MICRO; i++) {
+        const int ar = i0 + i;
+        const int d_off = seff * TILED_MICRO + ar;
+        const float d0 = src0.d[d_off];
+        const float dmin0 = src0.dmin[d_off];
+        const uint8_t * q0 = &src0.q[ar * qk_stride + qk_off];
+        const int32_t * scales_row = &src0.scales[ar * nb_stride + nb_off];
+        const int32_t * mins_row = &src0.mins[ar * nb_stride + nb_off];
+
+        for (int g = 0; g < TILED_MICRO; g += GROUP) {
+            // Pre-calculate weight pointers for this column group
+            const int8_t * q1_ptr[GROUP];
+            for (int t = 0; t < GROUP; t++) {
+                q1_ptr[t] = &src1.q[(j0 + g + t) * qk_stride + qk_off];
+            }
+
+            __m256i s2   = _mm256_setzero_si256();
+
+            __m256i acc[GROUP];
+            for (int t = 0; t < GROUP; t++) {
+                acc[t] = _mm256_setzero_si256();
+            }
+
+            if constexpr (SUBBLK == 32) {
+                for (int s = 0; s < NB; s++) {
+                    // OPTIMIZATION 1: Use aligned loads (_mm256_load_si256)
+                    const __m256i q0_32 = _mm256_load_si256((const __m256i *) &q0[s * SUBBLK]);
+                    const __m256i scales16 = _mm256_set1_epi16(scales_row[s]);
+
+                    if constexpr (BIAS != 0) {
+                        const __m256i w = _mm256_sub_epi8(q0_32, _mm256_set1_epi8((int8_t) BIAS)); // debiased weight
+                        if constexpr (ACTBIAS) {
+                            // activation pre-biased (+128) by repack; q1b unsigned, w signed
+                                            for (int t = 0; t < GROUP; t++) {
+                                const __m256i q1b_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][s * SUBBLK]);
+                                acc[t] = _mm256_add_epi32(acc[t],
+                                    _mm256_madd_epi16(scales16, _mm256_maddubs_epi16(q1b_32, w)));
+                            }
+                        } else {
+                            // iq4_xs (Wmax > 64 overflows act-bias): sign trick, both operands <= 127
+                            const __m256i ax = _mm256_sign_epi8(w, w);
+                                            for (int t = 0; t < GROUP; t++) {
+                                const __m256i q1_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][s * SUBBLK]);
+                                acc[t] = _mm256_add_epi32(acc[t],
+                                    _mm256_madd_epi16(scales16, _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w))));
+                            }
+                        }
+                    } else {
+                                    for (int t = 0; t < GROUP; t++) {
+                            const __m256i q1_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][s * SUBBLK]);
+                            acc[t] = _mm256_add_epi32(acc[t],
+                                _mm256_madd_epi16(scales16, _mm256_maddubs_epi16(q0_32, q1_32)));
+                        }
+                    }
+
+                    if constexpr (HAS_MIN) {
+                        const __m256i bsums_v = _mm256_add_epi32(
+                            _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2) * bs_stride + j0 + g]),
+                            _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2 + 1) * bs_stride + j0 + g]));
+                        s2 = _mm256_add_epi32(s2, _mm256_mullo_epi32(bsums_v, _mm256_set1_epi32(mins_row[s])));
+                    }
+                }
+            } else { // SUBBLK == 16
+                for (int sp = 0; sp < NB; sp += 2) {
+                    const __m256i q0_32 = _mm256_load_si256((const __m256i *) &q0[sp * SUBBLK]);
+                    const __m256i scalesv = _mm256_set_m128i(_mm_set1_epi16(scales_row[sp + 1]), _mm_set1_epi16(scales_row[sp]));
+                    if constexpr (BIAS != 0) {
+                        const __m256i w = _mm256_sub_epi8(q0_32, _mm256_set1_epi8((int8_t) BIAS)); // debiased weight
+                        if constexpr (ACTBIAS) {
+                            // activation pre-biased (+128) by repack; q1b unsigned, w signed
+                                            for (int t = 0; t < GROUP; t++) {
+                                const __m256i q1b_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][sp * SUBBLK]);
+                                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(
+                                    scalesv, _mm256_maddubs_epi16(q1b_32, w)));
+                            }
+                        } else {
+                            // iq4_xs (Wmax > 64 overflows act-bias): sign trick, both operands <= 127
+                            const __m256i ax = _mm256_sign_epi8(w, w);
+                                            for (int t = 0; t < GROUP; t++) {
+                                const __m256i q1_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][sp * SUBBLK]);
+                                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(
+                                    scalesv, _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w))));
+                            }
+                        }
+                    } else {
+                                    for (int t = 0; t < GROUP; t++) {
+                            const __m256i q1_32 = _mm256_load_si256((const __m256i *) &q1_ptr[t][sp * SUBBLK]);
+                            acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(
+                                scalesv, _mm256_maddubs_epi16(q0_32, q1_32)));
+                        }
+                    }
+
+                    if constexpr (HAS_MIN) {
+                        const __m256i bsums0_v = _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + sp) * bs_stride + j0 + g]);
+                        const __m256i bsums1_v = _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + sp + 1) * bs_stride + j0 + g]);
+                        s2 = _mm256_add_epi32(s2, _mm256_add_epi32(
+                            _mm256_mullo_epi32(bsums0_v, _mm256_set1_epi32(mins_row[sp])),
+                            _mm256_mullo_epi32(bsums1_v, _mm256_set1_epi32(mins_row[sp + 1]))));
+                    }
+                }
+            }
+
+            // Reduce the eight accumulators to column sums in acc[0]..acc[7] order, with additions modulo 2^32.
+            const __m256i ab = _mm256_hadd_epi32(acc[0], acc[1]);
+            const __m256i cd = _mm256_hadd_epi32(acc[2], acc[3]);
+            const __m256i ef = _mm256_hadd_epi32(acc[4], acc[5]);
+            const __m256i gh = _mm256_hadd_epi32(acc[6], acc[7]);
+
+            // Each 128-bit half now holds four column sums over input lanes 0..3 or 4..7.
+            const __m256i abcd = _mm256_hadd_epi32(ab, cd);
+            const __m256i efgh = _mm256_hadd_epi32(ef, gh);
+            const __m256i lo = _mm256_permute2x128_si256(abcd, efgh, 0x20);
+            const __m256i hi = _mm256_permute2x128_si256(abcd, efgh, 0x31);
+            __m256i s1_vec = _mm256_add_epi32(lo, hi);
+
+            // OPTIMIZATION 2: Vectorized Epilogue with FMA3 gating
+            if constexpr (BIAS != 0 && ACTBIAS) {
+                // act-bias correction: raw = desired + 128*sum_s scales[s]*w_bsum[s]; corr precomputed in repack_src0
+                s1_vec = _mm256_sub_epi32(s1_vec, _mm256_set1_epi32(mins_row[0]));
+            }
+
+            const __m256 src1_d_vec = _mm256_load_ps(&src1.d[seff * TILED_MICRO + j0 + g]);
+            __m256 res_vec = _mm256_mul_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(s1_vec));
+
+            if constexpr (HAS_MIN) {
+#if defined(__FMA__)
+                // FMA3 implementation: res_vec = res_vec - (dmin0 * s2)
+                res_vec = _mm256_fnmadd_ps(_mm256_set1_ps(dmin0), _mm256_cvtepi32_ps(s2), res_vec);
+#else
+                // Non-FMA fallback
+                res_vec = _mm256_sub_ps(res_vec, _mm256_mul_ps(_mm256_set1_ps(dmin0), _mm256_cvtepi32_ps(s2)));
+#endif
+            }
+
+            float * buf_ptr = &buf[ar * buf_stride + j0 + g];
+            __m256 current_buf = _mm256_loadu_ps(buf_ptr);
+
+#if defined(__FMA__)
+            // FMA3 accumulation: current_buf + (res_vec * src1_d_vec)
+            __m256 updated_buf = _mm256_fmadd_ps(res_vec, src1_d_vec, current_buf);
+#else
+            __m256 updated_buf = _mm256_add_ps(current_buf, _mm256_mul_ps(res_vec, src1_d_vec));
+#endif
+
+            _mm256_storeu_ps(buf_ptr, updated_buf);
+        }
+    }
+}
+
+float half_to_float(std::uint16_t half) noexcept {
+    const __m128i packed = _mm_cvtsi32_si128(static_cast<int>(half));
+    return _mm_cvtss_f32(_mm_cvtph_ps(packed));
+}
+
+std::uint16_t read_u16(const std::byte* source) noexcept {
+    return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(source[0]))
+        | static_cast<std::uint16_t>(
+            static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(source[1])) << 8U);
+}
+
+Q8KActivationBlock quantize_q8k_block(std::span<const float> source) {
+    if (source.size() != 256U) {
+        throw std::invalid_argument("Q8_K activation blocks must contain 256 values.");
+    }
+
+    Q8KActivationBlock block;
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
+    __m256 maximum_lanes = _mm256_setzero_ps();
+
+    for (std::size_t i = 0; i < 256U; i += 8U) {
+        const __m256 values = _mm256_loadu_ps(source.data() + i);
+        const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
+        const __m256 finite = _mm256_cmp_ps(absolute_values, finite_limit, _CMP_LE_OQ);
+        if (_mm256_movemask_ps(finite) != 0xff) {
+            throw std::invalid_argument("Q8_K activation input contains a non-finite value.");
+        }
+        maximum_lanes = _mm256_max_ps(maximum_lanes, absolute_values);
+    }
+
+    alignas(32) float lane_maxima[8];
+    _mm256_store_ps(lane_maxima, maximum_lanes);
+    const float absolute_max = *std::max_element(
+        std::begin(lane_maxima), std::end(lane_maxima));
+    if (absolute_max == 0.0F) return block;
+
+    float signed_max = 0.0F;
+    for (const float value : source) {
+        if (std::abs(value) == absolute_max) {
+            signed_max = value;
+            break;
+        }
+    }
+    const float inverse_scale = -127.0F / signed_max;
+    block.scale = 1.0F / inverse_scale;
+
+    const __m256 inverse_scale_lanes = _mm256_set1_ps(inverse_scale);
+    const __m256i minimum_quant = _mm256_set1_epi32(-127);
+    const __m256i maximum_quant = _mm256_set1_epi32(127);
+    alignas(32) std::int32_t quantized[8];
+    for (std::size_t i = 0; i < 256U; i += 8U) {
+        const __m256 values = _mm256_loadu_ps(source.data() + i);
+        __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(values, inverse_scale_lanes));
+        q = _mm256_min_epi32(q, maximum_quant);
+        q = _mm256_max_epi32(q, minimum_quant);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(quantized), q);
+        for (std::size_t lane = 0; lane < 8U; ++lane) {
+            const int value = quantized[lane];
+            block.values[i + lane] = static_cast<std::int8_t>(value);
+            const std::size_t subblock = (i + lane) / 16U;
+            block.sums[subblock] = static_cast<std::int16_t>(
+                static_cast<int>(block.sums[subblock]) + value);
+        }
+    }
+    return block;
+}
+
+std::vector<Q8KActivationBlock> quantize_feature_major(
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::size_t columns) {
+    if (batch_size == 0U || columns == 0U || columns % 256U != 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / columns
+        || input.size() != columns * batch_size) {
+        throw std::invalid_argument("Tiled quantized activation dimensions are invalid.");
+    }
+
+    const std::size_t blocks_per_token = columns / 256U;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+        throw std::invalid_argument("Tiled quantized activation count overflows size_t.");
+    }
+    std::vector<Q8KActivationBlock> result(batch_size * blocks_per_token);
+    alignas(32) std::array<float, 256> column{};
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t block = 0; block < blocks_per_token; ++block) {
+            const std::size_t feature_start = block * 256U;
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                column[feature] =
+                    input[(feature_start + feature) * batch_size + token];
+            }
+            result[token * blocks_per_token + block] =
+                quantize_q8k_block(column);
+        }
+    }
+    return result;
+}
+
+void q4_scale_min(
+    const std::uint8_t* packed,
+    std::size_t index,
+    std::uint8_t& scale,
+    std::uint8_t& minimum) noexcept {
+    if (index < 4U) {
+        scale = static_cast<std::uint8_t>(packed[index] & 63U);
+        minimum = static_cast<std::uint8_t>(packed[index + 4U] & 63U);
+    } else {
+        scale = static_cast<std::uint8_t>(
+            (packed[index + 4U] & 0x0fU) | ((packed[index - 4U] >> 6U) << 4U));
+        minimum = static_cast<std::uint8_t>(
+            (packed[index + 4U] >> 4U) | ((packed[index] >> 6U) << 4U));
+    }
+}
+
+void unpack_q4k_panel(
+    tiled_tile_src0& tile,
+    std::span<const std::byte> encoded,
+    std::size_t row_bytes,
+    std::size_t row_begin,
+    std::size_t rows,
+    std::size_t block_index) {
+    std::memset(&tile, 0, sizeof(tile));
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::byte* packed = encoded.data()
+            + (row_begin + row) * row_bytes + block_index * 144U;
+        tile.d[row] = half_to_float(read_u16(packed));
+        tile.dmin[row] = half_to_float(read_u16(packed + 2U));
+        const auto* packed_scales =
+            reinterpret_cast<const std::uint8_t*>(packed + 4U);
+        for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+            std::uint8_t scale = 0;
+            std::uint8_t minimum = 0;
+            q4_scale_min(packed_scales, subblock, scale, minimum);
+            tile.scales[row * 8U + subblock] = static_cast<std::int32_t>(scale);
+            tile.mins[row * 8U + subblock] = static_cast<std::int32_t>(minimum);
+        }
+
+        const auto* quantized =
+            reinterpret_cast<const std::uint8_t*>(packed + 16U);
+        auto* q = tile.q + row * TILED_TILE_K;
+        for (std::size_t group = 0; group < 4U; ++group) {
+            const std::size_t source_offset = group * 32U;
+            const std::size_t destination_offset = group * 64U;
+            for (std::size_t i = 0; i < 32U; ++i) {
+                const std::uint8_t value = quantized[source_offset + i];
+                q[destination_offset + i] = value & 0x0fU;
+                q[destination_offset + 32U + i] = value >> 4U;
+            }
+        }
+    }
+}
+
+void unpack_q6k_panel(
+    tiled_tile_src0& tile,
+    std::span<const std::byte> encoded,
+    std::size_t row_bytes,
+    std::size_t row_begin,
+    std::size_t rows,
+    std::size_t block_index) {
+    std::memset(&tile, 0, sizeof(tile));
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::byte* packed = encoded.data()
+            + (row_begin + row) * row_bytes + block_index * 210U;
+        const auto* ql = reinterpret_cast<const std::uint8_t*>(packed);
+        const auto* qh = reinterpret_cast<const std::uint8_t*>(packed + 128U);
+        const auto* scales =
+            reinterpret_cast<const std::uint8_t*>(packed + 192U);
+        tile.d[row] = half_to_float(read_u16(packed + 208U));
+        auto* q = tile.q + row * TILED_TILE_K;
+
+        for (std::size_t half = 0; half < 2U; ++half) {
+            const std::size_t ql_offset = half * 64U;
+            const std::size_t qh_offset = half * 32U;
+            const std::size_t out = half * 128U;
+            for (std::size_t i = 0; i < 32U; ++i) {
+                const std::uint8_t high = qh[qh_offset + i];
+                const std::uint8_t low0 = ql[ql_offset + i];
+                const std::uint8_t low1 = ql[ql_offset + 32U + i];
+                q[out + i] = static_cast<std::uint8_t>(
+                    (low0 & 0x0fU) | ((high & 0x03U) << 4U));
+                q[out + 32U + i] = static_cast<std::uint8_t>(
+                    (low1 & 0x0fU) | ((high & 0x0cU) << 2U));
+                q[out + 64U + i] = static_cast<std::uint8_t>(
+                    (low0 >> 4U) | (high & 0x30U));
+                q[out + 96U + i] = static_cast<std::uint8_t>(
+                    (low1 >> 4U) | ((high & 0xc0U) >> 2U));
+            }
+        }
+
+        std::int64_t weighted_sum = 0;
+        for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+            const auto scale = std::bit_cast<std::int8_t>(scales[subblock]);
+            tile.scales[row * 16U + subblock] = static_cast<std::int32_t>(scale);
+            std::int32_t sum = 0;
+            for (std::size_t i = 0; i < 16U; ++i) {
+                sum += static_cast<std::int32_t>(q[subblock * 16U + i]) - 32;
+            }
+            weighted_sum += static_cast<std::int64_t>(sum) * scale;
+        }
+        tile.mins[row * 16U] = static_cast<std::int32_t>(weighted_sum * 128);
+    }
+}
+
+void pack_activation_panel(
+    tiled_tile_src1& tile,
+    const std::vector<Q8KActivationBlock>& activations,
+    std::size_t blocks_per_token,
+    std::size_t token_begin,
+    std::size_t tokens,
+    std::size_t block_index,
+    bool bias_activations) {
+    std::memset(&tile, 0, sizeof(tile));
+    for (std::size_t token = 0; token < tokens; ++token) {
+        const auto& block =
+            activations[(token_begin + token) * blocks_per_token + block_index];
+        tile.d[token] = block.scale;
+        const std::size_t q_offset = token * TILED_TILE_K;
+        for (std::size_t i = 0; i < TILED_TILE_K; ++i) {
+            if (bias_activations) {
+                const std::uint8_t biased = static_cast<std::uint8_t>(
+                    static_cast<int>(block.values[i]) + 128);
+                tile.q[q_offset + i] = std::bit_cast<std::int8_t>(biased);
+            } else {
+                tile.q[q_offset + i] = block.values[i];
+            }
+        }
+        for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+            tile.bsums[subblock * TILED_TILE_ROWS + token] =
+                static_cast<std::int32_t>(block.sums[subblock]);
+        }
+    }
+}
+
+
+template <bool Q6>
+void tiled_matmul_impl(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    const std::uint32_t ggml_type = Q6 ? 14U : 12U;
+    if (rows == 0U || columns == 0U || columns % TILED_TILE_K != 0U
+        || batch_size == 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
+    }
+    const auto expected = ggml_storage_size_bytes(ggml_type, rows * columns);
+    if (!expected || encoded.size() != *expected) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K weight payload size is invalid.");
+    }
+
+    const std::size_t row_bytes = *ggml_storage_size_bytes(ggml_type, columns);
+    const std::size_t blocks_per_token = columns / TILED_TILE_K;
+    const auto activations = quantize_feature_major(input, batch_size, columns);
+
+    const std::size_t row_tiles =
+        (rows + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+    const std::size_t token_tiles =
+        (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+    if (row_tiles > std::numeric_limits<std::size_t>::max() / token_tiles) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K task count overflows size_t.");
+    }
+    const std::size_t task_count = row_tiles * token_tiles;
+    auto& pool = CpuThreadPool::instance();
+    const auto run = [&](std::size_t begin, std::size_t end) {
+        auto workspace = std::make_unique<tiled_workspace>();
+        for (std::size_t task = begin; task < end; ++task) {
+            const std::size_t row_tile = task / token_tiles;
+            const std::size_t token_tile = task % token_tiles;
+            const std::size_t row_begin = row_tile * TILED_TILE_ROWS;
+            const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
+            const std::size_t actual_rows =
+                std::min(TILED_TILE_ROWS, rows - row_begin);
+            const std::size_t actual_tokens =
+                std::min(TILED_TILE_ROWS, batch_size - token_begin);
+            const int padded_rows = static_cast<int>(
+                (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
+            const int padded_tokens = static_cast<int>(
+                (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
+            std::fill_n(
+                workspace->acc, TILED_TILE_ROWS * TILED_TILE_ROWS, 0.0F);
+
+            for (std::size_t block_index = 0;
+                 block_index < blocks_per_token; ++block_index) {
+                if constexpr (Q6) {
+                    unpack_q6k_panel(
+                        workspace->src0, encoded, row_bytes,
+                        row_begin, actual_rows, block_index);
+                } else {
+                    unpack_q4k_panel(
+                        workspace->src0, encoded, row_bytes,
+                        row_begin, actual_rows, block_index);
+                }
+                pack_activation_panel(
+                    workspace->src1, activations, blocks_per_token,
+                    token_begin, actual_tokens, block_index, Q6);
+
+                for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
+                    for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
+                        if constexpr (Q6) {
+                            tiled_run_microtile_avx2<16, false, 32, 1, true>(
+                                workspace->src0, workspace->src1,
+                                i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
+                        } else {
+                            tiled_run_microtile_avx2<32, true, 0, 1, false>(
+                                workspace->src0, workspace->src1,
+                                i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
+                        }
+                    }
+                }
+            }
+
+            for (std::size_t row = 0; row < actual_rows; ++row) {
+                const float* tile_row =
+                    workspace->acc + row * TILED_TILE_ROWS;
+                float* output_row =
+                    output.data() + (row_begin + row) * batch_size + token_begin;
+                std::copy_n(tile_row, actual_tokens, output_row);
+            }
+        }
+    };
+
+    const std::size_t available_threads = pool.concurrency();
+    if (task_count >= available_threads * 2U) {
+        pool.parallel_for(task_count, 1U, run);
+    } else {
+        run(0U, task_count);
+    }
+}
+
+} // namespace
+
+void ggml_q4_k_matmul_tiled_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    tiled_matmul_impl<false>(encoded, rows, columns, input, batch_size, output);
+}
+
+void ggml_q6_k_matmul_tiled_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    tiled_matmul_impl<true>(encoded, rows, columns, input, batch_size, output);
+}
+
+} // namespace inference
+
+#undef TILED_MICRO
+#undef TILED_TILE_ROWS
+#undef TILED_TILE_K
