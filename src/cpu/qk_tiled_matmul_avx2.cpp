@@ -44,11 +44,8 @@ struct tiled_tile_src1 {
 };
 
 struct tiled_workspace {
-    tiled_tile_src0 src0;
-    tiled_tile_src1 src1;
     alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
 };
-static_assert(sizeof(tiled_workspace) <= 512U * 1024U);
 
 struct Q8KActivationBlock {
     float scale{0.0F};
@@ -491,74 +488,100 @@ void tiled_matmul_impl(
         (rows + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
     const std::size_t token_tiles =
         (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
-    if (row_tiles > std::numeric_limits<std::size_t>::max() / token_tiles) {
-        throw std::invalid_argument("Tiled Q4_K/Q6_K task count overflows size_t.");
+    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+        throw std::invalid_argument("Tiled Q4_K/Q6_K activation panel count overflows size_t.");
     }
-    const std::size_t task_count = row_tiles * token_tiles;
+
+    // Activation panels are identical for every output-row tile. Pack them
+    // once, then share the read-only tiled representation across all workers.
+    // The previous task grid repacked each panel once per row tile.
+    std::vector<tiled_tile_src1> activation_panels(token_tiles * blocks_per_token);
+    for (std::size_t token_tile = 0; token_tile < token_tiles; ++token_tile) {
+        const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
+        const std::size_t actual_tokens =
+            std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
+        for (std::size_t block_index = 0;
+             block_index < blocks_per_token; ++block_index) {
+            pack_activation_panel(
+                activation_panels[token_tile * blocks_per_token + block_index],
+                activations, blocks_per_token,
+                token_begin, actual_tokens, block_index, Q6);
+        }
+    }
+
+    // Assign work by output-row tile rather than by the row/token tile pair.
+    // Each worker unpacks a weight panel once, then reuses it across every
+    // token tile. This avoids repeating the expensive Q4_K/Q6_K weight decode
+    // for each 256-token slice of a long prompt.
     auto& pool = CpuThreadPool::instance();
     const auto run = [&](std::size_t begin, std::size_t end) {
         auto workspace = std::make_unique<tiled_workspace>();
-        for (std::size_t task = begin; task < end; ++task) {
-            const std::size_t row_tile = task / token_tiles;
-            const std::size_t token_tile = task % token_tiles;
+        std::vector<tiled_tile_src0> weight_panels(blocks_per_token);
+        for (std::size_t row_tile = begin; row_tile < end; ++row_tile) {
             const std::size_t row_begin = row_tile * TILED_TILE_ROWS;
-            const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
             const std::size_t actual_rows =
                 std::min<std::size_t>(TILED_TILE_ROWS, rows - row_begin);
-            const std::size_t actual_tokens =
-                std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
             const int padded_rows = static_cast<int>(
                 (actual_rows + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
-            const int padded_tokens = static_cast<int>(
-                (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
-            std::fill_n(
-                workspace->acc, TILED_TILE_ROWS * TILED_TILE_ROWS, 0.0F);
 
             for (std::size_t block_index = 0;
                  block_index < blocks_per_token; ++block_index) {
                 if constexpr (Q6) {
                     unpack_q6k_panel(
-                        workspace->src0, encoded, row_bytes,
+                        weight_panels[block_index], encoded, row_bytes,
                         row_begin, actual_rows, block_index);
                 } else {
                     unpack_q4k_panel(
-                        workspace->src0, encoded, row_bytes,
+                        weight_panels[block_index], encoded, row_bytes,
                         row_begin, actual_rows, block_index);
-                }
-                pack_activation_panel(
-                    workspace->src1, activations, blocks_per_token,
-                    token_begin, actual_tokens, block_index, Q6);
-
-                for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
-                    for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
-                        if constexpr (Q6) {
-                            tiled_run_microtile_avx2<16, false, 32, 1, true>(
-                                workspace->src0, workspace->src1,
-                                i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
-                        } else {
-                            tiled_run_microtile_avx2<32, true, 0, 1, false>(
-                                workspace->src0, workspace->src1,
-                                i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
-                        }
-                    }
                 }
             }
 
-            for (std::size_t row = 0; row < actual_rows; ++row) {
-                const float* tile_row =
-                    workspace->acc + row * TILED_TILE_ROWS;
-                float* output_row =
-                    output.data() + (row_begin + row) * batch_size + token_begin;
-                std::copy_n(tile_row, actual_tokens, output_row);
+            for (std::size_t token_tile = 0; token_tile < token_tiles; ++token_tile) {
+                const std::size_t token_begin = token_tile * TILED_TILE_ROWS;
+                const std::size_t actual_tokens =
+                    std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_begin);
+                const int padded_tokens = static_cast<int>(
+                    (actual_tokens + TILED_MICRO - 1U) / TILED_MICRO * TILED_MICRO);
+                std::fill_n(
+                    workspace->acc, TILED_TILE_ROWS * TILED_TILE_ROWS, 0.0F);
+
+                for (std::size_t block_index = 0;
+                     block_index < blocks_per_token; ++block_index) {
+                    const auto& weight_panel = weight_panels[block_index];
+                    const auto& activation_panel =
+                        activation_panels[token_tile * blocks_per_token + block_index];
+                    for (int j0 = 0; j0 < padded_tokens; j0 += TILED_MICRO) {
+                        for (int i0 = 0; i0 < padded_rows; i0 += TILED_MICRO) {
+                            if constexpr (Q6) {
+                                tiled_run_microtile_avx2<16, false, 32, 1, true>(
+                                    weight_panel, activation_panel,
+                                    i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
+                            } else {
+                                tiled_run_microtile_avx2<32, true, 0, 1, false>(
+                                    weight_panel, activation_panel,
+                                    i0, j0, 1, 0, workspace->acc, TILED_TILE_ROWS);
+                            }
+                        }
+                    }
+                }
+
+                for (std::size_t row = 0; row < actual_rows; ++row) {
+                    const float* tile_row =
+                        workspace->acc + row * TILED_TILE_ROWS;
+                    float* output_row =
+                        output.data() + (row_begin + row) * batch_size + token_begin;
+                    std::copy_n(tile_row, actual_tokens, output_row);
+                }
             }
         }
     };
 
     const std::size_t available_threads = pool.concurrency();
-    if (task_count >= available_threads * 2U) {
-        pool.parallel_for(task_count, 1U, run);
+    if (row_tiles >= available_threads && available_threads > 1U) {
+        pool.parallel_for(row_tiles, 1U, run);
     } else {
-        run(0U, task_count);
+        run(0U, row_tiles);
     }
 }
 
