@@ -65,6 +65,9 @@ public:
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
         return q4k_interleaved8_cached_bytes_;
     }
+    [[nodiscard]] std::uint64_t q4k_interleaved4_cached_bytes() const noexcept {
+        return q4k_interleaved4_cached_bytes_;
+    }
     [[nodiscard]] std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
         decoded_cache_by_ggml_type() const;
     [[nodiscard]] std::size_t cached_tensor_count() const noexcept { return tensors_.size(); }
@@ -81,6 +84,11 @@ private:
     std::map<std::string, DecodedF32Tensor, std::less<>> tensors_;
     // Lazy packed rows for the AVX2 8x8 Q4_K single-token decode kernel.
     std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved8_cache_;
+    // Lazy four-row R4 Q4_K weight layout for the multi-token AVX2 prefill kernel.
+    std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved4_cache_;
+    std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
+        q4k_interleaved4_pair_cache_;
+    std::uint64_t q4k_interleaved4_cached_bytes_{0};
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
