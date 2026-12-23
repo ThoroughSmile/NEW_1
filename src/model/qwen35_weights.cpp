@@ -257,10 +257,66 @@ void Qwen35WeightStore::linear_concat(
     return;
 #endif
 
-    constexpr std::uint64_t max_interleaved_cache_bytes =
-        2ULL * 1024ULL * 1024ULL * 1024ULL;
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
+
+    if (batch_size >= 64U) {
+        constexpr std::uint64_t max_tiled_pair_cache_bytes =
+            2ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto tiled_cached = q4k_tiled_pair_cache_.find(key);
+        if (tiled_cached == q4k_tiled_pair_cache_.end()) {
+            const auto first_payload = model_.tensor_payload(*first);
+            const auto second_payload = model_.tensor_payload(*second);
+            if (first_payload.size() > std::numeric_limits<std::size_t>::max()
+                    - second_payload.size()
+                || q4k_tiled_pair_cached_bytes_ > max_tiled_pair_cache_bytes
+                || first_payload.size() + second_payload.size()
+                    > max_tiled_pair_cache_bytes - q4k_tiled_pair_cached_bytes_) {
+                fallback();
+                return;
+            }
+            std::vector<std::byte> joined(first_payload.size() + second_payload.size());
+            std::copy(first_payload.begin(), first_payload.end(), joined.begin());
+            std::copy(second_payload.begin(), second_payload.end(),
+                      joined.begin() + static_cast<std::ptrdiff_t>(first_payload.size()));
+            auto inserted = q4k_tiled_pair_cache_.emplace(key, std::move(joined));
+            tiled_cached = inserted.first;
+            if (inserted.second) q4k_tiled_pair_cached_bytes_ += tiled_cached->second.size();
+        }
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto tiled_started = std::chrono::steady_clock::now();
+#endif
+        ggml_q4_k_matmul_tiled_avx2(
+            tiled_cached->second, total_rows, input_features,
+            input, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto tiled_elapsed = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - tiled_started).count()));
+        {
+            const std::string first_profile_name(first_weight_name);
+            const std::string second_profile_name(second_weight_name);
+            std::lock_guard lock(kernel_profile_mutex_);
+            const auto first_share = tiled_elapsed / 2U;
+            auto& first_profile = kernel_profile_[first_profile_name];
+            first_profile.ggml_type = first->ggml_type;
+            ++first_profile.calls;
+            first_profile.elapsed_nanoseconds += first_share;
+            first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+            auto& second_profile = kernel_profile_[second_profile_name];
+            second_profile.ggml_type = second->ggml_type;
+            ++second_profile.calls;
+            second_profile.elapsed_nanoseconds += tiled_elapsed - first_share;
+            second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+        }
+#endif
+        return;
+    }
+
+    constexpr std::uint64_t max_interleaved_cache_bytes =
+        2ULL * 1024ULL * 1024ULL * 1024ULL;
     auto cached = q4k_interleaved8_pair_cache_.find(key);
     if (cached == q4k_interleaved8_pair_cache_.end()) {
         const auto first_payload = model_.tensor_payload(*first);
@@ -410,6 +466,13 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                // For long prompts, reuse each unpacked Q4_K weight macro-tile
+                // across 256 tokens instead of repeatedly packing small 8-token panels.
+                if (batch_size >= 64U) {
+                    ggml_q4_k_matmul_tiled_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                    return;
+                }
                 const bool interleaved_rows_supported = output_features % 8U == 0U;
                 const bool batch_supported =
                     batch_size == 1U || (batch_size >= 4U && batch_size % 4U == 0U);
@@ -500,6 +563,11 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                if (batch_size >= 64U) {
+                    ggml_q6_k_matmul_tiled_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                    return;
+                }
                 ggml_q6_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;

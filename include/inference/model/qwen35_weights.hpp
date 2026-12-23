@@ -85,6 +85,10 @@ private:
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_interleaved8_pair_cache_;
+    // Joined raw Q4_K payloads for the 256-token tiled FFN path.
+    std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
+        q4k_tiled_pair_cache_;
+    std::uint64_t q4k_tiled_pair_cached_bytes_{0};
     // Scratch storage for a single quantized embedding row. The returned span
     // remains valid until the next embedding lookup on this weight store.
     std::vector<float> embedding_scratch_;

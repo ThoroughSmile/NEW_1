@@ -1097,6 +1097,120 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
     }
 }
 
+void test_q4k_256_token_tiled_prefill_matches_dequantized_reference() {
+    constexpr std::size_t rows = 272U;
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t batch_size = 257U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q4.tiled.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 12U;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * 144U;
+    model.file.tensors.push_back(weight);
+    for (std::size_t row = 0; row < rows; ++row) {
+        append_q4k_superblock(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 17U + 5U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int value =
+                static_cast<int>((feature * 19U + token * 7U) % 101U) - 50;
+            input[feature * batch_size + token] = static_cast<float>(value) / 67.0F;
+        }
+    }
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q4.tiled.weight", input, batch_size, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            12U, payload.subspan(row * 144U, 144U), decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product = decoded[feature] * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
+            require(std::abs(output[row * batch_size + token] - expected) <= tolerance,
+                    "256-token tiled Q4_K prefill agrees with decoded reference");
+        }
+    }
+    require(weights.decoded_bytes() == 0U,
+            "tiled Q4_K prefill keeps compressed weights out of the F32 tensor cache");
+}
+
+void test_q6k_256_token_tiled_prefill_matches_dequantized_reference() {
+    constexpr std::size_t rows = 272U;
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t batch_size = 257U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q6.tiled.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 14U;
+    weight.offset = 0;
+    weight.absolute_file_offset = 64;
+    weight.byte_size = rows * 210U;
+    model.file.tensors.push_back(weight);
+    for (std::size_t row = 0; row < rows; ++row) {
+        append_q6k_row(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 13U + 9U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int value =
+                static_cast<int>((feature * 11U + token * 23U) % 113U) - 56;
+            input[feature * batch_size + token] = static_cast<float>(value) / 71.0F;
+        }
+    }
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q6.tiled.weight", input, batch_size, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            14U, payload.subspan(row * 210U, 210U), decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product = decoded[feature] * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float tolerance = 0.025F * absolute_dot_bound + 0.03F;
+            require(std::abs(output[row * batch_size + token] - expected) <= tolerance,
+                    "256-token tiled Q6_K prefill agrees with decoded reference");
+        }
+    }
+    require(weights.decoded_bytes() == 0U,
+            "tiled Q6_K prefill keeps compressed weights out of the F32 tensor cache");
+}
+
 void test_q4k_concatenated_projection_matches_two_linear_calls() {
     constexpr std::size_t rows = 16U;
     constexpr std::size_t columns = 512U;
@@ -1276,6 +1390,8 @@ int main() {
         test_q4k_single_token_row_pair_tail_matches_decoder();
         test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
+        test_q4k_256_token_tiled_prefill_matches_dequantized_reference();
+        test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
