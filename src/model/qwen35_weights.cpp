@@ -532,16 +532,14 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                // For long prompts, reuse each unpacked Q4_K weight macro-tile
-                // across 256 tokens instead of repeatedly packing small 8-token panels.
-                if (batch_size >= 64U) {
-                    ggml_q4_k_matmul_tiled_avx2(
-                        payload, output_features, input_features, input, batch_size, output);
-                    return;
-                }
                 const bool interleaved_rows_supported = output_features % 8U == 0U;
                 const bool batch_supported =
                     batch_size == 1U || (batch_size >= 4U && batch_size % 4U == 0U);
+
+                // Prefer llama.cpp's AVX2 8-row interleaved Q4_K GEMM for
+                // long prefill batches. It computes eight output rows together
+                // and reuses each packed activation tile across those rows,
+                // instead of iterating over four independent 2-row kernels.
                 if (interleaved_rows_supported && batch_supported) {
                     constexpr std::uint64_t max_interleaved_cache_bytes =
                         2ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -574,8 +572,16 @@ void Qwen35WeightStore::linear(
                     }
                 }
 
-                // Keep the existing quantized path as a fallback when the
-                // weight cache is at capacity or the shape cannot use 8x8 GEMM.
+                // Retain the measured tiled path as a large-batch fallback
+                // when rows/tokens cannot use 8x8 interleaving or the packed
+                // weight cache reaches its cap.
+                if (batch_size >= 64U) {
+                    ggml_q4_k_matmul_tiled_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                    return;
+                }
+
+                // Smaller unsupported shapes retain the standard AVX2 GEMM.
                 ggml_q4_k_matmul_f32_avx2(
                     payload, output_features, input_features, input, batch_size, output);
                 return;
