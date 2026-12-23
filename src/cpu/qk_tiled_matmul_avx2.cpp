@@ -365,7 +365,7 @@ static void tiled_run_q4k_microtile_2x4_avx2(
 // Q4_K two-row/eight-token AVX2 kernel using paired-row weight storage.
 // Each aligned 256-bit load provides one 128-bit weight vector per output
 // row, eliminating repeated scalar-lane assembly in the inner subblock loop.
-// Q4_K two-row/eight-token kernel that consumes the original packed
+// Q4_K prompt-prefill two-row/eight-token kernel that consumes the original packed
 // 4-bit weights directly. Each 32-byte source group encodes two adjacent
 // 32-value subblocks (low and high nibbles), so one packed load pair serves
 // both subblocks instead of reloading the byte-expanded panel eight times.
