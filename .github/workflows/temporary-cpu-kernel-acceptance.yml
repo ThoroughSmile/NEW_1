@@ -90,7 +90,7 @@ jobs:
         with:
           path: q6-reference-build
           key: cpu-inference-q6-reference-${{ runner.os }}-bab2844a65db9b0dacc20a951ef614adaeac54e0-avx2-v1
-      - name: Build protected-best reference snapshot
+      - name: Build exact Q6 pre-experiment reference snapshot
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
