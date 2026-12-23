@@ -1,6 +1,7 @@
 #include "inference/model/dequantize.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -146,6 +147,75 @@ void test_q6_k_superblock() {
     }
 }
 
+
+void test_q4_k_r4_repack_and_matmul() {
+    constexpr std::size_t rows = 4;
+    constexpr std::size_t columns = 256;
+    constexpr std::size_t batch = 13;
+    std::vector<std::byte> encoded(rows * 144U);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::size_t base = row * 144U;
+        put_u16(encoded, base + 0U, static_cast<std::uint16_t>(0x3800U + row * 0x0100U));
+        put_u16(encoded, base + 2U, static_cast<std::uint16_t>(0x3000U + row * 0x0080U));
+        for (std::size_t i = 0; i < 12U; ++i) {
+            encoded[base + 4U + i] =
+                static_cast<std::byte>((i * 17U + row * 23U + 9U) & 0xffU);
+        }
+        for (std::size_t i = 0; i < 128U; ++i) {
+            encoded[base + 16U + i] =
+                static_cast<std::byte>((i * 29U + row * 31U + 0x53U) & 0xffU);
+        }
+    }
+
+    std::vector<std::byte> interleaved(encoded.size());
+    inference::ggml_q4_k_repack_rows_interleaved4_avx2(
+        encoded, rows, columns, interleaved);
+
+    std::vector<float> decoded(rows * columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            12U,
+            std::span<const std::byte>(encoded).subspan(row * 144U, 144U),
+            std::span<float>(decoded).subspan(row * columns, columns));
+    }
+
+    std::vector<float> input(columns * batch);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch; ++token) {
+            const int pattern =
+                static_cast<int>((feature * 13U + token * 7U) % 31U) - 15;
+            input[feature * batch + token] = static_cast<float>(pattern) / 11.0F;
+        }
+    }
+
+    std::vector<float> actual(rows * batch);
+    inference::ggml_q4_k_matmul_interleaved4_tiled_avx2(
+        interleaved, rows, columns, input, batch, actual);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t token = 0; token < batch; ++token) {
+            float expected = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                expected += decoded[row * columns + feature]
+                    * input[feature * batch + token];
+            }
+            const float error = std::abs(actual[row * batch + token] - expected);
+            require(error <= 0.10F + std::abs(expected) * 0.01F,
+                    "Q4_K R4 matrix multiply matches decoded reference");
+        }
+    }
+
+    bool rejected = false;
+    try {
+        std::vector<std::byte> invalid(encoded.size());
+        inference::ggml_q4_k_repack_rows_interleaved4_avx2(
+            encoded, rows + 1U, columns, invalid);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Q4_K R4 rejects an unsupported output-row count");
+}
+
 void test_rejects_invalid_shapes_and_payload_sizes() {
     require(inference::ggml_storage_size_bytes(12, 256) == 144, "Q4_K storage size");
     require(inference::ggml_storage_size_bytes(13, 256) == 176, "Q5_K storage size");
@@ -183,6 +253,7 @@ int main() {
         test_q4_and_q5_32_element_blocks();
         test_q4_k_and_q5_k_superblocks();
         test_q6_k_superblock();
+        test_q4_k_r4_repack_and_matmul();
         test_rejects_invalid_shapes_and_payload_sizes();
         std::cout << "All GGML dequantization tests passed.\n";
         return 0;
