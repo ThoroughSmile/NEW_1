@@ -200,8 +200,16 @@ void test_q4_k_r4_repack_and_matmul() {
                     * input[feature * batch + token];
             }
             const float error = std::abs(actual[row * batch + token] - expected);
-            require(error <= 0.10F + std::abs(expected) * 0.01F,
-                    "Q4_K R4 matrix multiply matches decoded reference");
+            const float tolerance = 0.10F + std::abs(expected) * 0.01F;
+            if (error > tolerance) {
+                throw std::runtime_error(
+                    "Q4_K R4 reference mismatch row=" + std::to_string(row)
+                    + " token=" + std::to_string(token)
+                    + " expected=" + std::to_string(expected)
+                    + " actual=" + std::to_string(actual[row * batch + token])
+                    + " error=" + std::to_string(error)
+                    + " tolerance=" + std::to_string(tolerance));
+            }
         }
     }
 
