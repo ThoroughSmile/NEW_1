@@ -246,7 +246,7 @@ inference::GGUFLoadedModel make_q8_0_model() {
 void test_q8_0_batched_parallel_integer_dot_matches_reference() {
     constexpr std::size_t rows = 1024U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 3U;
+    constexpr std::size_t batch_size = 5U; // AVX2 four-token transpose group plus tail
     constexpr std::size_t row_bytes = (columns / 32U) * 34U;
 
     inference::GGUFLoadedModel model;
@@ -755,7 +755,7 @@ void test_q4k_parallel_q8_activation_integer_dot_matches_reference() {
     // while the matrix size also exercises the parallel output-row kernel.
     constexpr std::size_t rows = 192U;
     constexpr std::size_t columns = 4096U;
-    constexpr std::size_t batch_size = 19U;
+    constexpr std::size_t batch_size = 65U; // packed paired-row path, parallel rows, and token tail
     constexpr std::size_t blocks_per_row = columns / 256U;
     constexpr std::size_t row_bytes = blocks_per_row * 144U;
 
