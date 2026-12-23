@@ -1096,6 +1096,74 @@ void test_q4k_interleaved_batched_gemm_matches_existing_path() {
     }
 }
 
+void test_q4k_concatenated_projection_matches_two_linear_calls() {
+    constexpr std::size_t rows = 16U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t batch_size = 12U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    for (const auto& spec : {
+             std::pair<std::string, std::uint8_t>{"test.ffn_gate.weight", 7U},
+             std::pair<std::string, std::uint8_t>{"test.ffn_up.weight", 19U}}) {
+        inference::GGUFTensorInfo weight;
+        weight.name = spec.first;
+        weight.dimensions = {columns, rows};
+        weight.element_count = columns * rows;
+        weight.ggml_type = 12U;
+        weight.offset = model.tensor_storage.size();
+        weight.absolute_file_offset = model.file.tensor_data_offset + weight.offset;
+        weight.byte_size = rows * (columns / 256U) * 144U;
+        model.file.tensors.push_back(weight);
+        for (std::size_t row = 0; row < rows; ++row) {
+            for (std::size_t block = 0; block < columns / 256U; ++block) {
+                append_q4k_superblock(
+                    model.tensor_storage,
+                    static_cast<std::uint8_t>(spec.second + row * 3U + block * 11U));
+            }
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int pattern = static_cast<int>((feature * 17U + token * 7U) % 97U) - 48;
+            input[feature * batch_size + token] = static_cast<float>(pattern) / 61.0F;
+        }
+    }
+
+    inference::Qwen35WeightStore separate_weights(model);
+    inference::Qwen35WeightStore fused_weights(model);
+    std::vector<float> gate(rows * batch_size), up(rows * batch_size);
+    std::vector<float> concatenated(2U * rows * batch_size);
+    separate_weights.linear("test.ffn_gate.weight", input, batch_size, gate);
+    separate_weights.linear("test.ffn_up.weight", input, batch_size, up);
+    fused_weights.linear_concat(
+        "test.ffn_gate.weight", "test.ffn_up.weight",
+        input, batch_size, concatenated);
+
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        require(std::abs(concatenated[i] - gate[i]) <= 2.0e-3F
+                    + std::abs(gate[i]) * 3.0e-4F,
+                "concatenated Q4_K first projection matches its independent result");
+        require(std::abs(concatenated[gate.size() + i] - up[i]) <= 2.0e-3F
+                    + std::abs(up[i]) * 3.0e-4F,
+                "concatenated Q4_K second projection matches its independent result");
+    }
+    require(fused_weights.decoded_bytes() == 0U,
+            "concatenated Q4_K projections keep both weights quantized");
+    const auto capabilities = inference::detect_cpu_capabilities();
+    if (capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported) {
+        require(fused_weights.q4k_interleaved8_cached_bytes()
+                    == model.tensor_storage.size(),
+                "joined Q4_K projection weights are repacked once and cached together");
+    }
+}
+
 void test_q5k_q6k_projections_use_bounded_scratch() {
     for (const std::uint32_t type : {13U, 14U}) {
         inference::GGUFLoadedModel model;
@@ -1207,7 +1275,7 @@ int main() {
         test_q4k_single_token_row_pair_tail_matches_decoder();
         test_q4k_interleaved8_decode_matches_decoder_and_reuses_cache();
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
-        test_q4k_interleaved_batched_gemm_matches_existing_path();
+        test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();

@@ -51,6 +51,16 @@ public:
         std::size_t batch_size,
         std::span<float> output);
 
+    // Concatenate two projections of the same activation batch. Q4_K pairs
+    // share one activation pack and one row-parallel GEMM dispatch.
+    // output stores [first projection rows, then second projection rows].
+    void linear_concat(
+        std::string_view first_weight_name,
+        std::string_view second_weight_name,
+        std::span<const float> input,
+        std::size_t batch_size,
+        std::span<float> output);
+
     [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
         return q4k_interleaved8_cached_bytes_;
@@ -72,6 +82,9 @@ private:
     // Lazy packed rows for the AVX2 8x8 Q4_K single-token decode kernel.
     std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved8_cache_;
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
+    // Joined Q4_K row sets for pairs that consume the same activation batch.
+    std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
+        q4k_interleaved8_pair_cache_;
     // Scratch storage for a single quantized embedding row. The returned span
     // remains valid until the next embedding lookup on this weight store.
     std::vector<float> embedding_scratch_;

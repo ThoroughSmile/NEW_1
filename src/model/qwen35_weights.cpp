@@ -150,6 +150,162 @@ std::span<const float> Qwen35WeightStore::embedding_row(std::uint32_t token_id) 
         embedding.values.data() + offset, static_cast<std::size_t>(embedding_length));
 }
 
+void Qwen35WeightStore::linear_concat(
+    std::string_view first_weight_name,
+    std::string_view second_weight_name,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    const auto fallback = [&]() {
+        const auto* first = model_.find_tensor(first_weight_name);
+        const auto* second = model_.find_tensor(second_weight_name);
+        if (!first || first->dimensions.size() != 2
+            || !second || second->dimensions.size() != 2
+            || first->dimensions[1] > std::numeric_limits<std::size_t>::max()
+            || second->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+            // Delegate missing/malformed descriptor errors to the established
+            // linear() implementation so callers receive its normal diagnostics.
+            linear(first_weight_name, input, batch_size, {});
+            linear(second_weight_name, input, batch_size, output);
+            return;
+        }
+        const std::size_t first_rows = static_cast<std::size_t>(first->dimensions[1]);
+        const std::size_t second_rows = static_cast<std::size_t>(second->dimensions[1]);
+        if (batch_size == 0
+            || first_rows > std::numeric_limits<std::size_t>::max() / batch_size
+            || second_rows > std::numeric_limits<std::size_t>::max() / batch_size
+            || first_rows * batch_size > output.size()
+            || second_rows * batch_size > output.size() - first_rows * batch_size) {
+            throw std::invalid_argument("Concatenated linear output dimensions are invalid.");
+        }
+        linear(first_weight_name, input, batch_size,
+               output.first(first_rows * batch_size));
+        linear(second_weight_name, input, batch_size,
+               output.subspan(first_rows * batch_size, second_rows * batch_size));
+    };
+
+    if (batch_size == 0) {
+        if (!input.empty() || !output.empty()) {
+            throw std::invalid_argument("A zero-sized concatenated linear batch must be empty.");
+        }
+        return;
+    }
+
+    const auto* first = model_.find_tensor(first_weight_name);
+    const auto* second = model_.find_tensor(second_weight_name);
+    if (!first || !second || first->dimensions.size() != 2
+        || second->dimensions.size() != 2
+        || first->ggml_type != 12U || second->ggml_type != 12U
+        || first->dimensions[0] != second->dimensions[0]
+        || first->dimensions[0] > std::numeric_limits<std::size_t>::max()
+        || first->dimensions[1] > std::numeric_limits<std::size_t>::max()
+        || second->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+        fallback();
+        return;
+    }
+
+    const std::size_t input_features = static_cast<std::size_t>(first->dimensions[0]);
+    const std::size_t first_rows = static_cast<std::size_t>(first->dimensions[1]);
+    const std::size_t second_rows = static_cast<std::size_t>(second->dimensions[1]);
+    if (input_features == 0 || first_rows == 0 || second_rows == 0
+        || input_features % 256U != 0U
+        || first_rows % 8U != 0U || second_rows % 8U != 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / input_features
+        || first_rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || second_rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || first_rows > std::numeric_limits<std::size_t>::max() - second_rows) {
+        fallback();
+        return;
+    }
+
+    const std::size_t total_rows = first_rows + second_rows;
+    if (total_rows > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || (batch_size != 1U && (batch_size < 4U || batch_size % 4U != 0U))) {
+        fallback();
+        return;
+    }
+
+    const std::size_t first_output_count = first_rows * batch_size;
+    const std::size_t second_output_count = second_rows * batch_size;
+    if (input.size() != input_features * batch_size
+        || output.size() != first_output_count + second_output_count) {
+        throw std::invalid_argument(
+            "Concatenated linear input/output spans do not match the two weight dimensions.");
+    }
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 != FeatureSupport::Supported
+        || capabilities.fma != FeatureSupport::Supported
+        || capabilities.f16c != FeatureSupport::Supported) {
+        fallback();
+        return;
+    }
+#else
+    fallback();
+    return;
+#endif
+
+    constexpr std::uint64_t max_interleaved_cache_bytes =
+        2ULL * 1024ULL * 1024ULL * 1024ULL;
+    const auto key = std::make_pair(
+        std::string(first_weight_name), std::string(second_weight_name));
+    auto cached = q4k_interleaved8_pair_cache_.find(key);
+    if (cached == q4k_interleaved8_pair_cache_.end()) {
+        const auto first_payload = model_.tensor_payload(*first);
+        const auto second_payload = model_.tensor_payload(*second);
+        if (first_payload.size() > std::numeric_limits<std::size_t>::max()
+                - second_payload.size()
+            || first_payload.size() + second_payload.size()
+                > max_interleaved_cache_bytes - q4k_interleaved8_cached_bytes_) {
+            fallback();
+            return;
+        }
+        std::vector<std::byte> joined(first_payload.size() + second_payload.size());
+        ggml_q4_k_repack_rows_interleaved8_avx2(
+            first_payload, first_rows, input_features,
+            std::span<std::byte>(joined).first(first_payload.size()));
+        ggml_q4_k_repack_rows_interleaved8_avx2(
+            second_payload, second_rows, input_features,
+            std::span<std::byte>(joined).subspan(first_payload.size()));
+        auto inserted = q4k_interleaved8_pair_cache_.emplace(key, std::move(joined));
+        cached = inserted.first;
+        if (inserted.second) q4k_interleaved8_cached_bytes_ += cached->second.size();
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    if (batch_size == 1U) {
+        ggml_q4_k_matvec_interleaved8_f32_avx2(
+            cached->second, total_rows, input_features, input, output);
+    } else {
+        ggml_q4_k_matmul_interleaved8_f32_avx2(
+            cached->second, total_rows, input_features, input, batch_size, output);
+    }
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const auto elapsed = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(
+            0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now() - started).count()));
+    {
+        std::lock_guard lock(kernel_profile_mutex_);
+        const auto first_share = elapsed / 2U;
+        auto& first_profile = kernel_profile_[first_weight_name];
+        first_profile.ggml_type = first->ggml_type;
+        ++first_profile.calls;
+        first_profile.elapsed_nanoseconds += first_share;
+        first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+        auto& second_profile = kernel_profile_[second_weight_name];
+        second_profile.ggml_type = second->ggml_type;
+        ++second_profile.calls;
+        second_profile.elapsed_nanoseconds += elapsed - first_share;
+        second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+    }
+#endif
+}
+
 void Qwen35WeightStore::linear(
     std::string_view weight_name,
     std::span<const float> input,

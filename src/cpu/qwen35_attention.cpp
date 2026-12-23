@@ -127,9 +127,12 @@ void run_feed_forward(
     scratch.resize(embedding, ffn);
     const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
     rms_norm_f32(residual, norm_weight, 1.0e-6F, scratch.normalized);
-    weights.linear(name("ffn_gate", "weight"), scratch.normalized, 1, scratch.gate);
-    weights.linear(name("ffn_up", "weight"), scratch.normalized, 1, scratch.up);
-    swiglu_f32(scratch.gate, scratch.up, scratch.activated);
+    auto gate = std::span<float>(scratch.gate_up).first(feed_forward);
+    auto up = std::span<float>(scratch.gate_up).subspan(feed_forward, feed_forward);
+    weights.linear_concat(
+        name("ffn_gate", "weight"), name("ffn_up", "weight"),
+        scratch.normalized, 1, scratch.gate_up);
+    swiglu_f32(gate, up, scratch.activated);
     weights.linear(name("ffn_down", "weight"), scratch.activated, 1, scratch.down);
     add_residual(residual, scratch.down, output);
 }
@@ -164,9 +167,13 @@ void run_feed_forward_batch(
             normalized[feature * batch_size + token] = normalized_column[feature];
         }
     }
-    std::vector<float> gate(ffn * batch_size), up(ffn * batch_size), activated(ffn * batch_size);
-    weights.linear(name("ffn_gate", "weight"), normalized, batch_size, gate);
-    weights.linear(name("ffn_up", "weight"), normalized, batch_size, up);
+    std::vector<float> gate_up(2U * ffn * batch_size);
+    const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
+    const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
+    std::vector<float> activated(ffn * batch_size);
+    weights.linear_concat(
+        name("ffn_gate", "weight"), name("ffn_up", "weight"),
+        normalized, batch_size, gate_up);
     swiglu_f32(gate, up, activated);
     std::vector<float> down(embedding * batch_size);
     weights.linear(name("ffn_down", "weight"), activated, batch_size, down);
