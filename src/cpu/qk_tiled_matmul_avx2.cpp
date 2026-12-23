@@ -901,6 +901,314 @@ std::vector<tiled_tile_src1> quantize_feature_major(
     }
     return panels;
 }
+
+struct q4k_interleaved4_block {
+    std::uint16_t d[8];
+    std::uint8_t scales_h[16];
+    std::uint8_t scales_l[32];
+    std::uint8_t qs[512];
+};
+static_assert(sizeof(q4k_interleaved4_block) == 576);
+
+inline void q4k_r4_get_scale_min(
+    int index, const std::uint8_t* scales, std::uint8_t& scale, std::uint8_t& minimum) {
+    if (index < 4) {
+        scale = scales[index] & 63U;
+        minimum = scales[index + 4] & 63U;
+    } else {
+        scale = (scales[index + 4] & 0x0fU)
+            | static_cast<std::uint8_t>((scales[index - 4] >> 6U) << 4U);
+        minimum = (scales[index + 4] >> 4U)
+            | static_cast<std::uint8_t>((scales[index] >> 6U) << 4U);
+    }
+}
+
+inline void q4k_r4_convert_block(
+    const std::uint8_t* source,
+    std::uint8_t* values,
+    std::uint8_t* scales,
+    std::uint8_t* minima) {
+    const auto* packed_scales = source + 4U;
+    const auto* packed_values = source + 16U;
+    for (int group64 = 0; group64 < 4; ++group64) {
+        q4k_r4_get_scale_min(
+            2 * group64, packed_scales,
+            scales[2 * group64], minima[2 * group64]);
+        q4k_r4_get_scale_min(
+            2 * group64 + 1, packed_scales,
+            scales[2 * group64 + 1], minima[2 * group64 + 1]);
+        for (int i = 0; i < 32; ++i) {
+            values[64 * group64 + i] =
+                packed_values[32 * group64 + i] & 0x0fU;
+            values[64 * group64 + i + 32] =
+                packed_values[32 * group64 + i] >> 4U;
+        }
+    }
+}
+
+void q4k_repack_interleaved4_impl(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U
+        || columns % TILED_TILE_K != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q4_K R4 repack dimensions are invalid.");
+    }
+    const auto expected = ggml_storage_size_bytes(12U, rows * columns);
+    if (!expected || encoded.size() != *expected || repacked.size() != *expected) {
+        throw std::invalid_argument("Q4_K R4 repack payload size is invalid.");
+    }
+
+    constexpr std::size_t source_block_bytes = 144U;
+    constexpr std::size_t blocks_per_row = TILED_TILE_K / TILED_TILE_K;
+    (void)blocks_per_row;
+    const std::size_t k_blocks = columns / TILED_TILE_K;
+    const auto* source = reinterpret_cast<const std::uint8_t*>(encoded.data());
+    auto* destination = reinterpret_cast<q4k_interleaved4_block*>(repacked.data());
+
+    std::array<std::uint8_t, TILED_TILE_K> values{};
+    std::array<std::uint8_t, TILED_TILE_K / 32U> scales{};
+    std::array<std::uint8_t, TILED_TILE_K / 32U> minima{};
+
+    for (std::size_t row = 0; row < rows; row += 4U) {
+        for (std::size_t block = 0; block < k_blocks; ++block) {
+            auto& output_block = destination[(row / 4U) * k_blocks + block];
+            std::memset(output_block.scales_l, 0, sizeof(output_block.scales_l));
+            std::memset(output_block.scales_h, 0, sizeof(output_block.scales_h));
+
+            for (std::size_t r = 0; r < 4U; ++r) {
+                const auto* input_block =
+                    source + ((row + r) * k_blocks + block) * source_block_bytes;
+                std::memcpy(&output_block.d[r], input_block, sizeof(std::uint16_t));
+                std::memcpy(&output_block.d[r + 4U], input_block + 2U, sizeof(std::uint16_t));
+                q4k_r4_convert_block(input_block, values.data(), scales.data(), minima.data());
+
+                for (std::size_t group32 = 0; group32 < 8U; ++group32) {
+                    const std::size_t scale_index = 4U * group32 + r;
+                    output_block.scales_l[scale_index] =
+                        static_cast<std::uint8_t>((scales[group32] & 0x0fU)
+                            | ((minima[group32] & 0x0fU) << 4U));
+                    const std::uint8_t high =
+                        static_cast<std::uint8_t>((scales[group32] >> 4U)
+                            | ((minima[group32] >> 4U) << 2U));
+                    output_block.scales_h[scale_index % 16U] |=
+                        static_cast<std::uint8_t>(high << (4U * (scale_index / 16U)));
+
+                    for (std::size_t i = 0; i < 4U; ++i) {
+                        const std::size_t base = 64U * group32 + 4U * r + i;
+                        output_block.qs[base + 0U] =
+                            static_cast<std::uint8_t>(values[32U * group32 + i + 0U]
+                                | (values[32U * group32 + i + 8U] << 4U));
+                        output_block.qs[base + 16U] =
+                            static_cast<std::uint8_t>(values[32U * group32 + i + 16U]
+                                | (values[32U * group32 + i + 24U] << 4U));
+                        output_block.qs[base + 32U] =
+                            static_cast<std::uint8_t>(values[32U * group32 + i + 4U]
+                                | (values[32U * group32 + i + 12U] << 4U));
+                        output_block.qs[base + 48U] =
+                            static_cast<std::uint8_t>(values[32U * group32 + i + 20U]
+                                | (values[32U * group32 + i + 28U] << 4U));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void q4k_r4_matmul_prepared(
+    std::span<const std::byte> interleaved,
+    std::size_t rows,
+    std::size_t columns,
+    std::size_t batch_size,
+    std::span<float> output,
+    const std::vector<tiled_tile_src1>& activation_panels) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U
+        || columns % TILED_TILE_K != 0U || batch_size == 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q4_K R4 matrix dimensions are invalid.");
+    }
+    const auto expected = ggml_storage_size_bytes(12U, rows * columns);
+    if (!expected || interleaved.size() != *expected) {
+        throw std::invalid_argument("Q4_K R4 matrix payload size is invalid.");
+    }
+
+    const std::size_t k_blocks = columns / TILED_TILE_K;
+    const std::size_t token_tiles =
+        (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+    if (token_tiles > std::numeric_limits<std::size_t>::max() / k_blocks
+        || activation_panels.size() != token_tiles * k_blocks) {
+        throw std::invalid_argument("Q4_K R4 activation panel dimensions are invalid.");
+    }
+
+    const auto* weights =
+        reinterpret_cast<const q4k_interleaved4_block*>(interleaved.data());
+    const std::size_t row_groups = rows / 4U;
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t threads = pool.concurrency();
+    const std::size_t target_chunks = std::max<std::size_t>(1U, threads * 4U);
+    const std::size_t grain = std::max<std::size_t>(
+        1U, (row_groups + target_chunks - 1U) / target_chunks);
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    const auto run = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t group = begin; group < end; ++group) {
+            const std::size_t row_begin = group * 4U;
+            for (std::size_t token_tile = 0; token_tile < token_tiles; ++token_tile) {
+                const std::size_t token_base = token_tile * TILED_TILE_ROWS;
+                const std::size_t actual_tokens =
+                    std::min<std::size_t>(TILED_TILE_ROWS, batch_size - token_base);
+
+                for (std::size_t token_start = 0;
+                     token_start < actual_tokens; token_start += 8U) {
+                    __m256 accum[8];
+                    for (auto& value : accum) value = _mm256_setzero_ps();
+
+                    for (std::size_t k_block = 0; k_block < k_blocks; ++k_block) {
+                        const auto& weight = weights[group * k_blocks + k_block];
+                        const auto& activation =
+                            activation_panels[token_tile * k_blocks + k_block];
+
+                        const __m256 half_scales =
+                            _mm256_cvtph_ps(_mm_loadu_si128(
+                                reinterpret_cast<const __m128i*>(weight.d)));
+                        const __m128 d_low = _mm256_castps256_ps128(half_scales);
+                        const __m128 d_high = _mm256_extractf128_ps(half_scales, 1);
+                        const __m256 d4 = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(d_low), d_low, 1);
+                        const float dmin[4] = {
+                            _mm_cvtss_f32(d_high),
+                            _mm_cvtss_f32(_mm_shuffle_ps(d_high, d_high, _MM_SHUFFLE(1,1,1,1))),
+                            _mm_cvtss_f32(_mm_shuffle_ps(d_high, d_high, _MM_SHUFFLE(2,2,2,2))),
+                            _mm_cvtss_f32(_mm_shuffle_ps(d_high, d_high, _MM_SHUFFLE(3,3,3,3)))
+                        };
+
+                        __m256i sum_q[8];
+                        for (auto& value : sum_q) value = _mm256_setzero_si256();
+
+                        union {
+                            __m256i vector;
+                            std::uint32_t value[8];
+                        } packed_scales{};
+                        const __m256i low_scales =
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weight.scales_l));
+                        const __m128i high_scales128 =
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(weight.scales_h));
+                        const __m256i high_scales = _mm256_insertf128_si256(
+                            _mm256_castsi128_si256(high_scales128),
+                            _mm_slli_epi16(high_scales128, 4), 1);
+                        packed_scales.vector = _mm256_or_si256(
+                            _mm256_and_si256(low_scales, nibble_mask),
+                            _mm256_and_si256(high_scales, _mm256_set1_epi8(0x30)));
+
+                        for (int subblock = 0; subblock < 8; ++subblock) {
+                            const __m256i scales_d = _mm256_cvtepi8_epi32(
+                                _mm_set1_epi32(static_cast<int>(packed_scales.value[subblock])));
+                            const __m256i bits1 = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(weight.qs + 64 * subblock));
+                            const __m256i bits2 = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(weight.qs + 64 * subblock + 32));
+                            const __m256i qx0 = _mm256_and_si256(bits1, nibble_mask);
+                            const __m256i qx1 = _mm256_and_si256(bits2, nibble_mask);
+                            const __m256i qx2 = _mm256_and_si256(
+                                _mm256_srli_epi16(bits1, 4), nibble_mask);
+                            const __m256i qx3 = _mm256_and_si256(
+                                _mm256_srli_epi16(bits2, 4), nibble_mask);
+
+                            for (std::size_t token = 0; token < 8U; ++token) {
+                                const std::size_t local_token = token_start + token;
+                                if (local_token >= TILED_TILE_ROWS) continue;
+                                const __m256i y = _mm256_loadu_si256(
+                                    reinterpret_cast<const __m256i*>(
+                                        activation.q + local_token * TILED_TILE_K
+                                            + 32U * static_cast<std::size_t>(subblock)));
+                                const __m256i sumi1 = _mm256_add_epi16(
+                                    _mm256_maddubs_epi16(
+                                        qx0, _mm256_shuffle_epi32(y, 0x00)),
+                                    _mm256_maddubs_epi16(
+                                        qx1, _mm256_shuffle_epi32(y, 0x55)));
+                                const __m256i sumi2 = _mm256_add_epi16(
+                                    _mm256_maddubs_epi16(
+                                        qx2, _mm256_shuffle_epi32(y, 0xaa)),
+                                    _mm256_maddubs_epi16(
+                                        qx3, _mm256_shuffle_epi32(y, 0xff)));
+                                const __m256i dot = _mm256_madd_epi16(
+                                    ones16, _mm256_add_epi16(sumi1, sumi2));
+                                sum_q[token] = _mm256_add_epi32(
+                                    sum_q[token],
+                                    _mm256_mullo_epi32(scales_d, dot));
+                            }
+                        }
+
+                        for (std::size_t token = 0; token < 8U; ++token) {
+                            const std::size_t local_token = token_start + token;
+                            if (local_token >= TILED_TILE_ROWS) continue;
+                            const std::size_t global_token = token_base + local_token;
+                            if (global_token >= batch_size) continue;
+
+                            const float activation_scale = activation.d[local_token];
+                            const __m256 scale = _mm256_mul_ps(
+                                d4, _mm256_set1_ps(activation_scale));
+                            accum[token] = _mm256_fmadd_ps(
+                                scale, _mm256_cvtepi32_ps(sum_q[token]), accum[token]);
+
+                            alignas(32) float minimum_correction[8]{};
+                            for (std::size_t row = 0; row < 4U; ++row) {
+                                for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                                    const std::size_t scale_index = 4U * subblock + row;
+                                    const std::uint8_t high = static_cast<std::uint8_t>(
+                                        (weight.scales_h[scale_index % 16U]
+                                            >> (4U * (scale_index / 16U))) & 0x0fU);
+                                    const std::uint8_t minimum = static_cast<std::uint8_t>(
+                                        (weight.scales_l[scale_index] >> 4U)
+                                            | (((high >> 2U) & 0x03U) << 4U));
+                                    const std::int32_t sum32 =
+                                        activation.bsums[subblock * TILED_TILE_ROWS + local_token];
+                                    minimum_correction[row] -= dmin[row]
+                                        * static_cast<float>(minimum)
+                                        * static_cast<float>(sum32)
+                                        * activation_scale;
+                                }
+                            }
+                            minimum_correction[4] = minimum_correction[0];
+                            minimum_correction[5] = minimum_correction[1];
+                            minimum_correction[6] = minimum_correction[2];
+                            minimum_correction[7] = minimum_correction[3];
+                            accum[token] = _mm256_add_ps(
+                                accum[token], _mm256_load_ps(minimum_correction));
+                        }
+                    }
+
+                    for (std::size_t token = 0; token < 8U; ++token) {
+                        const std::size_t local_token = token_start + token;
+                        if (local_token >= actual_tokens) continue;
+                        const std::size_t global_token = token_base + local_token;
+                        const __m128 reduced = _mm_add_ps(
+                            _mm256_castps256_ps128(accum[token]),
+                            _mm256_extractf128_ps(accum[token], 1));
+                        alignas(16) float values[4];
+                        _mm_storeu_ps(values, reduced);
+                        for (std::size_t row = 0; row < 4U; ++row) {
+                            output[(row_begin + row) * batch_size + global_token] =
+                                values[row];
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (row_groups > 1U && threads > 1U) {
+        pool.parallel_for(row_groups, grain, run);
+    } else {
+        run(0U, row_groups);
+    }
+}
+
 void q4_scale_min(
     const std::uint8_t* packed,
     std::size_t index,
