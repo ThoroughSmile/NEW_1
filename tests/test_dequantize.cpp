@@ -152,7 +152,7 @@ void test_q6_k_superblock() {
 void test_q4k_tiled_four_row_activation_reuse() {
     constexpr std::size_t rows = 35U;
     constexpr std::size_t columns = 256U;
-    constexpr std::size_t batch = 64U;
+    constexpr std::size_t batch = 512U;
     constexpr std::size_t row_bytes = 144U;
 
     std::vector<std::byte> encoded(rows * row_bytes);
