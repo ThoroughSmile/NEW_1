@@ -31,9 +31,9 @@ Individual operations override the global setting independently:
 
 | Environment variable | Operation |
 |---|---|
-| `INFERENCE_CPU_BRICK_DEQUANTIZE` | GGUF/GGML dequantization |
-| `INFERENCE_CPU_BRICK_LINEAR` | Quantized linear projections |
-| `INFERENCE_CPU_BRICK_LINEAR_CONCAT` | Concatenated projections |
+| `INFERENCE_CPU_BRICK_DEQUANTIZE` | GGUF/GGML dequantization fallback for all types |
+| `INFERENCE_CPU_BRICK_LINEAR` | Quantized linear projection fallback for all types |
+| `INFERENCE_CPU_BRICK_LINEAR_CONCAT` | Concatenated projection fallback for all types |
 | `INFERENCE_CPU_BRICK_F32_MATMUL` | F32 matrix multiplication |
 | `INFERENCE_CPU_BRICK_RMS_NORM` | RMSNorm |
 | `INFERENCE_CPU_BRICK_RMS_NORM_GATED` | Gated RMSNorm |
@@ -52,7 +52,7 @@ Individual operations override the global setting independently:
 | `INFERENCE_CPU_BRICK_ATTENTION_WEIGHTED_ACCUMULATE4` | Four-head weighted accumulation |
 | `INFERENCE_CPU_BRICK_SAMPLING` | Greedy and top-k/top-p sampling |
 
-Values are `native` or `llama`. A variable not set inherits the global selector. Configure overrides before starting inference workers.
+For dequantization, linear projections and concatenated projections, a more specific per-type variable overrides its family fallback. The suffix is the numeric GGML type ID, for example `INFERENCE_CPU_BRICK_LINEAR_TYPE_12=llama` selects llama.cpp for Q4_K linear projections without changing Q6_K or other types. Type-specific variables use the same `native` / `llama` values. A variable not set inherits the family selector, then the global selector. Configure overrides before starting inference workers.
 
 ## First-pass function inventory
 

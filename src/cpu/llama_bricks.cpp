@@ -165,6 +165,20 @@ private:
     ggml_context* context_{nullptr};
 };
 
+std::size_t checked_multiply(std::size_t left, std::size_t right, const char* label) {
+    if (right != 0U && left > std::numeric_limits<std::size_t>::max() / right) {
+        throw std::invalid_argument(std::string(label) + " element count overflows size_t.");
+    }
+    return left * right;
+}
+
+std::size_t checked_add(std::size_t left, std::size_t right, const char* label) {
+    if (left > std::numeric_limits<std::size_t>::max() - right) {
+        throw std::invalid_argument(std::string(label) + " element count overflows size_t.");
+    }
+    return left + right;
+}
+
 std::size_t checked_bytes(std::size_t elements, std::size_t element_size, const char* label) {
     if (elements > std::numeric_limits<std::size_t>::max() / element_size) {
         throw std::invalid_argument(std::string(label) + " byte size overflows size_t.");
@@ -308,7 +322,7 @@ void validate_matrix_dimensions(
     }
 }
 
-ggml_context* make_borrowed_weight_context(
+ggml_tensor* make_borrowed_weight_tensor(
     ContextOwner& owner,
     std::uint32_t type,
     std::span<const std::byte> payload,
@@ -527,7 +541,7 @@ void llama_bricks_linear(
     const auto input_count = input_features * batch_size;
     const auto output_count = output_features * batch_size;
     ContextOwner weights_context(1U * 1024U * 1024U, true);
-    auto* weights = make_borrowed_weight_context(
+    auto* weights = make_borrowed_weight_tensor(
         weights_context, ggml_type, encoded_weights, input_features, output_features);
 
     ContextOwner compute_context(graph_memory(input_count + output_count));
@@ -568,9 +582,9 @@ void llama_bricks_linear_concat(
     }
 
     ContextOwner weights_context(2U * 1024U * 1024U, true);
-    auto* first = make_borrowed_weight_context(
+    auto* first = make_borrowed_weight_tensor(
         weights_context, first_type, first_weights, input_features, first_rows);
-    auto* second = make_borrowed_weight_context(
+    auto* second = make_borrowed_weight_tensor(
         weights_context, second_type, second_weights, input_features, second_rows);
 
     const auto input_count = input_features * batch_size;
@@ -648,7 +662,7 @@ void llama_bricks_gated_delta_prefill(
     auto total_elements = checked_add(qkv_elements, gate_beta_elements, "GGML GDN graph");
     total_elements = checked_add(total_elements, state_count, "GGML GDN graph input state");
     total_elements = checked_add(total_elements, result_elements, "GGML GDN graph result");
-    ContextOwner context(graph_memory(total_elements));
+    ContextOwner context{graph_memory(total_elements)};
 
     const auto make_qkv = [&](std::span<const float> source) {
         auto* tensor = ggml_new_tensor_4d(
@@ -777,7 +791,7 @@ void llama_bricks_ssm_conv_step(
     const auto total_elements = checked_add(
         checked_multiply(sx_elements, 2U, "GGML SSM convolution graph"),
         state.channels, "GGML SSM convolution graph");
-    ContextOwner context(graph_memory(total_elements));
+    ContextOwner context{graph_memory(total_elements)};
     auto* sx = ggml_new_tensor_3d(
         context.get(), GGML_TYPE_F32,
         static_cast<std::int64_t>(state.kernel_size),
@@ -831,7 +845,7 @@ float llama_bricks_attention_dot_f32(
     }
     if (query.empty()) return 0.0F;
     const auto elements = checked_multiply(query.size(), 2U, "GGML attention dot");
-    ContextOwner context(graph_memory(elements));
+    ContextOwner context{graph_memory(elements)};
     auto* q = new_vector(context.get(), query);
     auto* k = new_vector(context.get(), key);
     auto* result = ggml_sum(context.get(), ggml_mul(context.get(), q, k));
@@ -854,7 +868,7 @@ void llama_bricks_attention_weighted_accumulate_f32(
     const auto elements = checked_add(
         checked_multiply(output.size(), 3U, "GGML attention accumulate"), 1U,
         "GGML attention accumulate");
-    ContextOwner context(graph_memory(elements));
+    ContextOwner context{graph_memory(elements)};
     auto* out = new_vector(context.get(), std::span<const float>(output));
     auto* val = new_vector(context.get(), value);
     auto* scalar = ggml_new_tensor_1d(context.get(), GGML_TYPE_F32, 1);
@@ -878,7 +892,7 @@ std::array<float, 4> llama_bricks_attention_dot4_f32(
     std::array<float, 4> result_values{};
     if (key.empty()) return result_values;
     const auto elements = checked_multiply(key.size(), 5U, "GGML grouped attention dot");
-    ContextOwner context(graph_memory(elements));
+    ContextOwner context{graph_memory(elements)};
     auto* k = new_vector(context.get(), key);
     std::array<ggml_tensor*, 4> results{};
     for (std::size_t head = 0; head < 4U; ++head) {
@@ -908,7 +922,7 @@ void llama_bricks_attention_weighted_accumulate4_f32(
     }
     if (value.empty()) return;
     const auto elements = checked_multiply(value.size(), 9U, "GGML grouped attention accumulate");
-    ContextOwner context(graph_memory(checked_add(elements, 4U, "GGML grouped attention scalars")));
+    ContextOwner context{graph_memory(checked_add(elements, 4U, "GGML grouped attention scalars"))};
     auto* val = new_vector(context.get(), value);
     std::array<ggml_tensor*, 4> results{};
     for (std::size_t head = 0; head < 4U; ++head) {
@@ -935,7 +949,7 @@ void llama_bricks_rms_norm(
         throw std::invalid_argument("llama.cpp GGML RMSNorm dimensions or epsilon are invalid.");
     }
     if (output.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 4U + 8U));
+    ContextOwner context{graph_memory(input.size() * 4U + 8U)};
     auto* x = new_vector(context.get(), input);
     auto* w = new_vector(context.get(), weight);
     auto* normalized = ggml_rms_norm(context.get(), x, epsilon);
@@ -957,7 +971,7 @@ void llama_bricks_rms_norm_gated(
         throw std::invalid_argument("llama.cpp GGML gated RMSNorm dimensions or epsilon are invalid.");
     }
     if (output.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 6U + 8U));
+    ContextOwner context{graph_memory(input.size() * 6U + 8U)};
     auto* x = new_vector(context.get(), input);
     auto* w = new_vector(context.get(), weight);
     auto* g = new_vector(context.get(), gate);
@@ -978,7 +992,7 @@ void llama_bricks_l2_normalize(
         throw std::invalid_argument("llama.cpp GGML L2 normalization epsilon is invalid.");
     }
     if (output.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 8U + 8U));
+    ContextOwner context{graph_memory(input.size() * 8U + 8U)};
     auto* x = new_vector(context.get(), input);
     auto* sum_squares = ggml_sum(context.get(), ggml_sqr(context.get(), x));
     auto* epsilon_tensor = ggml_new_tensor_1d(context.get(), GGML_TYPE_F32, 1);
@@ -997,7 +1011,7 @@ void llama_bricks_l2_normalize(
 void llama_bricks_silu(std::span<const float> input, std::span<float> output) {
     require_same_sizes(input, output, "SiLU");
     if (input.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 2U + 8U));
+    ContextOwner context{graph_memory(input.size() * 2U + 8U)};
     auto* result = ggml_silu(context.get(), new_vector(context.get(), input));
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);
@@ -1007,7 +1021,7 @@ void llama_bricks_silu(std::span<const float> input, std::span<float> output) {
 void llama_bricks_sigmoid(std::span<const float> input, std::span<float> output) {
     require_same_sizes(input, output, "sigmoid");
     if (input.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 2U + 8U));
+    ContextOwner context{graph_memory(input.size() * 2U + 8U)};
     auto* result = ggml_sigmoid(context.get(), new_vector(context.get(), input));
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);
@@ -1017,7 +1031,7 @@ void llama_bricks_sigmoid(std::span<const float> input, std::span<float> output)
 void llama_bricks_softplus(std::span<const float> input, std::span<float> output) {
     require_same_sizes(input, output, "softplus");
     if (input.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 2U + 8U));
+    ContextOwner context{graph_memory(input.size() * 2U + 8U)};
     auto* result = ggml_softplus(context.get(), new_vector(context.get(), input));
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);
@@ -1033,7 +1047,7 @@ void llama_bricks_swiglu(
         throw std::invalid_argument("llama.cpp GGML SwiGLU input sizes do not match.");
     }
     if (output.empty()) return;
-    ContextOwner context(graph_memory(gate.size() * 4U + 8U));
+    ContextOwner context{graph_memory(gate.size() * 4U + 8U)};
     auto* g = new_vector(context.get(), gate);
     auto* u = new_vector(context.get(), up);
     auto* result = ggml_mul(context.get(), ggml_silu(context.get(), g), u);
@@ -1126,7 +1140,7 @@ void llama_bricks_softmax(
     std::span<float> output) {
     require_same_sizes(input, output, "softmax");
     if (input.empty()) return;
-    ContextOwner context(graph_memory(input.size() * 3U + 8U));
+    ContextOwner context{graph_memory(input.size() * 3U + 8U)};
     auto* result = ggml_soft_max(context.get(), new_vector(context.get(), input));
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);

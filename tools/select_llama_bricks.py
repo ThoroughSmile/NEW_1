@@ -31,17 +31,18 @@ RULES: tuple[tuple[str, str], ...] = (
 def classify(name: str) -> str | None:
     for operation, stem in (
         ("dequantize", "INFERENCE_CPU_BRICK_DEQUANTIZE"),
-        ("linear", "INFERENCE_CPU_BRICK_LINEAR"),
         ("linear_concat", "INFERENCE_CPU_BRICK_LINEAR_CONCAT"),
+        ("linear", "INFERENCE_CPU_BRICK_LINEAR"),
     ):
-        match = re.match(rf"{operation}\\.type_(\\d+)", name)
-        if match:
-            return f"{stem}_TYPE_{match.group(1)}"
+        marker = f"{operation}.type_"
+        if name.startswith(marker):
+            type_id = name[len(marker):].split(".", 1)[0]
+            if type_id.isdecimal():
+                return f"{stem}_TYPE_{type_id}"
     for prefix, variable in RULES:
         if name.startswith(prefix):
             return variable
     return None
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
