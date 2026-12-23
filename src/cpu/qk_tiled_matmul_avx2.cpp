@@ -904,6 +904,49 @@ inline void tiled_unpk_nib4_avx2(
             _mm256_srli_epi32(packed, 4), nibble_mask));
 }
 
+
+// Decode two Q4_K rows directly into the paired-row panel layout consumed by
+// the 2x8 microkernel. This removes the row-major temporary decode buffer and
+// the second pass that previously copied/interleaved all decoded weights.
+inline void tiled_unpk_nib4_pair_avx2(
+    const std::uint8_t* source0,
+    const std::uint8_t* source1,
+    std::uint8_t* destination) noexcept {
+    const __m256i packed0 = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(source0));
+    const __m256i packed1 = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(source1));
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+
+    const __m256i low0 = _mm256_and_si256(packed0, nibble_mask);
+    const __m256i high0 = _mm256_and_si256(
+        _mm256_srli_epi32(packed0, 4), nibble_mask);
+    const __m256i low1 = _mm256_and_si256(packed1, nibble_mask);
+    const __m256i high1 = _mm256_and_si256(
+        _mm256_srli_epi32(packed1, 4), nibble_mask);
+
+    _mm256_store_si256(
+        reinterpret_cast<__m256i*>(destination),
+        _mm256_set_m128i(
+            _mm256_extracti128_si256(low1, 0),
+            _mm256_extracti128_si256(low0, 0)));
+    _mm256_store_si256(
+        reinterpret_cast<__m256i*>(destination + 32U),
+        _mm256_set_m128i(
+            _mm256_extracti128_si256(low1, 1),
+            _mm256_extracti128_si256(low0, 1)));
+    _mm256_store_si256(
+        reinterpret_cast<__m256i*>(destination + 64U),
+        _mm256_set_m128i(
+            _mm256_extracti128_si256(high1, 0),
+            _mm256_extracti128_si256(high0, 0)));
+    _mm256_store_si256(
+        reinterpret_cast<__m256i*>(destination + 96U),
+        _mm256_set_m128i(
+            _mm256_extracti128_si256(high1, 1),
+            _mm256_extracti128_si256(high0, 1)));
+}
+
 template <int Shift>
 inline void tiled_unpk_q6_high_avx2(
     std::uint8_t* destination,
@@ -941,26 +984,24 @@ void unpack_q4k_panel(
         std::fill_n(tile.mins + row * 8U, 8U, 0);
     }
 
-    // Q4_K is stored as pairs of output rows. Each 32-byte vector contains
-    // 16 weights for row 0 followed by 16 weights for row 1, so the hot
-    // microkernel can load both rows with one aligned AVX2 load.
-    alignas(32) std::uint8_t decoded_rows[2][TILED_TILE_K];
+    // An absent partner in the final odd-row pair is a zero-weight row.
+    static constexpr std::array<std::uint8_t, 32> zero_packed{};
 
     for (std::size_t row_pair = 0; row_pair < (rows + 1U) / 2U; ++row_pair) {
-        // Both valid rows are fully overwritten by nibble unpacking. Zero
-        // only the absent partner in the final odd-row pair.
-        if (row_pair * 2U + 1U >= rows) {
-            std::memset(decoded_rows[1], 0, sizeof(decoded_rows[1]));
-        }
+        const std::size_t row0 = row_pair * 2U;
+        const std::size_t row1 = row0 + 1U;
+        const std::byte* packed0 =
+            encoded.data() + (row_begin + row0) * row_bytes + block_index * 144U;
+        const std::byte* packed1 = row1 < rows
+            ? encoded.data() + (row_begin + row1) * row_bytes + block_index * 144U
+            : nullptr;
 
         for (std::size_t lane = 0; lane < 2U; ++lane) {
-            const std::size_t row = row_pair * 2U + lane;
+            const std::size_t row = row0 + lane;
             if (row >= rows) {
                 continue;
             }
-
-            const std::byte* packed = encoded.data()
-                + (row_begin + row) * row_bytes + block_index * 144U;
+            const std::byte* packed = lane == 0U ? packed0 : packed1;
             tile.d[row] = half_to_float(read_u16(packed));
             tile.dmin[row] = half_to_float(read_u16(packed + 2U));
             const auto* packed_scales =
@@ -974,41 +1015,26 @@ void unpack_q4k_panel(
                 tile.mins[row * 8U + subblock] =
                     static_cast<std::int32_t>(minimum);
             }
-
-            const auto* quantized =
-                reinterpret_cast<const std::uint8_t*>(packed + 16U);
-            auto* q = decoded_rows[lane];
-            for (std::size_t group = 0; group < 4U; ++group) {
-                const std::size_t source_offset = group * 32U;
-                const std::size_t destination_offset = group * 64U;
-                tiled_unpk_nib4_avx2(
-                    quantized + source_offset,
-                    q + destination_offset,
-                    q + destination_offset + 32U);
-            }
         }
 
-        std::uint8_t* pair_destination =
-            tile.q + row_pair * (2U * TILED_TILE_K);
-        for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
-            for (std::size_t half = 0; half < 2U; ++half) {
-                const std::size_t source_offset =
-                    subblock * 32U + half * 16U;
-                const __m128i row0 = _mm_load_si128(
-                    reinterpret_cast<const __m128i*>(
-                        decoded_rows[0] + source_offset));
-                const __m128i row1 = _mm_load_si128(
-                    reinterpret_cast<const __m128i*>(
-                        decoded_rows[1] + source_offset));
-                const __m256i paired = _mm256_set_m128i(row1, row0);
-                _mm256_store_si256(
-                    reinterpret_cast<__m256i*>(
-                        pair_destination + subblock * 64U + half * 32U),
-                    paired);
-            }
+        const auto* quantized0 =
+            reinterpret_cast<const std::uint8_t*>(packed0 + 16U);
+        const auto* quantized1 = packed1
+            ? reinterpret_cast<const std::uint8_t*>(packed1 + 16U)
+            : zero_packed.data();
+        auto* pair_destination = tile.q + row_pair * (2U * TILED_TILE_K);
+
+        // Four packed 32-byte groups each expand to 128 bytes containing two
+        // Q4_K subblocks. Write that final interleaved layout in one pass.
+        for (std::size_t group = 0; group < 4U; ++group) {
+            tiled_unpk_nib4_pair_avx2(
+                quantized0 + group * 32U,
+                quantized1 + group * 32U,
+                pair_destination + group * 128U);
         }
     }
 }
+
 void unpack_q6k_panel(
     tiled_tile_src0& tile,
     std::span<const std::byte> encoded,
