@@ -279,31 +279,6 @@ jobs:
             *.log
           if-no-files-found: warn
           retention-days: 7
-      - name: Run bounded all-upstream diagnostic control
-        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
-        timeout-minutes: 8
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee all_llama_short_1.log
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee all_llama_long_1.log
-          python - <<'PY'
-          import pathlib, re
-          def ids(path):
-              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              matches = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, re.MULTILINE)
-              if not matches:
-                  raise SystemExit(f"{path} did not report prompt token IDs")
-              return matches[-1]
-          for ref, candidate in (
-              ("short_context_engine.log", "all_llama_short_1.log"),
-              ("long_context_engine.log", "all_llama_long_1.log"),
-          ):
-              if ids(ref) != ids(candidate):
-                  raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
-          print("ALL_LLAMA_PROMPT_TOKEN_IDS_MATCH=1")
-          PY
       - name: Benchmark selected hybrid CPU bricks against native-only
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         timeout-minutes: 20
@@ -315,8 +290,10 @@ jobs:
           source mixed_bricks.env
           set +a
           export INFERENCE_CPU_BRICK_BACKEND=native
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee mixed_short_1.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee mixed_long_1.log
+          for rep in 1 2; do
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee "mixed_short_${rep}.log"
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee "mixed_long_${rep}.log"
+          done
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -333,7 +310,7 @@ jobs:
                   raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
           print("MIXED_PROMPT_TOKEN_IDS_CHECKED=1")
           PY
-      - name: Score native, all-upstream, and hybrid model runs against protected build and llama.cpp
+      - name: Score native and hybrid model runs against protected build and llama.cpp
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
@@ -365,12 +342,11 @@ jobs:
               return f"{value:.3f}" if value is not None else "UNAVAILABLE"
 
           native_vs_protected = []
+          native_vs_llama = []
           mixed_vs_protected = []
           mixed_vs_native = []
           mixed_vs_llama = []
-          all_llama_vs_protected = []
           mixed_contexts = []
-          all_llama_contexts = []
 
           for label, prefix in (("SHORT", "short_context"), ("LONG", "long_context")):
               native_prefill = mean_if_complete([f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"], "PREFILL_MS")
@@ -382,13 +358,8 @@ jobs:
 
               if native_prefill is not None and native_decode is not None and protected_prefill is not None and protected_decode is not None:
                   native_vs_protected.extend((protected_prefill / native_prefill, native_decode / protected_decode))
-              if protected_prefill is not None and protected_decode is not None and llama_prefill is not None and llama_decode is not None:
-                  all_prefill = mean_if_complete([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "PREFILL_MS")
-                  all_decode = mean_if_complete([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
-                  if all_prefill is not None and all_decode is not None:
-                      all_llama_vs_protected.extend((protected_prefill / all_prefill, all_decode / protected_decode))
-                      all_llama_contexts.append(label)
-
+              if native_prefill is not None and native_decode is not None and llama_prefill is not None and llama_decode is not None:
+                  native_vs_llama.extend((llama_prefill / native_prefill, native_decode / llama_decode))
               mixed_prefill = mean_if_complete([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "PREFILL_MS")
               mixed_decode = mean_if_complete([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
 
@@ -412,10 +383,8 @@ jobs:
 
           native_score = score(native_vs_protected)
           print(f"NATIVE_VS_PROTECTED_SCORE={native_score:.2f}%" if native_score is not None else "NATIVE_VS_PROTECTED_SCORE=PARTIAL_OR_UNAVAILABLE")
-          if len(all_llama_contexts) == 2:
-              print(f"ALL_LLAMA_VS_PROTECTED_SCORE={score(all_llama_vs_protected):.2f}%")
-          else:
-              print(f"ALL_LLAMA_VS_PROTECTED_SCORE=PARTIAL ({','.join(all_llama_contexts) or 'none'})")
+          native_llama_score = score(native_vs_llama)
+          print(f"NATIVE_VS_LLAMA_CPP_SCORE={native_llama_score:.2f}%" if native_llama_score is not None else "NATIVE_VS_LLAMA_CPP_SCORE=PARTIAL_OR_UNAVAILABLE")
           if mixed_contexts and mixed_vs_protected:
               suffix = "" if len(mixed_contexts) == 2 and len(mixed_vs_protected) == 4 else "_PARTIAL"
               print(f"MIXED_VS_PROTECTED_SCORE{suffix}={score(mixed_vs_protected):.2f}%")
@@ -430,7 +399,6 @@ jobs:
           else:
               print("MIXED_VS_LLAMA_CPP_SCORE=UNAVAILABLE")
           print(f"MIXED_MODEL_CONTEXTS={','.join(mixed_contexts) or 'none'}")
-          print(f"ALL_LLAMA_MODEL_CONTEXTS={','.join(all_llama_contexts) or 'none'}")
           print("BRICK_REPLACEMENT_FULLMODEL_COMPARISON=COMPLETE" if len(mixed_contexts) == 2 else "BRICK_REPLACEMENT_FULLMODEL_COMPARISON=PARTIAL")
           PY
       - name: Publish model-level comparison logs
