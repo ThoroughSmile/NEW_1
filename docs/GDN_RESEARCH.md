@@ -2,7 +2,7 @@
 
 **Research snapshot:** 2026-12-23  
 **Purpose:** preserve cross-engine GDN findings and turn them into measurable implementation work for the native Qwen3.5 CPU engine.  
-**Status:** research recorded; no candidate kernel has been ported or claimed faster. The protected CPU baseline remains untouched.
+**Status:** cross-engine research recorded; an IK-inspired AVX2 value-column tiling prototype now exists on the separate `experiment/gdn-avx2-row-tiles` branch and draft PR #3. Its CI checks have not run and no performance gain is claimed. The protected CPU baseline remains untouched.
 
 ## The important distinction: two different kinds of “32”
 
@@ -76,13 +76,13 @@ The expected benefits are better work granularity and a smaller per-task state w
 
 ### 2. First performance candidate: IK-style AVX2 value-row tiling
 
-Build an isolated prefill candidate in `src/cpu/qwen35_recurrent_avx2.cpp`; do not replace decode or remove the current whole-head fallback.
+An isolated prototype has been added on `experiment/gdn-avx2-row-tiles` in `src/cpu/qwen35_recurrent_avx2.cpp`; draft PR: [#3](https://github.com/ThoroughSmile/NEW_1/pull/3). Do not replace decode or remove the current whole-head fallback.
 
 Initial experiment:
 - Tile width: 32 value rows, matching IK.
 - Dispatch only for long enough prefill and dimensions divisible by 32; retain the existing path for short prompts and unsupported shapes.
 - Give each task an independent state slice, keep that slice local through the token loop, and write it back once.
-- Verify disjoint state/output ownership and compare both outputs and final state against the scalar reference.
+- Scalar-reference tests now cover non-zero initial state and sequence lengths 31, 32 and 33. CI has not yet reported a run; verify disjoint state/output ownership and compare both outputs and final state before accepting the candidate.
 - Benchmark prefill lengths around the dispatch boundary (31, 32, 33) and longer lengths (64, 128, 256), with 1, 2 and 4 threads.
 - Measure both the isolated GDN operator/layer and complete Qwen3.5 model prefill. Preserve decode performance and the protected 74.09% CPU baseline.
 
