@@ -1,4 +1,5 @@
 #include "inference/vulkan/ggml_vulkan_linear.hpp"
+#include "inference/vulkan/device_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +29,6 @@
 namespace inference {
 namespace {
 
-constexpr std::uint64_t kMaxVulkanWeightCacheBytes = 768ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kGraphContextBytes = 4ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kWeightContextBytes = 256ULL * 1024ULL;
 
@@ -38,11 +38,6 @@ bool is_supported_projection_type(std::uint32_t type) noexcept {
     return type == 8U || type == 12U || type == 13U || type == 14U;
 }
 
-std::string lowercase(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
 
 #if INFERENCE_HAS_GGML_VULKAN
 using GgmlContext = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
@@ -79,6 +74,8 @@ struct GgmlVulkanLinearBackend::Impl {
     const GGUFLoadedModel& model;
     mutable std::mutex mutex;
     GgmlVulkanLinearStats stats;
+    VulkanDeviceClass device_class{VulkanDeviceClass::unsupported};
+    std::size_t minimum_batch_size{32};
 
 #if INFERENCE_HAS_GGML_VULKAN
     struct WeightEntry {
@@ -105,6 +102,7 @@ struct GgmlVulkanLinearBackend::Impl {
         int selected_index = -1;
         int selected_score = -1;
         std::string selected_description;
+        VulkanDeviceClass selected_class = VulkanDeviceClass::unsupported;
 
         for (int index = 0; index < count; ++index) {
             ggml_backend_t candidate = ggml_backend_vk_init(static_cast<std::size_t>(index));
@@ -117,33 +115,37 @@ struct GgmlVulkanLinearBackend::Impl {
             std::array<char, 512> description{};
             ggml_backend_vk_get_device_description(index, description.data(), description.size());
             std::string identity = props.name != nullptr ? props.name : "";
+            if (props.description != nullptr) {
+                identity += " ";
+                identity += props.description;
+            }
             identity += " ";
             identity += description.data();
-            const std::string normalized = lowercase(identity);
 
-            const bool intel = normalized.find("intel") != std::string::npos;
-            const bool integrated = props.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
-            if (intel && integrated) {
-                int score = 100;
-                if (normalized.find("uhd graphics 620") != std::string::npos
-                    || normalized.find("uhd 620") != std::string::npos) {
-                    score += 1000;
-                }
+            const VulkanDeviceCandidate candidate_info{
+                identity,
+                {},
+                props.type == GGML_BACKEND_DEVICE_TYPE_GPU,
+                props.type == GGML_BACKEND_DEVICE_TYPE_IGPU};
+            const VulkanDeviceClass candidate_class =
+                classify_vulkan_device(candidate_info);
+            const int score = score_vulkan_device(candidate_info, candidate_class);
 
-                if (score > selected_score) {
-                    if (backend != nullptr) ggml_backend_free(backend);
-                    backend = candidate;
-                    candidate = nullptr;
-                    selected_index = index;
-                    selected_score = score;
-                    selected_description = identity;
+            if (candidate_class != VulkanDeviceClass::unsupported
+                && score > selected_score) {
+                if (backend != nullptr) ggml_backend_free(backend);
+                backend = candidate;
+                candidate = nullptr;
+                selected_index = index;
+                selected_score = score;
+                selected_description = identity;
+                selected_class = candidate_class;
 
-                    std::size_t free_bytes = 0;
-                    std::size_t total_bytes = 0;
-                    ggml_backend_vk_get_device_memory(index, &free_bytes, &total_bytes);
-                    stats.device_memory_free_bytes = static_cast<std::uint64_t>(free_bytes);
-                    stats.device_memory_total_bytes = static_cast<std::uint64_t>(total_bytes);
-                }
+                std::size_t free_bytes = 0;
+                std::size_t total_bytes = 0;
+                ggml_backend_vk_get_device_memory(index, &free_bytes, &total_bytes);
+                stats.device_memory_free_bytes = static_cast<std::uint64_t>(free_bytes);
+                stats.device_memory_total_bytes = static_cast<std::uint64_t>(total_bytes);
             }
 
             if (candidate != nullptr) ggml_backend_free(candidate);
@@ -151,31 +153,36 @@ struct GgmlVulkanLinearBackend::Impl {
 
         if (backend == nullptr || selected_index < 0) {
             stats.diagnostic =
-                "No Intel integrated Vulkan device was found. The discrete Radeon GPU and software Vulkan devices are intentionally ignored.";
+                "No supported AMD Radeon discrete GPU or Intel integrated GPU was found. Software Vulkan devices are ignored.";
             return;
         }
 
+        device_class = selected_class;
+        minimum_batch_size = vulkan_device_minimum_batch(device_class);
         stats.device_name = selected_description;
-        std::uint64_t cache_limit = kMaxVulkanWeightCacheBytes;
-        if (stats.device_memory_free_bytes > 0) {
-            cache_limit = std::min(cache_limit, stats.device_memory_free_bytes / 3U);
-        }
-        if (stats.device_memory_total_bytes > 0) {
-            cache_limit = std::min(cache_limit, stats.device_memory_total_bytes / 3U);
-        }
-        stats.weight_cache_limit_bytes = cache_limit;
+        stats.device_class = std::string(vulkan_device_class_name(device_class));
+        stats.minimum_batch_size = static_cast<std::uint64_t>(minimum_batch_size);
+        stats.weight_cache_limit_bytes = vulkan_device_weight_cache_limit(
+            device_class,
+            stats.device_memory_free_bytes,
+            stats.device_memory_total_bytes);
 
-        if (cache_limit < 128ULL * 1024ULL * 1024ULL) {
+        if (stats.weight_cache_limit_bytes < 128ULL * 1024ULL * 1024ULL) {
             stats.diagnostic =
-                "The Intel Vulkan device reports less than 128 MiB of safe weight-cache capacity.";
+                "The selected GPU reports less than 128 MiB of safe weight-cache capacity.";
             ggml_backend_free(backend);
             backend = nullptr;
             return;
         }
 
         stats.available = true;
-        stats.diagnostic =
-            "Selective Intel iGPU prefill enabled: quantized MUL_MAT only; decode, GDN and attention remain on CPU.";
+        if (device_class == VulkanDeviceClass::amd_discrete) {
+            stats.diagnostic =
+                "AMD discrete GPU selected: quantized projection offload enabled for prefill and single-token decode.";
+        } else {
+            stats.diagnostic =
+                "Intel integrated GPU selected: quantized projection offload enabled for prefill batches of 32 tokens or more.";
+        }
     }
 
     ggml_tensor* get_weight(std::string_view name) {
@@ -224,7 +231,7 @@ struct GgmlVulkanLinearBackend::Impl {
         entry->buffer = ggml_backend_alloc_ctx_tensors(entry->context, backend);
         if (entry->buffer == nullptr) {
             ++stats.failed_calls;
-            stats.diagnostic = "Intel Vulkan could not allocate a persistent model-weight buffer.";
+            stats.diagnostic = "Vulkan backend could not allocate a persistent model-weight buffer.";
             return nullptr;
         }
         ggml_backend_buffer_set_usage(entry->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -331,7 +338,7 @@ struct GgmlVulkanLinearBackend::Impl {
             ++stats.failed_calls;
             stats.disabled_after_error = true;
             stats.available = false;
-            stats.diagnostic = "Intel Vulkan returned a failed status for a quantized MUL_MAT.";
+            stats.diagnostic = "Vulkan backend returned a failed status for a quantized MUL_MAT.";
             return false;
         }
 
@@ -423,7 +430,7 @@ struct GgmlVulkanLinearBackend::Impl {
             ++stats.failed_calls;
             stats.disabled_after_error = true;
             stats.available = false;
-            stats.diagnostic = "Intel Vulkan failed a two-projection graph.";
+            stats.diagnostic = "Vulkan backend failed a two-projection graph.";
             return false;
         }
 
@@ -478,9 +485,10 @@ bool GgmlVulkanLinearBackend::try_linear(
     std::string_view weight_name, std::span<const float> input,
     std::size_t batch_size, std::span<float> output) noexcept {
 #if INFERENCE_HAS_GGML_VULKAN
-    if (impl_ == nullptr || batch_size < minimum_prefill_batch()) return false;
+    if (impl_ == nullptr) return false;
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->stats.available || impl_->backend == nullptr) return false;
+    if (!impl_->stats.available || impl_->backend == nullptr
+        || batch_size < impl_->minimum_batch_size) return false;
 
     try {
         const auto* descriptor = impl_->model.find_tensor(weight_name);
@@ -508,7 +516,7 @@ bool GgmlVulkanLinearBackend::try_linear(
             weight, input, input_features, output_features, batch_size, output);
     } catch (...) {
         ++impl_->stats.failed_calls;
-        impl_->stats.diagnostic = "Unexpected exception before Intel Vulkan projection dispatch.";
+        impl_->stats.diagnostic = "Unexpected exception before Vulkan projection dispatch.";
         return false;
     }
 #else
@@ -562,7 +570,7 @@ bool GgmlVulkanLinearBackend::try_linear_concat(
                               input, input_features, batch_size, output);
     } catch (...) {
         ++impl_->stats.failed_calls;
-        impl_->stats.diagnostic = "Unexpected exception before Intel Vulkan paired projection dispatch.";
+        impl_->stats.diagnostic = "Unexpected exception before Vulkan paired projection dispatch.";
         return false;
     }
 #else
