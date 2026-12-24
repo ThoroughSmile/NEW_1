@@ -163,7 +163,7 @@ def main() -> int:
             "The Radeon adapter is selected by its Windows display name. GPU layers are fitted "
             "automatically to available VRAM with a 1 GiB safety margin. The D3D11 runtime "
             "uses the Windows graphics driver and does not require the Vulkan SDK.\n"
-            "The optional d3d11-shader-cache folder contains precompiled GPU shaders.\n"
+            "The d3d11-shader-cache folder contains the release's precompiled GPU shaders.\n"
         )
     else:
         package_readme = (
