@@ -66,9 +66,9 @@ Qwen35GatedDeltaState::Qwen35GatedDeltaState(
     : heads(head_count), dimension(head_dimension),
       values(checked_product(checked_product(head_count, head_dimension, "GDN state"),
                              head_dimension, "GDN state"), 0.0F),
-      delta_scratch(head_dimension, 0.0F),
+      delta_scratch(checked_product(head_count, head_dimension, "GDN delta scratch"), 0.0F),
       decay_scratch(head_count, 0.0F),
-      scaled_key_scratch(head_dimension, 0.0F) {
+      scaled_key_scratch(checked_product(head_count, head_dimension, "GDN key scratch"), 0.0F) {
     if (heads == 0 || dimension == 0) {
         throw std::invalid_argument("GDN state dimensions must be non-zero.");
     }
@@ -93,7 +93,7 @@ void qwen35_gated_delta_step_f32(
     const std::size_t vector_size = state.heads * state.dimension;
     const std::size_t state_size = checked_product(vector_size, state.dimension, "GDN state");
     if (state.values.size() != state_size
-        || state.delta_scratch.size() != state.dimension
+        || state.delta_scratch.size() != vector_size
         || state.decay_scratch.size() != state.heads
         || q.size() != vector_size || k.size() != vector_size || v.size() != vector_size
         || output.size() != vector_size || gate.size() != state.heads || beta.size() != state.heads) {
@@ -105,7 +105,7 @@ void qwen35_gated_delta_step_f32(
     require_finite(gate, "GDN gate");
     require_finite(beta, "GDN beta");
 
-    auto& delta = state.delta_scratch;
+    auto& delta_scratch = state.delta_scratch;
     auto& decays = state.decay_scratch;
 
     // Validate all head decays before mutating any recurrent state.
@@ -132,6 +132,7 @@ void qwen35_gated_delta_step_f32(
 
     for (std::size_t head = 0; head < state.heads; ++head) {
         const float decay = decays[head];
+        float* delta = delta_scratch.data() + head * state.dimension;
         float* matrix = state.values.data() + head * matrix_size;
         const float* q_head = q.data() + head * state.dimension;
         const float* k_head = k.data() + head * state.dimension;
