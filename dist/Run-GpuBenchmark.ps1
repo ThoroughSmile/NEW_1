@@ -57,8 +57,17 @@ New-Item -ItemType Directory -Path $results -Force | Out-Null
 Write-Host ""
 Write-Host "Running NEW_1 custom inference..."
 $customLog = Join-Path $results "new1-custom-vulkan.txt"
-$customOutput = & $CustomExe $modelPath $prompt "$DecodeSteps" "1" "$DecodeSteps" 2>&1
-$customExit = $LASTEXITCODE
+# Native Vulkan diagnostics are often written to stderr even when initialization succeeds.
+# Keep capturing them in the log without letting PowerShell's Stop preference abort the run.
+$previousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $customOutput = & $CustomExe $modelPath $prompt "$DecodeSteps" "1" "$DecodeSteps" 2>&1
+    $customExit = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
 $customOutput | Set-Content -LiteralPath $customLog -Encoding UTF8
 if ($customExit -ne 0) {
     throw "NEW_1 inference failed. Log: $customLog"
@@ -91,8 +100,16 @@ foreach ($profile in $profiles) {
     Write-Host ""
     Write-Host "Running $($profile.Name)..." -ForegroundColor Cyan
     $log = Join-Path $results ($profile.Name + ".txt")
-    $output = & $LlamaExe $modelPath $tokenPath "4" "$DecodeSteps" "5" $profile.Mode 2>&1
-    $exit = $LASTEXITCODE
+    # Vulkan loader/device messages on stderr are diagnostic output, not PowerShell failures.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = & $LlamaExe $modelPath $tokenPath "4" "$DecodeSteps" "5" $profile.Mode 2>&1
+        $exit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
     $output | Set-Content -LiteralPath $log -Encoding UTF8
     if ($exit -ne 0) {
         Add-Content -LiteralPath $log -Value "BENCHMARK_EXIT_CODE=$exit"
