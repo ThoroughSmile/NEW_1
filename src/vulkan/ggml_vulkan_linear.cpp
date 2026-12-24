@@ -320,7 +320,7 @@ struct GgmlVulkanLinearBackend::Impl {
                           ggml_backend_buffer_free);
         if (!buffer) {
             ++stats.failed_calls;
-            stats.diagnostic = "Could not allocate Intel Vulkan activation/output buffers.";
+            stats.diagnostic = "Could not allocate Vulkan backend activation/output buffers.";
             return false;
         }
         ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
@@ -367,7 +367,7 @@ struct GgmlVulkanLinearBackend::Impl {
             ++stats.failed_calls;
             stats.disabled_after_error = true;
             stats.available = false;
-            stats.diagnostic = "Intel Vulkan returned a non-finite projection result.";
+            stats.diagnostic = "Vulkan backend returned a non-finite projection result.";
             return false;
         }
         return true;
@@ -412,7 +412,7 @@ struct GgmlVulkanLinearBackend::Impl {
                           ggml_backend_buffer_free);
         if (!buffer) {
             ++stats.failed_calls;
-            stats.diagnostic = "Could not allocate paired Intel Vulkan buffers.";
+            stats.diagnostic = "Could not allocate paired Vulkan backend buffers.";
             return false;
         }
         ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
@@ -468,7 +468,7 @@ struct GgmlVulkanLinearBackend::Impl {
             ++stats.failed_calls;
             stats.disabled_after_error = true;
             stats.available = false;
-            stats.diagnostic = "Intel Vulkan returned a non-finite paired projection result.";
+            stats.diagnostic = "Vulkan backend returned a non-finite paired projection result.";
             return false;
         }
         return true;
