@@ -8,7 +8,7 @@ The full upstream ggml scheduler is the primary GPU candidate. The matched bench
 
 The benchmark exposes three hardware profiles: Radeon-only, Intel-only, and Radeon-plus-Intel. In the dual-GPU profile both adapters are passed explicitly. With `tensor_split=nullptr`, upstream's layer loader allocates model weights according to each selected device's reported free memory. The scheduler owns weight placement, activation transfers and graph execution. This avoids NEW_1's initial one-graph-per-projection dispatch pattern.
 
-The Radeon 530 contributes its discrete graphics-memory heap and GCN compute path. The UHD 620 contributes a separate integrated-GPU execution device. Their layer allocation is handled by the scheduler rather than assigning the same percentage of work to each device.
+The selected Radeon discrete GPU contributes its dedicated graphics-memory heap and compute path. The UHD 620 contributes a separate integrated-GPU execution device. Their layer allocation is handled by the scheduler rather than assigning the same percentage of work to each device.
 
 ### Secondary experiment: NEW_1 direct-projection adapter
 
@@ -19,11 +19,11 @@ The custom adapter is retained as an experiment, not yet the primary performance
 
 Software Vulkan devices are rejected. Unsupported operations and cache misses return to the CPU path.
 
-The AMD adapter's single-projection graph submission is precisely why the full-graph scheduler is the primary candidate. The custom Qwen3.5 step path now joins split QKV/gate and beta/alpha projections when they share the same normalized activation. Each pair uses one activation upload and one Vulkan graph submission rather than two; the same joined CPU path is used when Vulkan is unavailable. Prefill already joins QKV/gate and now also joins beta/alpha. This reduces dispatch overhead without changing model weights or recurrent math, but it is not yet a measured end-to-end speedup. We will not promote the adapter unless the matched benchmark proves it is faster.
+The projection-granular adapter still submits most matrix operations as separate graphs, which is why the full-graph scheduler remains the primary GPU candidate. The custom Qwen3.5 step path now joins split QKV/gate and beta/alpha projections when they share the same normalized activation. The Vulkan dispatch is attempted before the narrower CPU fusion checks, so all backend-supported Q8_0, Q4_K, Q5_K and Q6_K pairs (including Q6_K + Q6_K) can use one graph and one activation upload. The custom CPU fusion remains limited to its measured Q4_K/Q6_K kernels. Prefill already joins QKV/gate and now also joins beta/alpha. This reduces dispatch overhead without changing model weights or recurrent math, but it is not yet a measured end-to-end speedup. We will not promote the adapter unless the matched benchmark proves it is faster.
 
 ## Why this hardware split
 
-The Radeon 530 is a discrete GCN GPU with its own graphics-memory heap. The UHD 620 is a Gen9.5 integrated GPU that shares system memory. Keeping both visible to the full-graph scheduler gives it the option to distribute layers across their separate compute and memory resources.
+The AMD Radeon adapter is treated as a discrete GPU with its own graphics-memory heap. The Intel UHD 620 is an integrated GPU that shares system memory. Keeping both visible to the full-graph scheduler gives it the option to distribute layers across their separate compute and memory resources.
 
 Both profiles use the pinned upstream ggml Vulkan implementation for quantized matrix operations. NEW_1 continues to own its model loader, Qwen3.5 execution, CPU fallback, sampling and runtime.
 
@@ -49,10 +49,10 @@ The benchmark explicitly passes the selected device pointers to llama.cpp. The C
 Run both commands against the same model and token-ID file, for example:
 
 ```powershell
-.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 0
-.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -1
-.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -2
-.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -3
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_vulkan_bench.exe model.gguf prompt_ids.txt 4 128 5 0
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_vulkan_bench.exe model.gguf prompt_ids.txt 4 128 5 -1
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_vulkan_bench.exe model.gguf prompt_ids.txt 4 128 5 -2
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_vulkan_bench.exe model.gguf prompt_ids.txt 4 128 5 -3
 ```
 
 The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter. The three GPU runs isolate the Radeon, Intel iGPU and combined layer split, so the faster profile can be selected from measured results rather than assumed.
