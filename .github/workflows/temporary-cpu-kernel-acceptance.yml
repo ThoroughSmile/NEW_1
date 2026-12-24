@@ -627,3 +627,91 @@ jobs:
           else:
               print("PERFORMANCE_DECISION=REVERT_CANDIDATE")
           PY
+
+      - name: Restore Qwen model cache for per-tensor profiling
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            Qwen3.5-0.8B-Q4_K_M.gguf
+            llama-cpp-baseline
+          key: cpu-inference-${{ runner.os }}-qwen035-q4km-fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526-llama-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+      - name: Download and verify Qwen model for per-tensor profiling
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s Qwen3.5-0.8B-Q4_K_M.gguf ]; then
+            curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+              --output Qwen3.5-0.8B-Q4_K_M.gguf \
+              https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+          fi
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          model = Path("Qwen3.5-0.8B-Q4_K_M.gguf")
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          digest = hashlib.sha256()
+          with model.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          if actual != expected:
+              raise SystemExit(f"Qwen GGUF SHA-256 mismatch: {actual}")
+          print(f"Verified model bytes={model.stat().st_size}, sha256={actual}")
+          PY
+      - name: Configure native per-tensor profiling build
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=ON -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON -DINFERENCE_ENABLE_LLAMA_BRICKS=OFF -DINFERENCE_USE_LLAMA_BRICKS=OFF
+      - name: Build native per-tensor profiling executable
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        run: cmake --build build --config Release --parallel 4 --target inference_generate
+      - name: Capture native Qwen per-tensor hot paths
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee qwen35_profile_short.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee qwen35_profile_long.log
+      - name: Validate and summarize Qwen hot-path profiles
+        if: contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          summary = []
+          for filename in ("qwen35_profile_short.log", "qwen35_profile_long.log"):
+              path = Path(filename)
+              text = path.read_text(encoding="utf-8", errors="replace")
+              if "KERNEL_PROFILE_ENABLED=1" not in text:
+                  raise SystemExit(f"{filename}: per-tensor profiling was not enabled")
+              phases = {}
+              phase = None
+              for line in text.splitlines():
+                  if line.startswith("KERNEL_PROFILE_PHASE="):
+                      phase = line.split("=", 1)[1]
+                      phases.setdefault(phase, [])
+                  elif line.startswith("KERNEL_PROFILE_TENSOR=") and phase:
+                      phases[phase].append(line)
+              if not phases.get("PREFILL") or not phases.get("DECODE"):
+                  raise SystemExit(f"{filename}: missing prefill or decode tensor profile")
+              summary.append(f"PROFILE_FILE={filename}")
+              for name in ("PREFILL", "DECODE"):
+                  summary.append(f"PROFILE_PHASE={name} ROWS={len(phases[name])}")
+                  summary.extend(phases[name][:30])
+          Path("qwen35_profile_summary.txt").write_text("\n".join(summary) + "\n", encoding="utf-8")
+          print("\n".join(summary))
+          PY
+      - name: Publish native Qwen per-tensor profiling artifacts
+        if: always() && contains(github.event.head_commit.message, '[profile-only]') && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen35-hot-path-profile-${{ github.run_id }}
+          path: |
+            qwen35_profile_short.log
+            qwen35_profile_long.log
+            qwen35_profile_summary.txt
+          if-no-files-found: warn
+          retention-days: 7
