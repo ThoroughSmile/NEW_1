@@ -168,7 +168,7 @@ void test_gdn_parallel_prefill_matches_sequential_tokens() {
 
 
 void test_gdn_value_tiled_prefill_matches_scalar_reference() {
-    constexpr std::size_t heads = 2;
+    constexpr std::size_t heads = 16;
     constexpr std::size_t dimension = 128;
     const std::array<std::size_t, 3> lengths{31, 32, 33};
 
