@@ -2,30 +2,31 @@
 
 ## Hardware strategy
 
-### Primary candidate: full-graph multi-GPU Vulkan
+### Primary Windows GPU backend: full-graph Direct3D 11
 
-The full upstream ggml scheduler is the primary GPU candidate. The matched benchmark explicitly enumerates the backend devices and passes the selected device list to the model loader. It does not rely on upstream's default device selection, because upstream's default layer-split path omits integrated GPUs when it finds a discrete GPU.
+The Windows target now has a complete upstream llama.cpp D3D11 runtime path. It is a full ggml backend, not a NEW_1 projection adapter. The backend is pinned to `koza-coder/llama.cpp-directx11` commit `5c7087e4484287aa795db6ad51e0ce90eb59331a`.
 
-The benchmark exposes three hardware profiles: Radeon-only, Intel-only, and Radeon-plus-Intel. In the dual-GPU profile both adapters are passed explicitly. With `tensor_split=nullptr`, upstream's layer loader allocates model weights according to each selected device's reported free memory. The scheduler owns weight placement, activation transfers and graph execution. This avoids NEW_1's initial one-graph-per-projection dispatch pattern.
+The D3D11 path is selected with:
 
-The selected Radeon discrete GPU contributes its dedicated graphics-memory heap and compute path. The UHD 620 contributes a separate integrated-GPU execution device. Their layer allocation is handled by the scheduler rather than assigning the same percentage of work to each device.
+```powershell
+-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON
+-DINFERENCE_LLAMA_CPP_D3D11=ON
+-DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=OFF
+```
 
-### Secondary experiment: NEW_1 direct-projection adapter
+At runtime, `GGML_D3D11_ONLY=Radeon` restricts adapter enumeration to the Radeon adapter. The full ggml scheduler owns model-weight placement, graph execution and synchronization. Operators unsupported by the GPU backend remain eligible for the CPU backend, so recurrent operations and other graph nodes do not need to be reimplemented in NEW_1 before the runtime can execute a model.
 
-The custom adapter is retained as an experiment, not yet the primary performance path. It selects one device: AMD discrete Radeon first, then Intel integrated graphics. Its profiles are:
+This backend targets Direct3D 11 feature level 11_0 and uses Windows' D3D11/DXGI APIs. It does not require Vulkan, ROCm, CUDA or a vendor compute SDK. The target Radeon R7 M460 has not yet been validated with this backend; compilation and API compatibility are not performance or correctness proof on that physical device.
 
-- **AMD discrete:** Q8_0, Q4_K, Q5_K and Q6_K projections; weight cache based on free dedicated VRAM, reserving 512 MiB and capped at 3 GiB; eligible from batch size 1.
-- **Intel integrated:** the same supported projection types; weight cache capped at 768 MiB; eligible from batch size 32.
+### Protected CPU runtime
 
-Software Vulkan devices are rejected. Unsupported operations and cache misses return to the CPU path.
+The custom NEW_1 Qwen3.5 executor and the pinned llama.cpp CPU runtime remain available. The CPU-only llama.cpp runtime is the fallback reference and does not initialize Vulkan. The D3D11 runtime is an optional complete inference engine selected separately; it does not replace the existing CPU default until real-model output correctness and target-hardware stability are confirmed.
 
-The projection-granular adapter still submits most matrix operations as separate graphs, which is why the full-graph scheduler remains the primary GPU candidate. The custom Qwen3.5 step path now joins split QKV/gate and beta/alpha projections when they share the same normalized activation. The Vulkan dispatch is attempted before the narrower CPU fusion checks, so all backend-supported Q8_0, Q4_K, Q5_K and Q6_K pairs (including Q6_K + Q6_K) can use one graph and one activation upload. The custom CPU fusion remains limited to its measured Q4_K/Q6_K kernels. Prefill already joins QKV/gate and now also joins beta/alpha. This reduces dispatch overhead without changing model weights or recurrent math, but it is not yet a measured end-to-end speedup. We will not promote the adapter unless the matched benchmark proves it is faster.
+### Experimental Vulkan path
 
-## Why this hardware split
+The previous NEW_1 Vulkan adapter offloaded individual quantized linear projections and copied activations/results between CPU and GPU around each graph submission. It initialized Vulkan during model construction and has now demonstrated a native access violation on the target Windows/Radeon setup. It is not the primary Windows GPU path and must not be used as the qualification gate for the D3D11 runtime.
 
-The AMD Radeon adapter is treated as a discrete GPU with its own graphics-memory heap. The Intel UHD 620 is an integrated GPU that shares system memory. Keeping both visible to the full-graph scheduler gives it the option to distribute layers across their separate compute and memory resources.
-
-Both profiles use the pinned upstream ggml Vulkan implementation for quantized matrix operations. NEW_1 continues to own its model loader, Qwen3.5 execution, CPU fallback, sampling and runtime.
+The complete upstream llama.cpp Vulkan backend remains available as a separate research comparison when built explicitly, but it is disabled in the D3D11 configuration.
 
 ## Benchmark output
 
