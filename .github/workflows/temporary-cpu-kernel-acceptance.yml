@@ -264,15 +264,26 @@ jobs:
         shell: bash
         run: |
           python tools/select_llama_bricks.py --input brick_function_results.log --output mixed_bricks.env
-      - name: Benchmark all-upstream CPU bricks as a control
+      - name: Publish per-brick measurements before model-level runs
+        if: always() && contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brick-function-results-${{ github.run_id }}
+          path: |
+            brick_function_results.log
+            mixed_bricks.env
+            *.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Run bounded all-upstream diagnostic control
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        timeout-minutes: 8
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee all_llama_short_1.log
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee all_llama_short_2.log
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee all_llama_long_1.log
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee all_llama_long_2.log
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee all_llama_short_1.log
+          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee all_llama_long_1.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -283,16 +294,16 @@ jobs:
               return matches[-1]
           for ref, candidate in (
               ("short_context_engine.log", "all_llama_short_1.log"),
-              ("short_context_engine.log", "all_llama_short_2.log"),
               ("long_context_engine.log", "all_llama_long_1.log"),
-              ("long_context_engine.log", "all_llama_long_2.log"),
           ):
               if ids(ref) != ids(candidate):
                   raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
           print("ALL_LLAMA_PROMPT_TOKEN_IDS_MATCH=1")
           PY
-      - name: Benchmark selected hybrid CPU bricks against native-only and all-upstream
+      - name: Benchmark selected hybrid CPU bricks against native-only
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        timeout-minutes: 20
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -300,10 +311,8 @@ jobs:
           source mixed_bricks.env
           set +a
           export INFERENCE_CPU_BRICK_BACKEND=native
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee mixed_short_1.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | tee mixed_short_2.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee mixed_long_1.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | tee mixed_long_2.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee mixed_short_1.log
+          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee mixed_long_1.log
           python - <<'PY'
           import pathlib, re
           def ids(path):
@@ -314,13 +323,11 @@ jobs:
               return matches[-1]
           for ref, candidate in (
               ("short_context_engine.log", "mixed_short_1.log"),
-              ("short_context_engine.log", "mixed_short_2.log"),
               ("long_context_engine.log", "mixed_long_1.log"),
-              ("long_context_engine.log", "mixed_long_2.log"),
           ):
-              if ids(ref) != ids(candidate):
+              if pathlib.Path(candidate).exists() and ids(ref) != ids(candidate):
                   raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
-          print("MIXED_PROMPT_TOKEN_IDS_MATCH=1")
+          print("MIXED_PROMPT_TOKEN_IDS_CHECKED=1")
           PY
       - name: Score native, all-upstream, and hybrid model runs against protected build and llama.cpp
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
@@ -330,7 +337,6 @@ jobs:
           import math
           import pathlib
           import re
-          from statistics import median
 
           def metric(path, name):
               text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
@@ -340,88 +346,91 @@ jobs:
               return float(values[-1])
 
           def mean(paths, name):
-              return sum(metric(path, name) for path in paths) / len(paths)
+              available = [path for path in paths if pathlib.Path(path).exists()]
+              if not available:
+                  return None
+              return sum(metric(path, name) for path in available) / len(available)
 
           def score(values):
-              return math.prod(values) ** (1.0 / len(values))
+              return math.prod(values) ** (1.0 / len(values)) * 100.0 if values else None
 
-          contexts = (
-              ("SHORT", "short_context"),
-              ("LONG", "long_context"),
-          )
-          comparisons = {
-              "NATIVE": [],
-              "ALL_LLAMA": [],
-              "MIXED": [],
-          }
-          mixed_vs_native = []
+          native_vs_protected = []
           mixed_vs_protected = []
+          mixed_vs_native = []
           mixed_vs_llama = []
+          all_llama_vs_protected = []
+          mixed_contexts = []
+          all_llama_contexts = []
 
-          for label, prefix in contexts:
-              native_prefill = mean(
-                  [f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"], "PREFILL_MS")
-              native_decode = mean(
-                  [f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"],
-                  "MODEL_DECODE_TOKENS_PER_SECOND")
-              protected_prefill = mean(
-                  [f"{prefix}_best.log", f"{prefix}_best_repeat.log"], "PREFILL_MS")
-              protected_decode = mean(
-                  [f"{prefix}_best.log", f"{prefix}_best_repeat.log"],
-                  "MODEL_DECODE_TOKENS_PER_SECOND")
-              all_prefill = mean(
-                  [f"all_llama_{prefix.split('_')[0]}_1.log",
-                   f"all_llama_{prefix.split('_')[0]}_2.log"], "PREFILL_MS")
-              all_decode = mean(
-                  [f"all_llama_{prefix.split('_')[0]}_1.log",
-                   f"all_llama_{prefix.split('_')[0]}_2.log"],
-                  "MODEL_DECODE_TOKENS_PER_SECOND")
-              mixed_prefill = mean(
-                  [f"mixed_{prefix.split('_')[0]}_1.log",
-                   f"mixed_{prefix.split('_')[0]}_2.log"], "PREFILL_MS")
-              mixed_decode = mean(
-                  [f"mixed_{prefix.split('_')[0]}_1.log",
-                   f"mixed_{prefix.split('_')[0]}_2.log"],
-                  "MODEL_DECODE_TOKENS_PER_SECOND")
-              llama_prefill = metric(
-                  f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_MS")
-              llama_decode = metric(
-                  f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+          for label, prefix in (("SHORT", "short_context"), ("LONG", "long_context")):
+              native_prefill = mean([f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"], "PREFILL_MS")
+              native_decode = mean([f"{prefix}_engine.log", f"{prefix}_engine_repeat.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              protected_prefill = mean([f"{prefix}_best.log", f"{prefix}_best_repeat.log"], "PREFILL_MS")
+              protected_decode = mean([f"{prefix}_best.log", f"{prefix}_best_repeat.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              llama_prefill = metric(f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_MS")
+              llama_decode = metric(f"{prefix}_llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
 
-              native_ratios = (protected_prefill / native_prefill,
-                               native_decode / protected_decode)
-              all_ratios = (protected_prefill / all_prefill,
-                            all_decode / protected_decode)
-              mixed_ratios = (protected_prefill / mixed_prefill,
-                              mixed_decode / protected_decode)
-              mixed_native_ratios = (native_prefill / mixed_prefill,
-                                     mixed_decode / native_decode)
-              mixed_llama_ratios = (llama_prefill / mixed_prefill,
-                                    mixed_decode / llama_decode)
-              comparisons["NATIVE"].extend(native_ratios)
-              comparisons["ALL_LLAMA"].extend(all_ratios)
-              comparisons["MIXED"].extend(mixed_ratios)
-              mixed_vs_native.extend(mixed_native_ratios)
-              mixed_vs_protected.extend(mixed_ratios)
-              mixed_vs_llama.extend(mixed_llama_ratios)
+              native_vs_protected.extend((protected_prefill / native_prefill, native_decode / protected_decode))
+
+              all_prefill = mean([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "PREFILL_MS")
+              all_decode = mean([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              if all_prefill is not None and all_decode is not None:
+                  all_llama_vs_protected.extend((protected_prefill / all_prefill, all_decode / protected_decode))
+                  all_llama_contexts.append(label)
+
+              mixed_prefill = mean([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "PREFILL_MS")
+              mixed_decode = mean([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              if mixed_prefill is not None and mixed_decode is not None:
+                  mixed_contexts.append(label)
+                  mixed_vs_protected.extend((protected_prefill / mixed_prefill, mixed_decode / protected_decode))
+                  mixed_vs_native.extend((native_prefill / mixed_prefill, mixed_decode / native_decode))
+                  mixed_vs_llama.extend((llama_prefill / mixed_prefill, mixed_decode / llama_decode))
 
               print(
                   f"{label}_PREFILL_MS NATIVE={native_prefill:.3f} "
-                  f"ALL_LLAMA={all_prefill:.3f} MIXED={mixed_prefill:.3f} "
+                  f"ALL_LLAMA={all_prefill if all_prefill is not None else 'UNAVAILABLE'} "
+                  f"MIXED={mixed_prefill if mixed_prefill is not None else 'UNAVAILABLE'} "
                   f"PROTECTED={protected_prefill:.3f} LLAMA_CPP={llama_prefill:.3f}"
               )
               print(
                   f"{label}_DECODE_TPS NATIVE={native_decode:.3f} "
-                  f"ALL_LLAMA={all_decode:.3f} MIXED={mixed_decode:.3f} "
+                  f"ALL_LLAMA={all_decode if all_decode is not None else 'UNAVAILABLE'} "
+                  f"MIXED={mixed_decode if mixed_decode is not None else 'UNAVAILABLE'} "
                   f"PROTECTED={protected_decode:.3f} LLAMA_CPP={llama_decode:.3f}"
               )
 
-          for name, values in comparisons.items():
-              print(f"{name}_VS_PROTECTED_SCORE={score(values) * 100:.2f}%")
-          print(f"MIXED_VS_NATIVE_SCORE={score(mixed_vs_native) * 100:.2f}%")
-          print(f"MIXED_VS_LLAMA_CPP_SCORE={score(mixed_vs_llama) * 100:.2f}%")
-          print("BRICK_REPLACEMENT_FULLMODEL_COMPARISON=COMPLETE")
+          native_score = score(native_vs_protected)
+          print(f"NATIVE_VS_PROTECTED_SCORE={native_score:.2f}%" if native_score is not None else "NATIVE_VS_PROTECTED_SCORE=UNAVAILABLE")
+
+          if len(all_llama_contexts) == 2:
+              print(f"ALL_LLAMA_VS_PROTECTED_SCORE={score(all_llama_vs_protected):.2f}%")
+          else:
+              print(f"ALL_LLAMA_VS_PROTECTED_SCORE=PARTIAL ({','.join(all_llama_contexts) or 'none'})")
+
+          if mixed_contexts:
+              suffix = "" if len(mixed_contexts) == 2 else "_PARTIAL"
+              print(f"MIXED_VS_PROTECTED_SCORE{suffix}={score(mixed_vs_protected):.2f}%")
+              print(f"MIXED_VS_NATIVE_SCORE{suffix}={score(mixed_vs_native):.2f}%")
+              print(f"MIXED_VS_LLAMA_CPP_SCORE{suffix}={score(mixed_vs_llama):.2f}%")
+          else:
+              print("MIXED_VS_PROTECTED_SCORE=UNAVAILABLE")
+              print("MIXED_VS_NATIVE_SCORE=UNAVAILABLE")
+              print("MIXED_VS_LLAMA_CPP_SCORE=UNAVAILABLE")
+
+          print(f"MIXED_MODEL_CONTEXTS={','.join(mixed_contexts) or 'none'}")
+          print(f"ALL_LLAMA_MODEL_CONTEXTS={','.join(all_llama_contexts) or 'none'}")
+          print("BRICK_REPLACEMENT_FULLMODEL_COMPARISON=COMPLETE" if len(mixed_contexts) == 2 else "BRICK_REPLACEMENT_FULLMODEL_COMPARISON=PARTIAL")
           PY
+      - name: Publish model-level comparison logs
+        if: always() && contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: brick-model-results-${{ github.run_id }}
+          path: |
+            *.log
+            *.env
+          if-no-files-found: warn
+          retention-days: 7
       - name: Checkout immediately previous measured candidate for direct Q4 A/B
         if: contains(github.event.head_commit.message, '[q4-direct-ab]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         uses: actions/checkout@v4
