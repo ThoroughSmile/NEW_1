@@ -866,7 +866,8 @@ void ggml_q6_k_matmul_f32_avx2(
 
 
 // Four-row Q6_K layout and AVX2 matrix-vector kernel adapted from
-// ik_llama.cpp (MIT), pinned at 42998ef142799c66f7ef42e920228913e2786cf5.
+// ik_llama.cpp, pinned at 42998ef142799c66f7ef42e920228913e2786cf5.
+// MIT license: THIRD_PARTY_LICENSES/ik_llama.cpp-MIT.txt.
 // This is a lossless repack: four 210-byte Q6_K blocks become one 840-byte
 // block with the four rows interleaved for shared activation/scale work.
 namespace {
