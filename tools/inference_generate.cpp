@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
                   << "MODEL_DECODE_MS=" << model_decode_ms << '\n'
                   << "MODEL_DECODE_TOKENS_PER_SECOND=" << model_tokens_per_second << '\n'
                   << "DECODED_F32_WEIGHT_CACHE_BYTES=" << model->weights().decoded_bytes() << '\n'
+                  << "Q6K_R4_PACKED_CACHE_BYTES=" << model->weights().q6k_r4_cached_bytes() << '\n'
                   << "DECODED_F32_WEIGHT_TENSOR_COUNT=" << model->weights().cached_tensor_count() << '\n'
                   << "CPU_WORKER_POOL_SIZE=" << inference::CpuThreadPool::instance().concurrency() << '\n';
         for (const auto& [type, totals] : model->weights().decoded_cache_by_ggml_type()) {
