@@ -54,10 +54,10 @@ if (-not $gitCommand) { throw "Git was not found on PATH." }
 function Test-VulkanSdkRoot {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $root = $Path.Trim().TrimEnd('\\')
+    $root = $Path.Trim().TrimEnd([char[]]@(92, 47))
     return (
-        (Test-Path -LiteralPath (Join-Path $root "Include\\vulkan\\vulkan.h")) -and
-        (Test-Path -LiteralPath (Join-Path $root "Lib\\vulkan-1.lib"))
+        (Test-Path -LiteralPath (Join-Path $root "Include/vulkan/vulkan.h")) -and
+        (Test-Path -LiteralPath (Join-Path $root "Lib/vulkan-1.lib"))
     )
 }
 
@@ -79,7 +79,31 @@ function Find-VulkanSdkRoot {
     foreach ($parent in $sdkParents) {
         if (Test-Path -LiteralPath $parent -PathType Container) {
             $versionedDirectories = Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^\\d+\\.\\d+\\.\\d+(\\.\\d+)?
+                Where-Object { $_.Name -match '^\d+\.\d+\.\d+(\.\d+)?$' } |
+                Sort-Object { [version]$_.Name } -Descending
+            foreach ($directory in $versionedDirectories) {
+                $candidates += $directory.FullName
+            }
+        }
+    }
+
+    foreach ($candidate in ($candidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (Test-VulkanSdkRoot -Path $candidate) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+
+    return $null
+}
+
+$vulkanSdkRoot = Find-VulkanSdkRoot
+if (-not $vulkanSdkRoot) {
+    throw "No usable Vulkan SDK installation was detected. The AMD driver/runtime alone is not enough to compile Vulkan support. Install the Windows x64 Vulkan SDK from https://vulkan.lunarg.com/sdk/home, then run this script again."
+}
+
+$env:VULKAN_SDK = $vulkanSdkRoot
+$env:PATH = (Join-Path $vulkanSdkRoot "Bin") + [IO.Path]::PathSeparator + $env:PATH
+Write-Host "Vulkan SDK detected: $vulkanSdkRoot" -ForegroundColor Green
 
 $cmakeVersionText = (& cmake --version | Select-Object -First 1)
 if ($cmakeVersionText -notmatch 'cmake version ([0-9]+\.[0-9]+\.[0-9]+)') {
