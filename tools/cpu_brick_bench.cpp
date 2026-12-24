@@ -621,7 +621,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
         // F32 is already in the native representation; routing this no-op/copy
         // path through the adapter cannot create a useful quantized-kernel win.
         if (type == 0U) {
-            std::cout << "BRICK name=dequantize.type_0 STATUS=F32_NATIVE_PATH DECISION=KEEP_NATIVE\\n";
+            std::cout << "BRICK name=dequantize.type_0 STATUS=F32_NATIVE_PATH DECISION=KEEP_NATIVE\n";
             continue;
         }
         if (descriptor->dimensions.empty()
@@ -629,7 +629,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
             || descriptor->dimensions.size() < 2U
             || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
             std::cout << "BRICK name=dequantize.type_" << type
-                      << " STATUS=SIZE_OVERFLOW DECISION=BLOCKED\\n";
+                      << " STATUS=SIZE_OVERFLOW DECISION=BLOCKED\n";
             continue;
         }
         const auto input_features = static_cast<std::size_t>(descriptor->dimensions[0]);
@@ -641,7 +641,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
             || *row_bytes > payload.size() / measured_rows
             || input_features > std::numeric_limits<std::size_t>::max() / measured_rows) {
             std::cout << "BRICK name=dequantize.type_" << type
-                      << " STATUS=INVALID_ROW_LAYOUT DECISION=BLOCKED\\n";
+                      << " STATUS=INVALID_ROW_LAYOUT DECISION=BLOCKED\n";
             continue;
         }
         const auto output_size = input_features * measured_rows;

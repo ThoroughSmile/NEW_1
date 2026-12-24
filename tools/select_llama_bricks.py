@@ -69,7 +69,7 @@ def main() -> int:
         if not line.startswith("BRICK name="):
             continue
         seen_rows += 1
-        match = re.search(r"\\bname=([^\\s]+)", line)
+        match = re.search(r"\bname=([^\s]+)", line)
         if not match:
             continue
         name = match.group(1)
@@ -84,7 +84,7 @@ def main() -> int:
             continue
 
         if variable.startswith(BATCHED_TYPE_PREFIXES):
-            batch_match = re.search(r"\\.batch_(\\d+)(?:\\.|$)", name)
+            batch_match = re.search(r"\.batch_(\d+)(?:\.|$)", name)
             if batch_match is None:
                 blocked.append(f"{name}: missing batch-size measurement")
                 continue
@@ -137,7 +137,7 @@ def main() -> int:
     ]
     for variable in sorted(selected):
         lines.append(f"export {variable}=llama")
-    args.output.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+    args.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print(f"BRICK_ROWS_MEASURED={seen_rows}")
     print(f"BRICK_FAMILIES_REPLACED={len(selected)}")
