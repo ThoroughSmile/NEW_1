@@ -98,3 +98,4 @@ jobs:
           path: |
             upstream-results.txt
             ik-results.txt
+            benchmark-comparison.md
