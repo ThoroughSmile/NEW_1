@@ -76,7 +76,11 @@ jobs:
           Copy-Item $custom.FullName $bin
           Copy-Item $reference.FullName $bin
           $vswhere = Join-Path $env:ProgramFiles "Microsoft Visual Studio/Installer/vswhere.exe"
-          if (-not (Test-Path $vswhere)) { $vswhere = Join-Path \${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe" }
+          if (-not (Test-Path $vswhere)) {
+            $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+            if ([string]::IsNullOrWhiteSpace($programFilesX86)) { throw "Program Files (x86) was not found." }
+            $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio/Installer/vswhere.exe"
+          }
           $vsRoot = & $vswhere -latest -property installationPath
           if (-not $vsRoot) { throw "Visual Studio C++ runtime source was not found." }
           $redistRoot = Join-Path $vsRoot "VC/Redist/MSVC"
