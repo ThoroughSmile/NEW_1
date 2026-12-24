@@ -1587,8 +1587,11 @@ void test_q5k_q6k_projections_use_bounded_scratch() {
 }
 
 void test_q6k_four_row_output_projection_matches_reference() {
-    constexpr std::size_t rows = 4U;
-    constexpr std::size_t columns = 256U;
+    // Two 256-value blocks across two four-row groups exercise both the
+    // per-block R4 layout and the row-group output traversal.
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t row_bytes = 420U;
     inference::GGUFLoadedModel model;
     model.file.tensor_ranges_validated = true;
     model.file.tensor_data_offset = 64;
@@ -1600,12 +1603,14 @@ void test_q6k_four_row_output_projection_matches_reference() {
     embedding.ggml_type = 14U;
     embedding.offset = 0U;
     embedding.absolute_file_offset = 64U;
-    embedding.byte_size = rows * 210U;
+    embedding.byte_size = rows * row_bytes;
     model.file.tensors.push_back(embedding);
     for (std::size_t row = 0; row < rows; ++row) {
-        append_q6k_row(
-            model.tensor_storage,
-            static_cast<std::uint8_t>(row * 37U + 11U));
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q6k_row(
+                model.tensor_storage,
+                static_cast<std::uint8_t>(row * 37U + block * 53U + 11U));
+        }
     }
     model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
 
@@ -1623,7 +1628,7 @@ void test_q6k_four_row_output_projection_matches_reference() {
     std::vector<float> decoded(columns);
     for (std::size_t row = 0; row < rows; ++row) {
         inference::dequantize_ggml_to_f32(
-            14U, payload.subspan(row * 210U, 210U), decoded);
+            14U, payload.subspan(row * row_bytes, row_bytes), decoded);
         float expected = 0.0F;
         float absolute_dot_bound = 0.0F;
         for (std::size_t feature = 0; feature < columns; ++feature) {
@@ -1632,8 +1637,13 @@ void test_q6k_four_row_output_projection_matches_reference() {
             absolute_dot_bound += std::abs(product);
         }
         const float tolerance = 0.012F * absolute_dot_bound + 0.01F;
-        require(std::abs(output[row] - expected) <= tolerance,
-                "four-row Q6_K output projection matches decoded weight reference");
+        if (std::abs(output[row] - expected) > tolerance) {
+            throw std::runtime_error(
+                "four-row Q6_K output projection mismatch at row "
+                + std::to_string(row) + ": actual=" + std::to_string(output[row])
+                + ", expected=" + std::to_string(expected)
+                + ", tolerance=" + std::to_string(tolerance));
+        }
     }
 
     const auto capabilities = inference::detect_cpu_capabilities();
@@ -1649,6 +1659,7 @@ void test_q6k_four_row_output_projection_matches_reference() {
     require(weights.decoded_bytes() == 0U,
             "four-row Q6_K output projection retains quantized weights");
 }
+
 
 void test_linear_projection_uses_gguf_weight_layout() {
     const auto model = make_model();
