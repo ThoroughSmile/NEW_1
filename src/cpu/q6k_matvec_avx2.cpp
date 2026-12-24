@@ -893,12 +893,12 @@ void q6k_r4_rows_q8k(
     const __m256i low_nibble = _mm256_set1_epi8(0x0f);
     const __m256i high_bits = _mm256_set1_epi8(0x30);
     const __m256i one = _mm256_set1_epi16(1);
+    static constexpr std::uint8_t k_byte_shuffle[32] = {
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+    };
     const __m256i byte_shuffle = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(
-            std::array<std::uint8_t, 32>{
-                0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
-                0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
-            }.data()));
+        reinterpret_cast<const __m256i*>(k_byte_shuffle));
 
     for (std::size_t group = group_begin; group < group_end; ++group) {
         const auto* group_data = packed_base
@@ -1053,8 +1053,6 @@ void ggml_q6_k_repack_rows_r4_avx2(
                 std::memcpy(&packed->d[row], source + 208U, sizeof(std::uint16_t));
 
                 std::array<std::uint8_t, block_elements> logical{};
-                const auto* ql = source;
-                const auto* qh = source + 128U;
                 for (std::size_t half = 0; half < 2U; ++half) {
                     for (std::size_t lane = 0; lane < 32U; ++lane) {
                         const auto low0 = q6_u8(encoded, source_offset + half * 64U + lane);
@@ -1074,8 +1072,8 @@ void ggml_q6_k_repack_rows_r4_avx2(
                 for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
                     const auto scale0 = q6_u8(encoded, source_offset + 192U + subblock * 2U);
                     const auto scale1 = q6_u8(encoded, source_offset + 193U + subblock * 2U);
-                    packed->scales[8U * subblock + row] = static_cast<std::int8_t>(scale0);
-                    packed->scales[8U * subblock + row + 4U] = static_cast<std::int8_t>(scale1);
+                    packed->scales[8U * subblock + row] = std::bit_cast<std::int8_t>(scale0);
+                    packed->scales[8U * subblock + row + 4U] = std::bit_cast<std::int8_t>(scale1);
 
                     for (std::size_t lane = 0; lane < 4U; ++lane) {
                         const std::size_t base = 32U * subblock + lane;
@@ -1106,8 +1104,6 @@ void ggml_q6_k_repack_rows_r4_avx2(
                                 | ((logical[base + 28U] >> 4U) << 6U));
                     }
                 }
-                (void)ql;
-                (void)qh;
             }
         }
     }
