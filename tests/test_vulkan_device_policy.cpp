@@ -54,6 +54,12 @@ int main() {
                       intel_class, 6ULL * gib, 16ULL * gib) == 768ULL * mib,
                   "Intel integrated cache must stay bounded.");
     ok &= require(inference::vulkan_device_weight_cache_limit(
+                      amd_class, 0, 4ULL * gib) == 0,
+                  "A genuine zero-free-VRAM report must disable AMD weight caching.");
+    ok &= require(inference::vulkan_device_weight_cache_limit(
+                      intel_class, 0, 16ULL * gib) == 0,
+                  "A genuine zero-free-memory report must disable Intel weight caching.");
+    ok &= require(inference::vulkan_device_weight_cache_limit(
                       VulkanDeviceClass::unsupported, 4ULL * gib, 4ULL * gib) == 0,
                   "Unsupported devices must receive no GPU weight cache.");
 
