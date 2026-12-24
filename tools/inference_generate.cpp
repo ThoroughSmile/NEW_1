@@ -351,6 +351,8 @@ int main(int argc, char** argv) {
                   << "VULKAN_AVAILABLE=" << (vulkan_after_benchmark.available ? 1 : 0) << '\n'
                   << "VULKAN_DISABLED_AFTER_ERROR=" << (vulkan_after_benchmark.disabled_after_error ? 1 : 0) << '\n'
                   << "VULKAN_DEVICE=" << vulkan_after_benchmark.device_name << '\n'
+                  << "VULKAN_DEVICE_CLASS=" << vulkan_after_benchmark.device_class << '\n'
+                  << "VULKAN_MINIMUM_BATCH_SIZE=" << vulkan_after_benchmark.minimum_batch_size << '\n'
                   << "VULKAN_DIAGNOSTIC=" << vulkan_after_benchmark.diagnostic << '\n'
                   << "VULKAN_WEIGHT_CACHE_LIMIT_BYTES=" << vulkan_after_benchmark.weight_cache_limit_bytes << '\n'
                   << "VULKAN_WEIGHT_CACHED_BYTES=" << vulkan_after_benchmark.cached_weight_bytes << '\n'
