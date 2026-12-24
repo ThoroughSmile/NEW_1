@@ -41,3 +41,7 @@ After the first whole-runtime result, try other replacement boundaries rather th
 2. Run a second complete-runtime candidate only if it offers a genuinely different execution approach or a meaningful compatibility/performance advantage.
 
 Experiments stay on isolated branches. Only measured, working improvements are eligible for promotion to `main`.
+
+## Validation status
+
+The branch-registration merge ran the ordinary Windows/Linux build and test checks, but its merge commit message did not contain the `[ik-runtime-swap]` and `[fullmodel]` workflow markers. Consequently, the complete-runtime benchmark and scoring steps were skipped; that run is not a performance result. The matched full-model benchmark must be run from this branch before this replacement can be accepted or rejected.
