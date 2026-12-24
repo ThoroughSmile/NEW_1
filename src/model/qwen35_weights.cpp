@@ -520,6 +520,7 @@ void Qwen35WeightStore::linear(
                         payload, output_features, input_features, repacked);
                     cached = q6k_r4_cache_.emplace(
                         std::string(weight_name), std::move(repacked)).first;
+                    q6k_r4_cached_bytes_ += cached->second.size();
                 }
                 ggml_q6_k_matvec_r4_f32_avx2(
                     cached->second, output_features, input_features, input, output);
