@@ -1,29 +1,29 @@
 # Hardware-targeted GPU execution
 
-## Device priority
+## Hardware strategy
 
-The hybrid runtime uses this order when multiple supported Vulkan devices are present:
+### Primary candidate: full-graph multi-GPU Vulkan
 
-1. **AMD discrete Radeon GPU** — preferred. The Radeon 530 is the target device. Quantized Q8_0, Q4_K, Q5_K and Q6_K projections are eligible during both prefill and single-token decode. Packed weights remain resident in dedicated VRAM. The cache policy reserves 512 MiB and allows up to 3 GiB for model weights when the driver reports sufficient memory.
-2. **Intel integrated GPU** — fallback when no supported AMD discrete Radeon is present. Quantized projections are eligible from a 32-token batch. The shared-memory weight cache is capped at 768 MiB.
+The full upstream ggml scheduler is the primary GPU candidate. The matched benchmark requests all model layers on all available GPU devices and uses layer splitting. With both adapters enabled, this includes the AMD Radeon 530 and Intel UHD 620 together. The scheduler owns weight placement, activation transfers and graph execution. This avoids NEW_1's initial one-graph-per-projection dispatch pattern.
 
-Software Vulkan devices are never selected. If neither target is present, the CPU execution path remains active.
+The Radeon 530 contributes its discrete graphics-memory heap and GCN compute path. The UHD 620 contributes a separate integrated-GPU execution device. Their layer allocation is handled by the scheduler rather than assigning the same percentage of work to each device.
 
-## Why the two profiles differ
+### Secondary experiment: NEW_1 direct-projection adapter
 
-The Radeon 530 is a discrete GCN GPU with its own graphics-memory heap. Its execution profile therefore keeps quantized projection weights resident and allows batch-one decode dispatch.
+The custom adapter is retained as an experiment, not yet the primary performance path. It selects one device: AMD discrete Radeon first, then Intel integrated graphics. Its profiles are:
 
-The UHD 620 is an integrated Gen9.5 GPU that shares system memory. Its profile is limited to larger prefill batches. It is not treated as equivalent to the Radeon discrete adapter.
+- **AMD discrete:** Q8_0, Q4_K, Q5_K and Q6_K projections; weight cache based on free dedicated VRAM, reserving 512 MiB and capped at 3 GiB; eligible from batch size 1.
+- **Intel integrated:** the same supported projection types; weight cache capped at 768 MiB; eligible from batch size 32.
 
-Both profiles use the pinned upstream ggml Vulkan implementation for quantized matrix operations. The engine continues to own the model loader, Qwen3.5 execution, CPU fallback, sampling and runtime.
+Software Vulkan devices are rejected. Unsupported operations and cache misses return to the CPU path.
 
-## Current execution scope
+The AMD adapter's single-projection graph submission is precisely why the full-graph scheduler is the primary candidate. We will not promote the adapter unless the matched benchmark proves it is faster.
 
-- Q8_0, Q4_K, Q5_K and Q6_K quantized matrix projections.
-- AMD discrete profile: batch size 1 and above, subject to upstream operation support and the VRAM cache budget.
-- Intel integrated profile: batch size 32 and above.
-- Gated DeltaNet, attention, normalization and sampling remain on the CPU.
-- Unsupported operations, weights that do not fit the configured cache, and failed dispatches return to the CPU path.
+## Why this hardware split
+
+The Radeon 530 is a discrete GCN GPU with its own graphics-memory heap. The UHD 620 is a Gen9.5 integrated GPU that shares system memory. Keeping both visible to the full-graph scheduler gives it the option to distribute layers across their separate compute and memory resources.
+
+Both profiles use the pinned upstream ggml Vulkan implementation for quantized matrix operations. NEW_1 continues to own its model loader, Qwen3.5 execution, CPU fallback, sampling and runtime.
 
 ## Benchmark output
 
