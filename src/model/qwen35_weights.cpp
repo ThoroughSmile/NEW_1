@@ -3,6 +3,7 @@
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/model/dequantize.hpp"
+#include "inference/vulkan/ggml_vulkan_linear.hpp"
 
 #include <limits>
 #include <algorithm>
@@ -11,6 +12,10 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+
+#ifndef INFERENCE_HAS_GGML_VULKAN
+#define INFERENCE_HAS_GGML_VULKAN 0
+#endif
 
 #ifndef INFERENCE_ENABLE_WEIGHT_PROFILING
 #define INFERENCE_ENABLE_WEIGHT_PROFILING 0
@@ -27,7 +32,12 @@ Qwen35WeightStore::Qwen35WeightStore(
     if (!model_.file.tensor_ranges_validated) {
         throw GGUFError("Cannot create CPU weights from a GGUF file with unvalidated tensor ranges.");
     }
+#if INFERENCE_HAS_GGML_VULKAN
+    vulkan_linear_backend_ = std::make_unique<GgmlVulkanLinearBackend>(model_);
+#endif
 }
+
+Qwen35WeightStore::~Qwen35WeightStore() = default;
 
 bool Qwen35WeightStore::has_tensor(std::string_view name) const noexcept {
     return model_.find_tensor(name) != nullptr;
@@ -85,6 +95,16 @@ LinearKernelProfileMap Qwen35WeightStore::kernel_profile() const {
 #else
     return {};
 #endif
+}
+
+GgmlVulkanLinearStats Qwen35WeightStore::vulkan_linear_stats() const {
+#if INFERENCE_HAS_GGML_VULKAN
+    if (vulkan_linear_backend_) return vulkan_linear_backend_->stats();
+#endif
+    GgmlVulkanLinearStats result;
+    result.compiled = false;
+    result.diagnostic = "The upstream ggml Vulkan path is not enabled in this build.";
+    return result;
 }
 
 std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
@@ -249,6 +269,15 @@ void Qwen35WeightStore::linear_concat(
         throw std::invalid_argument(
             "Concatenated linear input/output spans do not match the two weight dimensions.");
     }
+
+#if INFERENCE_HAS_GGML_VULKAN
+    if (vulkan_linear_backend_
+        && batch_size >= GgmlVulkanLinearBackend::minimum_prefill_batch()
+        && vulkan_linear_backend_->try_linear_concat(
+            first_weight_name, second_weight_name, input, batch_size, output)) {
+        return;
+    }
+#endif
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
@@ -502,6 +531,15 @@ void Qwen35WeightStore::linear(
         }
 
         const auto payload = model_.tensor_payload(*descriptor);
+
+#if INFERENCE_HAS_GGML_VULKAN
+        if (vulkan_linear_backend_
+            && batch_size >= GgmlVulkanLinearBackend::minimum_prefill_batch()
+            && vulkan_linear_backend_->try_linear(
+                weight_name, input, batch_size, output)) {
+            return;
+        }
+#endif
 
         if (descriptor->ggml_type == 8) {
 #if INFERENCE_HAS_AVX2_KERNEL

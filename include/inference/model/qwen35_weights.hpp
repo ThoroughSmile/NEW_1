@@ -1,10 +1,12 @@
 #pragma once
 
 #include "inference/model/gguf_model.hpp"
+#include "inference/vulkan/ggml_vulkan_linear.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -38,6 +40,7 @@ public:
     explicit Qwen35WeightStore(
         const GGUFLoadedModel& model,
         std::uint64_t max_decoded_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL);
+    ~Qwen35WeightStore();
 
     [[nodiscard]] const DecodedF32Tensor& tensor(std::string_view name);
     [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
@@ -73,9 +76,11 @@ public:
     // -DINFERENCE_ENABLE_WEIGHT_PROFILING=ON. Normal builds collect no timings.
     void reset_kernel_profile() noexcept;
     [[nodiscard]] LinearKernelProfileMap kernel_profile() const;
+    [[nodiscard]] GgmlVulkanLinearStats vulkan_linear_stats() const;
 
 private:
     const GGUFLoadedModel& model_;
+    std::unique_ptr<GgmlVulkanLinearBackend> vulkan_linear_backend_;
     std::uint64_t max_decoded_bytes_{0};
     std::uint64_t decoded_bytes_{0};
     std::map<std::string, DecodedF32Tensor, std::less<>> tensors_;

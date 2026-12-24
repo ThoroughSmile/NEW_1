@@ -134,3 +134,34 @@ The source is pinned in `third_party/llama.cpp`. See
 [`docs/LLAMA_CPP_FULL_CPU_BACKEND.md`](LLAMA_CPP_FULL_CPU_BACKEND.md) for
 build and matched-benchmark instructions. The native engine remains available
 for side-by-side tests and selective replacement work.
+
+
+## Intel UHD 620 hybrid execution (experimental)
+
+The target machine is an Intel UHD 620 integrated GPU with system-shared
+memory. The first custom GPU path is deliberately narrow: run quantized
+`MUL_MAT` projections for prefill batches of at least 32 tokens through the
+pinned upstream `ggml-vulkan` backend, retaining Q8_0/Q4_K/Q5_K/Q6_K weights
+in a bounded device-side cache. Activation batches are uploaded, one- or
+two-projection graphs are dispatched, and the result tensors are read back
+into the NEW_1 layer executor.
+
+Single-token decode, Gated DeltaNet state updates, full attention, normalization
+and sampling remain on CPU. The dispatcher chooses only an Intel integrated
+Vulkan device, not the discrete Radeon adapter or a software Vulkan device.
+Unsupported formats and graph shapes fall back to the native CPU path. A
+backend error disables further Vulkan attempts for that process and leaves
+CPU execution available.
+
+This avoids treating the UHD 620 like a modern discrete GPU. Large fused
+attention or recurrent-state submissions are not part of the initial plan;
+older Intel integrated Vulkan drivers have shown sensitivity to large
+submissions. The 32-token dispatch threshold and 768 MiB maximum packed-weight
+cache are initial guardrails, not tuned optima.
+
+The runtime reports persistent-weight upload, activation upload, output
+readback, graph submission count, and synchronous graph-compute wall time
+separately. That makes transfer and dispatch overhead visible instead of
+calling all time spent in a GPU path "GPU compute". Promote more operations
+only after same-machine measurements show an end-to-end prefill or decode
+benefit without correctness regressions.

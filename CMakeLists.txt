@@ -14,6 +14,7 @@ option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK 
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build the pinned upstream llama.cpp CPU runtime" OFF)
+option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for the Intel iGPU hybrid projection path" OFF)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -440,7 +441,7 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
     set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
     set(GGML_OPENMP ON CACHE BOOL "" FORCE)
     set(GGML_CUDA OFF CACHE BOOL "" FORCE)
-    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+    set(GGML_VULKAN ${INFERENCE_ENABLE_LLAMA_CPP_VULKAN} CACHE BOOL "" FORCE)
     set(GGML_METAL OFF CACHE BOOL "" FORCE)
     set(GGML_SYCL OFF CACHE BOOL "" FORCE)
     set(GGML_BLAS OFF CACHE BOOL "" FORCE)
@@ -469,4 +470,23 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
 
     add_custom_target(inference_llama_cpp_cpu_runtime
         DEPENDS llama-cli llama-server llama-bench inference_llama_cpp_matched_bench)
+
+    if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
+        if(NOT TARGET ggml-vulkan)
+            message(FATAL_ERROR
+                "INFERENCE_ENABLE_LLAMA_CPP_VULKAN is ON, but upstream ggml-vulkan was not built")
+        endif()
+        target_sources(inference_core PRIVATE src/vulkan/ggml_vulkan_linear.cpp)
+        target_include_directories(inference_core PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
+        target_link_libraries(inference_core PRIVATE ggml)
+        target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_VULKAN=1)
+        message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
+        if(INFERENCE_BUILD_RUNTIME)
+            add_custom_target(inference_hybrid_vulkan_runtime
+                DEPENDS inference_generate inference_daemon inference_llama_cpp_matched_bench)
+        endif()
+    else()
+        target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_VULKAN=0)
+    endif()
 endif()
