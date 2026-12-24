@@ -4,7 +4,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(CustomInferenceEngine VERSION 0.1.0
     DESCRIPTION "Native heterogeneous CPU/GPU inference engine"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 option(INFERENCE_BUILD_TESTS "Build engine unit tests" ON)
@@ -13,6 +13,7 @@ option(INFERENCE_BUILD_RUNTIME "Build the native model-inference runtime and CLI
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
+option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build the pinned upstream llama.cpp CPU runtime" OFF)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -409,4 +410,63 @@ if(INFERENCE_BUILD_BENCHMARKS)
     add_executable(inference_gpu_microbench tools/gpu_microbench.cpp)
     target_link_libraries(inference_gpu_microbench PRIVATE inference::core)
     target_compile_features(inference_gpu_microbench PRIVATE cxx_std_20)
+endif()
+
+
+# Optional complete upstream CPU runtime. This builds ggml + llama.cpp as a
+# separate, fully functional inference engine; it is not an operator shim.
+if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
+        message(FATAL_ERROR
+            "The pinned llama.cpp source is missing. Run: git submodule update --init --recursive")
+    endif()
+
+    # Match the target machine's available ISA and include upstream CPU
+    # repacking, llamafile kernels, and OpenMP where the toolchain supports it.
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build vendored llama.cpp libraries statically" FORCE)
+    set(LLAMA_BUILD_IS_DEV OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
+    set(LLAMA_USE_SYSTEM_GGML OFF CACHE BOOL "" FORCE)
+
+    set(GGML_CPU ON CACHE BOOL "" FORCE)
+    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
+    set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+    set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+    set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+    set(GGML_METAL OFF CACHE BOOL "" FORCE)
+    set(GGML_SYCL OFF CACHE BOOL "" FORCE)
+    set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+    set(GGML_RPC OFF CACHE BOOL "" FORCE)
+
+    add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+
+    # This executable links against upstream's complete llama runtime and uses
+    # exactly the same input token IDs as NEW_1's native benchmark.
+    add_executable(inference_llama_cpp_matched_bench tools/benchmark_llama_cpp_matched.cpp)
+    target_link_libraries(inference_llama_cpp_matched_bench PRIVATE llama)
+    target_compile_features(inference_llama_cpp_matched_bench PRIVATE cxx_std_17)
+
+    set(_llama_cpp_bin_dir "${CMAKE_BINARY_DIR}/llama_cpp_bin")
+    foreach(_target IN ITEMS llama-cli llama-server llama-bench inference_llama_cpp_matched_bench)
+        if(NOT TARGET ${_target})
+            message(FATAL_ERROR "Expected upstream CPU runtime target '${_target}' was not created")
+        endif()
+        set_target_properties(${_target} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${_llama_cpp_bin_dir}")
+        foreach(_config IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+            set_target_properties(${_target} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY_${_config} "${_llama_cpp_bin_dir}")
+        endforeach()
+    endforeach()
+
+    add_custom_target(inference_llama_cpp_cpu_runtime
+        DEPENDS llama-cli llama-server llama-bench inference_llama_cpp_matched_bench)
 endif()
