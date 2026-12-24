@@ -66,4 +66,14 @@ It configures an x64 Release build with Vulkan disabled, builds the native runti
 
 The native daemon and generator are built when `INFERENCE_BUILD_RUNTIME=ON` (the default), independently of the optional microbenchmarks. `cmake --install build --prefix <install-dir>` places the executables in `bin` and the HTTP bridge script in `share/inference`.
 
-The project is not a wrapper or fork of llama.cpp, LM Studio, Ollama, or another inference runtime. The AI Workspace and MCP repositories are not build dependencies; Workspace consumes the native runtime only through its versioned package and local HTTP interface.
+The native NEW_1 engine is developed independently rather than as a fork of llama.cpp, LM Studio, or Ollama. For complete upstream CPU execution and direct comparison, the pinned llama.cpp source is included as an optional Git submodule and builds as a separate runtime. The AI Workspace and MCP repositories are not build dependencies.
+
+
+## Full upstream CPU runtime
+
+NEW_1 can build the complete, pinned llama.cpp runtime alongside its native
+engine. This builds the actual upstream CPU backend and provides
+`llama-cli`, `llama-server`, `llama-bench`, and a matched benchmark runner.
+Initialize the source with `git submodule update --init --recursive`, then
+enable `INFERENCE_BUILD_LLAMA_CPP_BACKEND`. See
+[`docs/LLAMA_CPP_FULL_CPU_BACKEND.md`](docs/LLAMA_CPP_FULL_CPU_BACKEND.md).

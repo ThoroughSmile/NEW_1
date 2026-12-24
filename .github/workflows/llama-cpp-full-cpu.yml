@@ -1,0 +1,54 @@
+name: llama.cpp full CPU backend
+
+on:
+  push:
+    branches:
+      - integration/llama-cpp-full-cpu
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      - "third_party/llama.cpp"
+      - "tools/benchmark_llama_cpp_matched.cpp"
+      - ".github/workflows/llama-cpp-full-cpu.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Full CPU runtime (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout including pinned llama.cpp source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure complete CPU runtime
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON
+          -DINFERENCE_BUILD_TESTS=OFF
+          -DINFERENCE_BUILD_RUNTIME=OFF
+          -DINFERENCE_BUILD_BENCHMARKS=OFF
+          -DINFERENCE_ENABLE_VULKAN=OFF
+      - name: Build upstream CLI, server, bench and matched runner
+        run: cmake --build build --config Release --parallel 4 --target inference_llama_cpp_cpu_runtime
+      - name: Verify runtime binaries
+        shell: pwsh
+        run: |
+          $names = @("llama-cli", "llama-server", "llama-bench", "inference_llama_cpp_matched_bench")
+          $files = Get-ChildItem -Path "build/llama_cpp_bin" -File -Recurse
+          foreach ($name in $names) {
+            $match = $files | Where-Object { $_.BaseName -eq $name } | Select-Object -First 1
+            if (-not $match) { throw "Missing built executable: $name" }
+            Write-Host "$name => $($match.FullName)"
+          }
