@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows-exe:
@@ -116,6 +116,45 @@ jobs:
           $exe = Join-Path $env:RUNNER_TEMP "publish/IK-Benchmark.exe"
           if (-not (Test-Path $exe)) { throw "Single-file benchmark executable was not produced." }
           Get-FileHash $exe -Algorithm SHA256 | Select-Object Algorithm, Hash | Format-List | Out-String | Set-Content (Join-Path $env:RUNNER_TEMP "publish/SHA256.txt")
+
+
+      - name: Check out NEW_1 main branch for the downloadable source ZIP
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: publish-main
+          persist-credentials: true
+
+      - name: Put the executable bundle inside NEW_1
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE "publish-main/dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $bundle = Join-Path $dist "IK-Benchmark-Windows-x64.zip"
+          Compress-Archive -Path "$env:RUNNER_TEMP/publish/IK-Benchmark.exe", "$env:RUNNER_TEMP/publish/SHA256.txt" -DestinationPath $bundle -CompressionLevel Optimal -Force
+          if (-not (Test-Path $bundle)) { throw "The benchmark ZIP was not created." }
+          $size = (Get-Item $bundle).Length
+          Write-Host ("Embedded benchmark bundle size: {0:N1} MB" -f ($size / 1MB))
+          if ($size -ge 95MB) { throw "The compressed benchmark bundle is too large for a normal GitHub repository file." }
+
+          Push-Location "publish-main"
+          try {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- "dist/IK-Benchmark-Windows-x64.zip"
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "The embedded benchmark ZIP is already up to date."
+            } else {
+              git commit -m "Add downloadable Windows IK benchmark package"
+              if ($LASTEXITCODE -ne 0) { throw "Could not commit the benchmark ZIP." }
+              git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) { throw "Could not push the benchmark ZIP to main." }
+            }
+          }
+          finally {
+            Pop-Location
+          }
 
       - name: Upload the ready-to-run EXE
         uses: actions/upload-artifact@v4
