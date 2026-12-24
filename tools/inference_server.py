@@ -205,10 +205,14 @@ class LlamaServerBridge:
             environment.pop("GGML_D3D11_ONLY", None)
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        attempts: list[tuple[str, dict[str, str], str]] = [
-            ("d3d11", environment, gpu_layers)
-        ]
-        if gpu_device.strip() and gpu_layers != "0":
+        if gpu_layers == "0":
+            environment["GGML_D3D11_DISABLE"] = "1"
+            environment.pop("GGML_D3D11_ONLY", None)
+            attempts: list[tuple[str, dict[str, str], str]] = [
+                ("cpu", environment, "0")
+            ]
+        else:
+            attempts = [("d3d11", environment, gpu_layers)]
             cpu_environment = environment.copy()
             cpu_environment["GGML_D3D11_DISABLE"] = "1"
             cpu_environment.pop("GGML_D3D11_ONLY", None)
