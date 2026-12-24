@@ -512,7 +512,7 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
         endif()
         target_include_directories(inference_core PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
-        target_link_libraries(inference_core PRIVATE ggml)
+        target_link_libraries(inference_core PRIVATE ggml ggml-vulkan)
         message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
         if(INFERENCE_BUILD_RUNTIME)
             add_custom_target(inference_hybrid_vulkan_runtime
