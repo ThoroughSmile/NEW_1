@@ -18,15 +18,15 @@ NEW_1 now applies the same idea in its own execution path:
 - When beta and alpha are stored separately, the step path also uses `linear_concat`.
 - The prefill path already joins QKV/gate and now joins beta/alpha as well.
 
-For the Vulkan adapter, each pair becomes one graph submission and one activation upload instead of two. The CPU path also benefits from shared activation packing for supported Q4_K/Q6_K pairs. Fused-weight models keep their existing single-projection path. A split-weight recurrent-layer test covers the new decode branch.
+For the Vulkan adapter, each pair becomes one graph submission and one activation upload instead of two. Vulkan dispatch is attempted before the narrower CPU-fusion eligibility checks, so backend-supported Q8_0, Q4_K, Q5_K and Q6_K pairs can be grouped, including same-type Q6_K + Q6_K. The CPU fusion remains limited to its measured Q4_K/Q6_K combinations; mixed Q4_K/Q6_K CPU packing is restricted to the long-batch tiled prefill path. Fused-weight models keep their existing single-projection path. Tests cover the split-weight recurrent step and same-type Q6_K grouped fallback.
 
 ### Quantized AVX2 matrix kernels
 
-The pinned IK source contains specialized AVX2 K-quant GEMM kernels in `ggml/src/iqk/iqk_gemm_kquants.cpp`, including Q4_K and Q6_K. These are candidates for isolated microbenchmarks, not wholesale import. The source depends on IK's quantization helpers and scheduling interfaces, so copying the full translation unit would pull in a large dependency surface. Only kernels that beat NEW_1's existing AVX2 paths on the target CPU should be ported.
+The pinned IK source contains specialized AVX2 K-quant GEMM kernels in `ggml/src/iqk/iqk_gemm_kquants.cpp`, including Q4_K and Q6_K. Its AVX2 path uses multi-activation (`nrc_y`) kernels and a Q8_2_X4 activation layout, while NEW_1 currently uses a 2-row by 8-token Q4_K tile and its own Q8_K packing. That is the most concrete remaining CPU-kernel comparison. These are candidates for isolated microbenchmarks, not wholesale import: the source depends on IK's quantization helpers and scheduling interfaces. Only a kernel that beats the existing NEW_1 path on the target i7-8550U should be ported.
 
 ### Fused KDA / recurrent kernel
 
-IK's `iqk_kda` supports 64- and 128-wide heads and has an AVX2 state-update path. It is relevant to Qwen3.5's 128-wide recurrent heads, but it is not a drop-in replacement: IK expresses the rank-one update with the opposite key/value state orientation and includes state clamping. NEW_1 already has an AVX2 gated-delta kernel that fuses state update with the output dot product. Any port must first prove numerical parity for both recurrent output and updated state, then win a local A/B benchmark.
+IK's `iqk_kda` supports 64- and 128-wide heads and has an AVX2 state-update path. It is relevant to Qwen3.5's 128-wide recurrent heads, but it is not a drop-in replacement: IK stores the recurrent matrix in the transposed key/value orientation and clamps the updated state. NEW_1 already has an AVX2 gated-delta kernel that pre-scales the key and fuses the state update with the output dot product. A wholesale KDA port would duplicate much of that work while changing numerical details. Keep the existing NEW_1 kernel until an isolated IK variant proves parity for both recurrent output and updated state, then wins a local A/B benchmark.
 
 ## Vulkan path
 
