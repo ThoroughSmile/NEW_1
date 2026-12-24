@@ -462,7 +462,11 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Inference daemon is not running",
                 })
                 return
-            self._send_json(200, {"status": "ok", "model": self.model_id})
+            health = {"status": "ok", "model": self.model_id}
+            runtime_mode = getattr(self.bridge, "active_backend", None)
+            if runtime_mode:
+                health["runtime_mode"] = runtime_mode
+            self._send_json(200, health)
             return
         if self.path == "/v1/models":
             if not self.bridge.is_alive:
@@ -631,7 +635,7 @@ def main() -> int:
     backend.add_argument("--daemon", help="Path to the NEW_1 inference_daemon executable.")
     backend.add_argument("--llama-server", help="Path to the complete upstream llama-server executable.")
     parser.add_argument("--model", required=True, help="Path to a GGUF model.")
-    parser.add_argument("--model-id", default=MODEL_ID, help="Model ID advertised to OpenAI-compatible clients.")
+    parser.add_argument("--model-id", default=None, help="Model ID advertised to OpenAI-compatible clients.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=4096)
@@ -651,7 +655,13 @@ def main() -> int:
         parser.error("Port must be between 1 and 65535.")
     if not (1 <= args.max_context <= MAX_CONTEXT_TOKENS):
         parser.error(f"max-context must be between 1 and {MAX_CONTEXT_TOKENS} tokens in this runtime build.")
-    if not args.model_id.strip() or len(args.model_id) > 4096:
+    model_id = args.model_id
+    if model_id is None:
+        model_id = (
+            MODEL_ID if args.daemon
+            else os.path.splitext(os.path.basename(args.model))[0]
+        )
+    if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 4096:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
 
     if not os.path.isfile(args.model):
@@ -681,7 +691,7 @@ def main() -> int:
         bridge.close()
         raise
     server.bridge = bridge  # type: ignore[attr-defined]
-    server.model_id = args.model_id
+    server.model_id = model_id
     print(f"Local inference runtime ready at http://{args.host}:{args.port}/v1", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)
