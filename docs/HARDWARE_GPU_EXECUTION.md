@@ -19,7 +19,7 @@ The custom adapter is retained as an experiment, not yet the primary performance
 
 Software Vulkan devices are rejected. Unsupported operations and cache misses return to the CPU path.
 
-The AMD adapter's single-projection graph submission is precisely why the full-graph scheduler is the primary candidate. We will not promote the adapter unless the matched benchmark proves it is faster.
+The AMD adapter's single-projection graph submission is precisely why the full-graph scheduler is the primary candidate. The custom Qwen3.5 step path now joins split QKV/gate and beta/alpha projections when they share the same normalized activation. Each pair uses one activation upload and one Vulkan graph submission rather than two; the same joined CPU path is used when Vulkan is unavailable. Prefill already joins QKV/gate and now also joins beta/alpha. This reduces dispatch overhead without changing model weights or recurrent math, but it is not yet a measured end-to-end speedup. We will not promote the adapter unless the matched benchmark proves it is faster.
 
 ## Why this hardware split
 
