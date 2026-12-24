@@ -82,6 +82,8 @@ private:
     // Lazy packed rows for the AVX2 8x8 Q4_K single-token decode kernel.
     std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved8_cache_;
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
+    // Lossless four-row Q6_K packing for the tied vocabulary output projection.
+    std::map<std::string, std::vector<std::byte>, std::less<>> q6k_r4_cache_;
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_interleaved8_pair_cache_;
