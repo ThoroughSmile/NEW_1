@@ -30,6 +30,29 @@ The PR's AVX2 PP-512 table for LLaMA 3.1 8B reports:
 
 The PR explicitly omits format/platform combinations where the change did not improve performance. This is a workload- and format-dependent reuse heuristic, not a universal “16 is better than 8” rule.
 
+
+## Finding 3: IK llama has a dedicated fused CPU GDN kernel with 32-row AVX2 prefill tiles
+
+The exact CPU path is in `ggml/src/ggml.c` and `ggml/src/iqk/iqk_mul_mat.cpp`:
+
+1. `ggml_compute_forward_delta_net_f32` first calls `iqk_fused_delta_net(...)`. If the specialized routine supports the head dimension, it returns immediately. The generic implementation is only the fallback.
+2. `iqk_fused_delta_net` specializes head dimensions 64 and 128.
+3. On AVX2 without AVX-512, `iqk_fused_delta_net_impl` selects `iqk_fused_delta_net_rows` when `n_tokens >= 32` and per-token state checkpoints (`saved_steps`) are not requested.
+4. That prefill kernel uses `kRows = 32`. A work item is one (sequence, value head, 32-row block), giving `n_heads * n_seqs * (head_dim / 32)` tasks. For one Qwen3.5-0.8B sequence (16 heads, dimension 128), that is 64 independent tasks rather than 16 head tasks.
+5. Each item copies a 32 × 128 FP32 state slice (16 KiB) into a compact worker-local tile. It processes the whole prompt in token order, computes Q·K once per tile/token, accumulates S·K and S·Q across the 32 independent rows, computes the delta and output, and updates the recurrent state with AVX2 vectors over eight rows. The tile is written back once after the sequence.
+6. If the prompt is shorter than 32 tokens or saved per-step states are needed, the AVX2 implementation falls back to its whole-head path. AVX-512 also uses the separate whole-head vectorized path rather than this AVX2-only row split.
+
+This is the actual IK llama prefill strategy; it is **32 rows**, not eight. The eight-row prefill experiment in PR #5 is adapted from qwen35x / Danmoreng/qwen35-cpu and is a separate alternative. The four-row decode experiment in PR #6 also comes from qwen35x, not IK llama's fused GDN implementation.
+
+### Why NEW_1's first 32-row prototype only moved full-model prefill slightly
+
+The first NEW_1 32-value prototype produced 778.1 ms versus 755.8 ms for protected best on the 140-token prompt (2.9% slower), and 5,593.5 ms versus 5,713.6 ms on the 1,036-token prompt (2.1% faster). It passed correctness checks but was not a meaningful enough win to merge.
+
+One concrete structural difference is the recurrent-state layout. IK's tile copy reads 32 adjacent value rows directly from each key-column slice (`state[row + col * head_dim]`) into the compact tile. NEW_1's current state stores each value row's key vector contiguously, so its 32-row prototype transposes/repacks the state into the tile before scanning the prompt and transposes it back afterwards. That adds work and is an obvious fidelity gap to evaluate before concluding that the IK tile is ineffective.
+
+A faithful follow-up would test a key-column-major recurrent-state layout, or another representation that exposes the 32 value rows contiguously without a per-prompt transpose. It must update the decode path and scalar reference consistently and preserve split-prefill/state-continuation correctness. This should be a separate experiment, not folded into the qwen35x 8-row or 4-row branches.
+
+
 ## Implications for NEW_1
 
 This is a separate opportunity from the GDN row-tile work. NEW_1 already has AVX2 Q4_K matvec and Q4_K matmul paths, and Qwen3.5 prefill makes many activation columns available at once. The large potential win is to avoid repeatedly decoding/reading the same weight block for each output row and/or each small activation group.
