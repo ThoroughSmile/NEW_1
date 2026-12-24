@@ -75,9 +75,25 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/models"
           curl --fail --location --retry 4 --retry-delay 2 \
-            "https://huggingface.co/gguf/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf?download=true" \
+            "https://huggingface.co/axteam/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf?download=true" \
             --output "$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf"
           test "$(wc -c < "$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf")" -gt 500000000
+          python - "$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          model = pathlib.Path(sys.argv[1])
+          digest = hashlib.sha256()
+          with model.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          expected = "b4e71cb32694733ba40c69e595a0524dfbc2cabe3c28fb7fef99eed4cf8730bf"
+          print(f"QWEN35_MODEL_SHA256={actual}")
+          if actual != expected:
+              raise SystemExit("Qwen3.5 benchmark model SHA-256 mismatch.")
+          PY
 
       - name: Run identical Qwen3.5 prompt and decode workloads
         shell: bash
