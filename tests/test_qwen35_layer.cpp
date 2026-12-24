@@ -28,14 +28,24 @@ void add_f16_tensor(inference::GGUFLoadedModel& model,const std::string& name,
     t.element_count=count;t.offset=offset;t.absolute_file_offset=offset;t.byte_size=bytes;
     model.file.tensors.push_back(std::move(t));
 }
-inference::GGUFLoadedModel make_zero_block_weights(){
+inference::GGUFLoadedModel make_zero_block_weights(bool split_shared_projections = false){
     inference::GGUFLoadedModel m;m.file.tensor_ranges_validated=true;
     add_f16_tensor(m,"blk.0.attn_norm.weight",{1024},0x3c00U);
-    add_f16_tensor(m,"blk.0.attn_qkv_gate.weight",{1024,8192});
+    if (split_shared_projections) {
+        add_f16_tensor(m,"blk.0.attn_qkv.weight",{1024,6144});
+        add_f16_tensor(m,"blk.0.attn_gate.weight",{1024,2048});
+    } else {
+        add_f16_tensor(m,"blk.0.attn_qkv_gate.weight",{1024,8192});
+    }
     add_f16_tensor(m,"blk.0.ssm_conv1d.weight",{4,6144});
     add_f16_tensor(m,"blk.0.ssm_dt.bias",{16});
     add_f16_tensor(m,"blk.0.ssm_a",{16},0xbc00U);
-    add_f16_tensor(m,"blk.0.ssm_beta_alpha.weight",{1024,32});
+    if (split_shared_projections) {
+        add_f16_tensor(m,"blk.0.ssm_beta.weight",{1024,16});
+        add_f16_tensor(m,"blk.0.ssm_alpha.weight",{1024,16});
+    } else {
+        add_f16_tensor(m,"blk.0.ssm_beta_alpha.weight",{1024,32});
+    }
     add_f16_tensor(m,"blk.0.ssm_norm.weight",{128},0x3c00U);
     add_f16_tensor(m,"blk.0.ssm_out.weight",{2048,1024});
     add_f16_tensor(m,"blk.0.post_attention_norm.weight",{1024},0x3c00U);
@@ -59,6 +69,24 @@ void test_zero_weights_preserve_residual_and_advance_state(){
     require(weights.cached_tensor_count()==12,"recurrent block materializes only its twelve required tensors");
     require(weights.decoded_bytes()>0,"lazy weight cache tracks decoded data");
     require(std::all_of(state.delta.values.begin(),state.delta.values.end(),[](float v){return v==0.0F;}),"zero recurrent inputs keep the delta state zero");
+}
+void test_split_shared_projections_use_joined_linear_path(){
+    auto model=make_zero_block_weights(true);
+    inference::Qwen35WeightStore weights(model);
+    inference::Qwen35RecurrentLayerState state;
+    std::vector<float> input(1024),output(1024);
+    for(std::size_t i=0;i<input.size();++i)input[i]=static_cast<float>(i%13)*0.07F-0.3F;
+
+    inference::qwen35_recurrent_block_step_f32(weights,config(),0,input,state,output);
+
+    for(std::size_t i=0;i<input.size();++i)
+        require(std::abs(output[i]-input[i])<1e-5F,
+                "split QKV/gate and beta/alpha projections preserve zero-weight residual output");
+    require(weights.cached_tensor_count()==14,
+            "split recurrent projections load both members of each shared-input pair");
+    require(std::all_of(state.delta.values.begin(),state.delta.values.end(),
+                        [](float v){return v==0.0F;}),
+            "split zero recurrent inputs keep the delta state zero");
 }
 void test_gguf_ssm_a_is_not_exponentiated_twice(){
     const float gate=inference::qwen35_ssm_decay_gate_f32(0.0F,0.0F,-0.25F);
@@ -85,4 +113,4 @@ void test_rejects_non_recurrent_layer_and_bad_hidden_shape(){
     require(rejected,"wrong hidden size rejected");
 }
 }
-int main(){try{test_zero_weights_preserve_residual_and_advance_state();test_gguf_ssm_a_is_not_exponentiated_twice();test_rejects_non_recurrent_layer_and_bad_hidden_shape();std::cout<<"Qwen3.5 recurrent block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_zero_weights_preserve_residual_and_advance_state();test_split_shared_projections_use_joined_linear_path();test_gguf_ssm_a_is_not_exponentiated_twice();test_rejects_non_recurrent_layer_and_bad_hidden_shape();std::cout<<"Qwen3.5 recurrent block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
