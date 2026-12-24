@@ -75,6 +75,8 @@ Run from the repository root:
 powershell -ExecutionPolicy Bypass -File .\tools\run_hardware_gpu_benchmark.ps1
 ```
 
+The script automatically checks `VULKAN_SDK` / `VK_SDK_PATH` and the standard `C:\\VulkanSDK\\<version>` install directory. If it reports no usable SDK, install the Windows x64 Vulkan SDK from [LunarG](https://vulkan.lunarg.com/sdk/home) (the SDK, not only the Vulkan runtime), then reopen PowerShell and run the script again. The installer normally sets `VULKAN_SDK` automatically.
+
 Choose the GGUF file and enter a prompt when asked. The results are written under `build-hardware-gpu\results-<timestamp>`, with a ZIP beside that folder. The comparison profiles are llama.cpp CPU, Radeon-only, Intel-only and dual-GPU. A GPU profile that cannot initialize is retained as a failed log rather than aborting the remaining profiles.
 
 ## Windows build
