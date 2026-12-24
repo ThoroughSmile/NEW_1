@@ -38,6 +38,7 @@ enum class CpuBrick : std::size_t {
     AttentionWeightedAccumulate,
     AttentionDot4,
     AttentionWeightedAccumulate4,
+    AttentionPrefill,
     Sampling,
     Count,
 };
@@ -126,6 +127,18 @@ void llama_bricks_attention_weighted_accumulate4_f32(
     const std::array<std::span<float>, 4>& outputs,
     std::span<const float> value,
     const std::array<float, 4>& probabilities);
+
+void llama_bricks_attention_prefill_f32(
+    std::span<const float> queries,
+    std::span<const float> keys,
+    std::span<const float> values,
+    std::size_t batch_size,
+    std::size_t kv_tokens,
+    std::size_t query_heads,
+    std::size_t key_value_heads,
+    std::size_t head_dimension,
+    float score_scale,
+    std::span<float> output);
 
 void llama_bricks_rms_norm(
     std::span<const float> input,
