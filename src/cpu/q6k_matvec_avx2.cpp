@@ -863,4 +863,293 @@ void ggml_q6_k_matmul_f32_avx2(
 }
 
 
+
+
+// Four-row Q6_K layout and AVX2 matrix-vector kernel adapted from
+// ik_llama.cpp (MIT), pinned at 42998ef142799c66f7ef42e920228913e2786cf5.
+// This is a lossless repack: four 210-byte Q6_K blocks become one 840-byte
+// block with the four rows interleaved for shared activation/scale work.
+namespace {
+
+struct Q6KR4Block {
+    std::uint16_t d[4]{};
+    std::int8_t scales[64]{};
+    std::uint8_t qh[256]{};
+    std::uint8_t ql[512]{};
+};
+static_assert(sizeof(Q6KR4Block) == 840U);
+
+void q6k_r4_rows_q8k(
+    std::span<const std::byte> repacked,
+    std::size_t columns,
+    std::span<const QuantizedQ8KBlock> activations,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end) {
+    constexpr std::size_t source_block_elements = 256U;
+    constexpr std::size_t packed_block_bytes = sizeof(Q6KR4Block);
+    const std::size_t blocks_per_row = columns / source_block_elements;
+    const auto* packed_base = repacked.data();
+    const __m256i low_nibble = _mm256_set1_epi8(0x0f);
+    const __m256i high_bits = _mm256_set1_epi8(0x30);
+    const __m256i one = _mm256_set1_epi16(1);
+    const __m256i byte_shuffle = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(
+            std::array<std::uint8_t, 32>{
+                0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+                0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+            }.data()));
+
+    for (std::size_t group = group_begin; group < group_end; ++group) {
+        const auto* group_data = packed_base
+            + group * blocks_per_row * packed_block_bytes;
+        __m256 accumulator = _mm256_setzero_ps();
+
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            const auto* block = group_data + block_index * packed_block_bytes;
+            const auto& activation = activations[block_index];
+            if (activation.scale == 0.0F) continue;
+
+            const auto* packed = reinterpret_cast<const Q6KR4Block*>(block);
+            const __m128 d_low = _mm_cvtph_ps(_mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(packed->d)));
+            const __m256 row_scales = _mm256_set_m128(d_low, d_low);
+            const __m256 minimum_scale = _mm256_mul_ps(
+                row_scales, _mm256_set1_ps(-32.0F));
+
+            const __m128i packed_scales0 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(packed->scales));
+            const __m128i packed_scales1 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(packed->scales + 16));
+            const __m128i packed_scales2 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(packed->scales + 32));
+            const __m128i packed_scales3 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(packed->scales + 48));
+            const __m256i t1 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(packed_scales0), byte_shuffle);
+            const __m256i t2 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(packed_scales1), byte_shuffle);
+            const __m256i t3 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(packed_scales2), byte_shuffle);
+            const __m256i t4 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(packed_scales3), byte_shuffle);
+
+            const auto combine128 = [](__m128i high, __m128i low) noexcept {
+                return _mm256_inserti128_si256(_mm256_castsi128_si256(low), high, 1);
+            };
+            const __m256i scales0 = combine128(
+                _mm256_extracti128_si256(t3, 0), _mm256_extracti128_si256(t1, 0));
+            const __m256i scales1 = combine128(
+                _mm256_extracti128_si256(t3, 1), _mm256_extracti128_si256(t1, 1));
+            const __m256i scales2 = combine128(
+                _mm256_extracti128_si256(t4, 0), _mm256_extracti128_si256(t2, 0));
+            const __m256i scales3 = combine128(
+                _mm256_extracti128_si256(t4, 1), _mm256_extracti128_si256(t2, 1));
+
+            const __m256i activation_sums = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(activation.sums.data()));
+            __m256i minimum_dot = _mm256_setzero_si256();
+            minimum_dot = _mm256_add_epi32(
+                minimum_dot,
+                _mm256_madd_epi16(scales0, _mm256_shuffle_epi32(activation_sums, 0x00)));
+            minimum_dot = _mm256_add_epi32(
+                minimum_dot,
+                _mm256_madd_epi16(scales1, _mm256_shuffle_epi32(activation_sums, 0x55)));
+            minimum_dot = _mm256_add_epi32(
+                minimum_dot,
+                _mm256_madd_epi16(scales2, _mm256_shuffle_epi32(activation_sums, 0xaa)));
+            minimum_dot = _mm256_add_epi32(
+                minimum_dot,
+                _mm256_madd_epi16(scales3, _mm256_shuffle_epi32(activation_sums, 0xff)));
+            accumulator = _mm256_fmadd_ps(
+                minimum_scale, _mm256_cvtepi32_ps(minimum_dot), accumulator);
+
+            const __m256i* ql = reinterpret_cast<const __m256i*>(packed->ql);
+            const __m256i* qh = reinterpret_cast<const __m256i*>(packed->qh);
+            const auto* scale_bytes = reinterpret_cast<const std::int8_t*>(packed->scales);
+
+            for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                const __m256i scale_lanes = _mm256_cvtepi8_epi32(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(
+                        scale_bytes + 2U * subblock)));
+                const __m256 scales_f32 = _mm256_mul_ps(
+                    row_scales, _mm256_cvtepi32_ps(scale_lanes));
+
+                const __m256i low0 = _mm256_loadu_si256(ql + 2U * subblock);
+                const __m256i low1 = _mm256_loadu_si256(ql + 2U * subblock + 1U);
+                const __m256i high = _mm256_loadu_si256(qh + subblock);
+                const __m256i qx0 = _mm256_or_si256(
+                    _mm256_and_si256(low0, low_nibble),
+                    _mm256_and_si256(high_bits, _mm256_slli_epi16(high, 4)));
+                const __m256i qx1 = _mm256_or_si256(
+                    _mm256_and_si256(low1, low_nibble),
+                    _mm256_and_si256(high_bits, high));
+                const __m256i qx2 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low0, 4), low_nibble),
+                    _mm256_and_si256(high_bits, _mm256_slli_epi16(high, 2)));
+                const __m256i qx3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low1, 4), low_nibble),
+                    _mm256_and_si256(high_bits, _mm256_srli_epi16(high, 2)));
+
+                // Each four-byte activation group is broadcast to the matching
+                // four-row/eight-value weight arrangement in the packed block.
+                const __m256i q8 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(
+                        activation.values.data() + subblock));
+                const __m256i pair0 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
+                    _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
+                const __m256i pair1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
+                    _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
+                const __m256i dot = _mm256_add_epi32(
+                    _mm256_madd_epi16(one, pair0),
+                    _mm256_madd_epi16(one, pair1));
+                accumulator = _mm256_fmadd_ps(
+                    scales_f32, _mm256_cvtepi32_ps(dot), accumulator);
+            }
+        }
+
+        const __m128 result = _mm_add_ps(
+            _mm256_castps256_ps128(accumulator),
+            _mm256_extractf128_ps(accumulator, 1));
+        _mm_storeu_ps(output.data() + group * 4U, result);
+    }
+}
+
+} // namespace
+
+void ggml_q6_k_repack_rows_r4_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U
+        || columns % 256U != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q6_K four-row repack dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(14U, rows * columns);
+    if (!required || encoded.size() != *required || repacked.size() != *required) {
+        throw std::invalid_argument("Q6_K four-row repack payload size is invalid.");
+    }
+
+    constexpr std::size_t source_block_bytes = 210U;
+    constexpr std::size_t packed_block_bytes = sizeof(Q6KR4Block);
+    constexpr std::size_t block_elements = 256U;
+    const std::size_t blocks_per_row = columns / block_elements;
+    const std::size_t source_row_bytes = blocks_per_row * source_block_bytes;
+
+    for (std::size_t group = 0; group < rows / 4U; ++group) {
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            auto* packed = reinterpret_cast<Q6KR4Block*>(
+                repacked.data()
+                + (group * blocks_per_row + block_index) * packed_block_bytes);
+            for (std::size_t row = 0; row < 4U; ++row) {
+                const std::size_t source_offset =
+                    (group * 4U + row) * source_row_bytes
+                    + block_index * source_block_bytes;
+                const auto* source = encoded.data() + source_offset;
+                std::memcpy(&packed->d[row], source + 208U, sizeof(std::uint16_t));
+
+                std::array<std::uint8_t, block_elements> logical{};
+                const auto* ql = source;
+                const auto* qh = source + 128U;
+                for (std::size_t half = 0; half < 2U; ++half) {
+                    for (std::size_t lane = 0; lane < 32U; ++lane) {
+                        const auto low0 = q6_u8(encoded, source_offset + half * 64U + lane);
+                        const auto low1 = q6_u8(encoded, source_offset + half * 64U + lane + 32U);
+                        const auto high = q6_u8(encoded, source_offset + 128U + half * 32U + lane);
+                        logical[half * 128U + lane] =
+                            static_cast<std::uint8_t>((low0 & 0x0fU) | ((high & 0x03U) << 4U));
+                        logical[half * 128U + lane + 32U] =
+                            static_cast<std::uint8_t>((low1 & 0x0fU) | (((high >> 2U) & 0x03U) << 4U));
+                        logical[half * 128U + lane + 64U] =
+                            static_cast<std::uint8_t>((low0 >> 4U) | (((high >> 4U) & 0x03U) << 4U));
+                        logical[half * 128U + lane + 96U] =
+                            static_cast<std::uint8_t>((low1 >> 4U) | (((high >> 6U) & 0x03U) << 4U));
+                    }
+                }
+
+                for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                    const auto scale0 = q6_u8(encoded, source_offset + 192U + subblock * 2U);
+                    const auto scale1 = q6_u8(encoded, source_offset + 193U + subblock * 2U);
+                    packed->scales[8U * subblock + row] = static_cast<std::int8_t>(scale0);
+                    packed->scales[8U * subblock + row + 4U] = static_cast<std::int8_t>(scale1);
+
+                    for (std::size_t lane = 0; lane < 4U; ++lane) {
+                        const std::size_t base = 32U * subblock + lane;
+                        packed->ql[64U * subblock + 4U * row + lane] =
+                            static_cast<std::uint8_t>((logical[base] & 0x0fU)
+                                | ((logical[base + 8U] & 0x0fU) << 4U));
+                        packed->ql[64U * subblock + 4U * row + lane + 16U] =
+                            static_cast<std::uint8_t>((logical[base + 16U] & 0x0fU)
+                                | ((logical[base + 24U] & 0x0fU) << 4U));
+                        packed->ql[64U * subblock + 4U * row + lane + 32U] =
+                            static_cast<std::uint8_t>((logical[base + 4U] & 0x0fU)
+                                | ((logical[base + 12U] & 0x0fU) << 4U));
+                        packed->ql[64U * subblock + 4U * row + lane + 48U] =
+                            static_cast<std::uint8_t>((logical[base + 20U] & 0x0fU)
+                                | ((logical[base + 28U] & 0x0fU) << 4U));
+
+                        packed->qh[32U * subblock + 4U * row + lane] =
+                            static_cast<std::uint8_t>(
+                                (logical[base] >> 4U)
+                                | ((logical[base + 8U] >> 4U) << 2U)
+                                | ((logical[base + 4U] >> 4U) << 4U)
+                                | ((logical[base + 12U] >> 4U) << 6U));
+                        packed->qh[32U * subblock + 4U * row + lane + 16U] =
+                            static_cast<std::uint8_t>(
+                                (logical[base + 16U] >> 4U)
+                                | ((logical[base + 24U] >> 4U) << 2U)
+                                | ((logical[base + 20U] >> 4U) << 4U)
+                                | ((logical[base + 28U] >> 4U) << 6U));
+                    }
+                }
+                (void)ql;
+                (void)qh;
+            }
+        }
+    }
+}
+
+void ggml_q6_k_matvec_r4_f32_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U
+        || columns % 256U != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || input.size() != columns || output.size() != rows) {
+        throw std::invalid_argument("Q6_K four-row matrix-vector dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(14U, rows * columns);
+    if (!required || repacked.size() != *required) {
+        throw std::invalid_argument("Q6_K four-row matrix-vector payload size is invalid.");
+    }
+    for (const float value : input) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Q6_K four-row matrix-vector input is non-finite.");
+        }
+    }
+
+    const auto activations = quantize_q8k(input);
+    const std::size_t row_groups = rows / 4U;
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    if (operations >= 750'000U && row_groups >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            2U, (row_groups + available_threads * 4U - 1U)
+                / (available_threads * 4U));
+        pool.parallel_for(row_groups, grain, [&](std::size_t begin, std::size_t end) {
+            q6k_r4_rows_q8k(repacked, columns, activations, output, begin, end);
+        });
+        return;
+    }
+    q6k_r4_rows_q8k(repacked, columns, activations, output, 0U, row_groups);
+}
+
 } // namespace inference
