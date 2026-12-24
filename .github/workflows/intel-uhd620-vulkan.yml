@@ -18,6 +18,7 @@ on:
       - "tests/test_vulkan_device_policy.cpp"
       - "docs/HARDWARE_GPU_EXECUTION.md"
       - "tools/inference_generate.cpp"
+      - "tools/benchmark_llama_cpp_matched.cpp"
       - ".github/workflows/intel-uhd620-vulkan.yml"
       - "third_party/llama.cpp"
   workflow_dispatch:
@@ -69,7 +70,7 @@ jobs:
         run: ctest --test-dir build-native -C Release -R inference_vulkan_device_policy_tests --output-on-failure
 
   linux-vulkan:
-    name: Linux upstream quantized Vulkan integration
+    name: Linux full-graph Vulkan runtime and GPU policy tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
