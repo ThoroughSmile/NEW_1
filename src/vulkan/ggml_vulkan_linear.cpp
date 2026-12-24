@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -54,7 +55,28 @@ struct GgmlVulkanLinearBackend::Impl {
     explicit Impl(const GGUFLoadedModel& source) : model(source) {
 #if INFERENCE_HAS_GGML_VULKAN
         stats.compiled = true;
-        initialize_device();
+        try {
+            initialize_device();
+        } catch (const std::exception& error) {
+            if (backend != nullptr) {
+                ggml_backend_free(backend);
+                backend = nullptr;
+            }
+            stats.available = false;
+            stats.disabled_after_error = true;
+            stats.diagnostic = std::string(
+                "Vulkan initialization failed; CPU fallback remains available: ")
+                + error.what();
+        } catch (...) {
+            if (backend != nullptr) {
+                ggml_backend_free(backend);
+                backend = nullptr;
+            }
+            stats.available = false;
+            stats.disabled_after_error = true;
+            stats.diagnostic =
+                "Vulkan initialization failed unexpectedly; CPU fallback remains available.";
+        }
 #else
         stats.compiled = false;
         stats.diagnostic = "The build does not include the upstream ggml Vulkan backend.";
