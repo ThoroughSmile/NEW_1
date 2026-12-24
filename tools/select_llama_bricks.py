@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Select llama.cpp replacements only for native bricks measured below 90%."""
+"""Select only replacements that beat native at every measured batch size."""
+
 from __future__ import annotations
 
 import argparse
@@ -27,6 +28,12 @@ RULES: tuple[tuple[str, str], ...] = (
     ("sampling.", "INFERENCE_CPU_BRICK_SAMPLING"),
 )
 
+EXPECTED_BATCHES = {"1", "32", "128"}
+BATCHED_TYPE_PREFIXES = (
+    "INFERENCE_CPU_BRICK_LINEAR_TYPE_",
+    "INFERENCE_CPU_BRICK_LINEAR_CONCAT_TYPE_",
+)
+
 
 def classify(name: str) -> str | None:
     for operation, stem in (
@@ -44,6 +51,7 @@ def classify(name: str) -> str | None:
             return variable
     return None
 
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=pathlib.Path)
@@ -54,34 +62,82 @@ def main() -> int:
     selected: dict[str, set[str]] = {}
     blocked: list[str] = []
     replacements: list[tuple[str, str]] = []
+    batched_rows: dict[str, list[tuple[str, str, str]]] = {}
     seen_rows = 0
 
     for line in text.splitlines():
         if not line.startswith("BRICK name="):
             continue
         seen_rows += 1
-        match = re.search(r"\bname=([^\s]+)", line)
+        match = re.search(r"\\bname=([^\\s]+)", line)
         if not match:
             continue
         name = match.group(1)
-        if "DECISION=REPLACE_WITH_LLAMA_CPP" in line:
-            variable = classify(name)
-            if variable is None:
+        decision = "REPLACE" if "DECISION=REPLACE_WITH_LLAMA_CPP" in line else (
+            "BLOCKED" if "DECISION=BLOCKED" in line or "STATUS=NUMERICAL_MISMATCH" in line
+            else "KEEP"
+        )
+        variable = classify(name)
+        if variable is None:
+            if decision == "REPLACE":
                 blocked.append(f"{name}: no per-brick selector mapping")
-            else:
-                selected.setdefault(variable, set()).add(name)
-                replacements.append((name, variable))
-        elif "DECISION=BLOCKED" in line or "STATUS=NUMERICAL_MISMATCH" in line:
+            continue
+
+        if variable.startswith(BATCHED_TYPE_PREFIXES):
+            batch_match = re.search(r"\\.batch_(\\d+)(?:\\.|$)", name)
+            if batch_match is None:
+                blocked.append(f"{name}: missing batch-size measurement")
+                continue
+            batched_rows.setdefault(variable, []).append(
+                (batch_match.group(1), decision, name)
+            )
+            continue
+
+        if decision == "REPLACE":
+            selected.setdefault(variable, set()).add(name)
+            replacements.append((name, variable))
+        elif decision == "BLOCKED":
             blocked.append(name)
+
+    for variable, rows in batched_rows.items():
+        by_batch: dict[str, tuple[str, str]] = {}
+        duplicate_batches: set[str] = set()
+        for batch, decision, name in rows:
+            if batch in by_batch:
+                duplicate_batches.add(batch)
+            by_batch[batch] = (decision, name)
+        observed = set(by_batch)
+        all_replace = (
+            observed == EXPECTED_BATCHES
+            and not duplicate_batches
+            and all(decision == "REPLACE" for decision, _ in by_batch.values())
+        )
+        if all_replace:
+            selected[variable] = {name for _, name in by_batch.values()}
+            replacements.extend((name, variable) for _, name in by_batch.values())
+        else:
+            kept = sorted(
+                name for decision, name in by_batch.values() if decision != "REPLACE"
+            )
+            reason = (
+                "not all required batch sizes were measured"
+                if observed != EXPECTED_BATCHES
+                else "native wins or ties at at least one batch size"
+            )
+            if duplicate_batches:
+                reason += f"; duplicate batch rows: {','.join(sorted(duplicate_batches))}"
+            blocked.append(f"{variable}: retained native ({reason})")
+            blocked.extend(f"  {name}" for name in kept)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "# Auto-generated from function-level A/B results using the 90% rule.",
-        "# Native bricks at or above 90% remain native; only weak/missing bricks switch.",
+        "# Type-wide linear replacement requires wins at batch sizes 1, 32, and 128.",
+        "# A win at only larger batches cannot override a native win in decode-sized batches.",
     ]
     for variable in sorted(selected):
         lines.append(f"export {variable}=llama")
-    args.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    args.output.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
 
     print(f"BRICK_ROWS_MEASURED={seen_rows}")
     print(f"BRICK_FAMILIES_REPLACED={len(selected)}")
@@ -90,7 +146,7 @@ def main() -> int:
         print(f"SELECT {variable}=llama FROM={';'.join(sorted(selected[variable]))}")
     print(f"BRICK_ROWS_BLOCKED={len(blocked)}")
     for name in blocked:
-        print(f"BLOCKED {name}")
+        print(f"RETAIN_NATIVE {name}")
     print(f"MIXED_ENV_FILE={args.output}")
     if seen_rows == 0:
         raise SystemExit("No BRICK benchmark rows were found.")

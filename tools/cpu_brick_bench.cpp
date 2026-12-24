@@ -618,30 +618,47 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
     }
 
     for (const auto& [type, descriptor] : dequant_selected) {
+        // F32 is already in the native representation; routing this no-op/copy
+        // path through the adapter cannot create a useful quantized-kernel win.
+        if (type == 0U) {
+            std::cout << "BRICK name=dequantize.type_0 STATUS=F32_NATIVE_PATH DECISION=KEEP_NATIVE\\n";
+            continue;
+        }
         if (descriptor->dimensions.empty()
-            || descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            || descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+            || descriptor->dimensions.size() < 2U
+            || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            std::cout << "BRICK name=dequantize.type_" << type
+                      << " STATUS=SIZE_OVERFLOW DECISION=BLOCKED\\n";
             continue;
         }
         const auto input_features = static_cast<std::size_t>(descriptor->dimensions[0]);
+        const auto available_rows = static_cast<std::size_t>(descriptor->dimensions[1]);
+        const auto measured_rows = std::min<std::size_t>(available_rows, 64U);
         const auto payload = model.gguf().tensor_payload(*descriptor);
         const auto row_bytes = inference::llama_bricks_storage_size_bytes(type, input_features);
-        if (!row_bytes || *row_bytes == 0U || *row_bytes > payload.size()) {
+        if (!row_bytes || *row_bytes == 0U || measured_rows == 0U
+            || *row_bytes > payload.size() / measured_rows
+            || input_features > std::numeric_limits<std::size_t>::max() / measured_rows) {
             std::cout << "BRICK name=dequantize.type_" << type
-                      << " STATUS=INVALID_ROW_LAYOUT DECISION=BLOCKED\n";
+                      << " STATUS=INVALID_ROW_LAYOUT DECISION=BLOCKED\\n";
             continue;
         }
-        const auto row_payload = payload.first(*row_bytes);
+        const auto output_size = input_features * measured_rows;
+        const auto dequantize_rows = [&](std::span<float> out) {
+            for (std::size_t row = 0; row < measured_rows; ++row) {
+                inference::dequantize_ggml_to_f32(
+                    type,
+                    payload.subspan(row * *row_bytes, *row_bytes),
+                    out.subspan(row * input_features, input_features));
+            }
+        };
         const auto native_dequant = time_operation(
-            inference::CpuBrickBackend::Native, input_features,
-            [&](std::span<float> out) {
-                inference::dequantize_ggml_to_f32(type, row_payload, out);
-            }, 5U);
+            inference::CpuBrickBackend::Native, output_size, dequantize_rows, 9U);
         const auto llama_dequant = time_operation(
-            inference::CpuBrickBackend::LlamaCppCpu, input_features,
-            [&](std::span<float> out) {
-                inference::dequantize_ggml_to_f32(type, row_payload, out);
-            }, 5U);
-        report_pair("dequantize.type_" + std::to_string(type),
+            inference::CpuBrickBackend::LlamaCppCpu, output_size, dequantize_rows, 9U);
+        report_pair("dequantize.type_" + std::to_string(type)
+                        + ".rows_" + std::to_string(measured_rows),
                     native_dequant, llama_dequant, 2.0e-4F);
     }
 
