@@ -66,4 +66,47 @@ It configures an x64 Release build with Vulkan disabled, builds the native runti
 
 The native daemon and generator are built when `INFERENCE_BUILD_RUNTIME=ON` (the default), independently of the optional microbenchmarks. `cmake --install build --prefix <install-dir>` places the executables in `bin` and the HTTP bridge script in `share/inference`.
 
-The project is not a wrapper or fork of llama.cpp, LM Studio, Ollama, or another inference runtime. The AI Workspace and MCP repositories are not build dependencies; Workspace consumes the native runtime only through its versioned package and local HTTP interface.
+The native NEW_1 engine is developed independently rather than as a fork of llama.cpp, LM Studio, or Ollama. For complete upstream CPU execution and direct comparison, the pinned llama.cpp source is included as an optional Git submodule and builds as a separate runtime. The AI Workspace and MCP repositories are not build dependencies.
+
+
+## Full upstream CPU runtime
+
+NEW_1 can build the complete, pinned llama.cpp runtime alongside its native
+engine. This builds the actual upstream CPU backend and provides
+`llama-cli`, `llama-server`, `llama-bench`, and a matched benchmark runner.
+Initialize the source with `git submodule update --init --recursive`, then
+enable `INFERENCE_BUILD_LLAMA_CPP_BACKEND`. See
+[`docs/LLAMA_CPP_FULL_CPU_BACKEND.md`](docs/LLAMA_CPP_FULL_CPU_BACKEND.md).
+
+
+## Intel UHD 620 selective Vulkan path
+
+The hardware-specific hybrid backend is opt-in and currently targets an Intel
+integrated Vulkan GPU. It uses the pinned upstream ggml Vulkan kernels for
+quantized Q8_0, Q4_K, Q5_K and Q6_K matrix projections during prefill when the
+activation batch contains at least 32 tokens. The original packed GGUF weights
+are uploaded once and cached within a bounded GPU-memory budget.
+
+The path intentionally leaves single-token decode, Gated DeltaNet, attention,
+normalization and sampling on the CPU. It ignores discrete and software Vulkan
+devices and automatically falls back to the native CPU kernels when a device,
+format, shape or operation is unsupported. This is an initial measured
+hybrid path, not a claim that GPU execution is already faster: input upload,
+graph execution, output readback, weight upload and fallback counters are
+reported by `inference_generate`.
+
+On Windows, install the Vulkan SDK and a current Intel graphics driver, then
+initialize the pinned upstream source and build:
+
+```powershell
+git submodule update --init --recursive
+cmake -S . -B build-uhd620 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=ON -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_VULKAN=OFF
+cmake --build build-uhd620 --config Release --parallel 4 --target inference_hybrid_vulkan_runtime
+```
+
+Run the custom engine with the same GGUF and prompt used for the CPU-only
+baseline. Compare a build with `INFERENCE_ENABLE_LLAMA_CPP_VULKAN=OFF` against
+one with it ON. Check `VULKAN_MEASURED_GRAPH_SUBMISSIONS`,
+`VULKAN_MEASURED_GRAPH_COMPUTE_MS`, `VULKAN_MEASURED_ACTIVATION_UPLOAD_MS`,
+`VULKAN_MEASURED_READBACK_MS`, and prefill throughput. A reported GPU device
+or non-zero GPU call count is not itself a performance win.

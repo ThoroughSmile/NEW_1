@@ -1,0 +1,97 @@
+name: Radeon-first hardware GPU backend builds
+
+on:
+  push:
+    branches:
+      - hardware/intel-uhd620-hybrid-vulkan
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "include/inference/model/qwen35_weights.hpp"
+      - "include/inference/vulkan/ggml_vulkan_linear.hpp"
+      - "include/inference/vulkan/device_policy.hpp"
+      - "src/model/qwen35_weights.cpp"
+      - "src/vulkan/ggml_vulkan_linear.cpp"
+      - "src/vulkan/device_policy.cpp"
+      - "tests/test_vulkan_device_policy.cpp"
+      - "docs/HARDWARE_GPU_EXECUTION.md"
+      - "tools/inference_generate.cpp"
+      - "tools/benchmark_llama_cpp_matched.cpp"
+      - ".github/workflows/intel-uhd620-vulkan.yml"
+      - "third_party/llama.cpp"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    name: Windows native CPU fallback
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        run: >-
+          cmake -S . -B build-native
+          -DCMAKE_BUILD_TYPE=Release
+          -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=OFF
+          -DINFERENCE_BUILD_TESTS=ON
+          -DINFERENCE_BUILD_RUNTIME=ON
+          -DINFERENCE_BUILD_BENCHMARKS=OFF
+          -DINFERENCE_ENABLE_VULKAN=OFF
+      - name: Compile custom runtime and GPU policy test
+        run: cmake --build build-native --config Release --parallel 4 --target inference_generate inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-native -C Release -R inference_vulkan_device_policy_tests --output-on-failure
+
+  linux-native:
+    name: Linux native CPU fallback
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        run: >-
+          cmake -S . -B build-native
+          -DCMAKE_BUILD_TYPE=Release
+          -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=OFF
+          -DINFERENCE_BUILD_TESTS=ON
+          -DINFERENCE_BUILD_RUNTIME=ON
+          -DINFERENCE_BUILD_BENCHMARKS=OFF
+          -DINFERENCE_ENABLE_VULKAN=OFF
+      - name: Compile custom runtime and GPU policy test
+        run: cmake --build build-native --config Release --parallel 4 --target inference_generate inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-native -C Release -R inference_vulkan_device_policy_tests --output-on-failure
+
+  linux-vulkan:
+    name: Linux full-graph Vulkan runtime and GPU policy tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install Vulkan development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers pkg-config
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        run: >-
+          cmake -S . -B build-vulkan
+          -DCMAKE_BUILD_TYPE=Release
+          -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON
+          -DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=ON
+          -DINFERENCE_BUILD_TESTS=ON
+          -DINFERENCE_BUILD_RUNTIME=ON
+          -DINFERENCE_BUILD_BENCHMARKS=OFF
+          -DINFERENCE_ENABLE_VULKAN=OFF
+      - name: Compile custom hybrid runtime and GPU policy test
+        run: cmake --build build-vulkan --config Release --parallel 4 --target inference_hybrid_vulkan_runtime inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-vulkan -R inference_vulkan_device_policy_tests --output-on-failure

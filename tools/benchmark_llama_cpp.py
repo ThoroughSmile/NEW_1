@@ -1,50 +1,130 @@
 #!/usr/bin/env python3
-"""Run pinned llama.cpp using the exact prompt and decode token IDs used by the custom engine."""
+"""Build and run the pinned, complete llama.cpp CPU runtime on matched token IDs."""
 from __future__ import annotations
-import argparse,os,pathlib,subprocess,sys
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
 from typing import Sequence
-REPO="https://github.com/ggml-org/llama.cpp.git"
-SHA="d0a75b311e636c2aee571ba7ef0b555a60370523"
-def run(cmd:Sequence[str],cwd:pathlib.Path|None=None)->str:
-    shown=" ".join(f'"{x}"' if " " in x else x for x in cmd);print("RUN: "+shown,flush=True)
-    p=subprocess.run(list(cmd),cwd=str(cwd) if cwd else None,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,check=False)
-    if p.stdout:print(p.stdout,end="" if p.stdout.endswith("\n") else "\n",flush=True)
-    if p.returncode:raise RuntimeError("Command failed: "+shown)
-    return p.stdout
-def add_target(src:pathlib.Path)->None:
-    f=src/"tools"/"llama-bench"/"CMakeLists.txt";s=f.read_text(encoding="utf-8");mark="INFERENCE_MATCHED_BENCH_TARGET"
-    if mark not in s:
-        s+="""
-# INFERENCE_MATCHED_BENCH_TARGET: use identical token IDs for both inference engines.
-add_executable(inference-matched-bench "../../../../tools/benchmark_llama_cpp_matched.cpp")
-target_link_libraries(inference-matched-bench PRIVATE llama)
-target_compile_features(inference-matched-bench PRIVATE cxx_std_17)
-"""
-        f.write_text(s,encoding="utf-8")
-def find(build:pathlib.Path)->pathlib.Path:
-    names=("inference-matched-bench.exe","inference-matched-bench") if os.name=="nt" else ("inference-matched-bench",)
-    options=[build/"bin"/n for n in names]+[build/"bin"/"Release"/n for n in names]+[build/"tools"/"llama-bench"/"Release"/n for n in names]+[build/"tools"/"llama-bench"/n for n in names]
-    for p in options:
-        if p.is_file():return p
-    raise FileNotFoundError("Matched llama.cpp executable not found.")
-def main()->int:
-    p=argparse.ArgumentParser();p.add_argument("--model",required=True,type=pathlib.Path);p.add_argument("--work-dir",required=True,type=pathlib.Path);p.add_argument("--token-ids-file",required=True,type=pathlib.Path);p.add_argument("--threads",type=int,default=4);p.add_argument("--generation-tokens",type=int,default=9);p.add_argument("--repetitions",type=int,default=5);p.add_argument("--reuse-existing",action="store_true");a=p.parse_args()
-    model=a.model.resolve(strict=True);ids=a.token_ids_file.resolve(strict=True);work=a.work_dir.resolve();src=work/"llama.cpp";build=src/"build"
-    if not model.is_file() or model.stat().st_size<50*1024*1024:raise SystemExit("Complete Qwen GGUF required.")
-    if not(1<=a.threads<=64 and 1<=a.generation_tokens<=4096 and 3<=a.repetitions<=20):raise SystemExit("Invalid benchmark parameters.")
-    if a.reuse_existing:
-        if not(src/".git").is_dir() or not build.is_dir():raise SystemExit("Missing existing pinned llama.cpp build.")
-        sha=run(["git","rev-parse","HEAD"],cwd=src).strip()
-        if sha!=SHA:raise SystemExit("Wrong llama.cpp commit: "+sha)
-    else:
-        work.mkdir(parents=True,exist_ok=True);run(["git","init",str(src)]);run(["git","remote","add","origin",REPO],cwd=src);run(["git","fetch","--depth","1","origin",SHA],cwd=src);run(["git","checkout","--detach","FETCH_HEAD"],cwd=src)
-    add_target(src)
-    run(["cmake","-S",str(src),"-B",str(build),"-DCMAKE_BUILD_TYPE=Release","-DGGML_NATIVE=OFF","-DGGML_AVX2=ON","-DGGML_FMA=ON","-DGGML_F16C=ON","-DGGML_AVX512=OFF","-DGGML_AVX_VNNI=OFF","-DGGML_AVX512_VBMI=OFF","-DGGML_AVX512_VNNI=OFF","-DGGML_CUDA=OFF","-DGGML_VULKAN=OFF","-DLLAMA_BUILD_TESTS=OFF","-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_EXAMPLES=OFF","-DLLAMA_BUILD_SERVER=OFF","-DLLAMA_BUILD_APP=OFF","-DLLAMA_BUILD_UI=OFF"],cwd=src)
-    run(["cmake","--build",str(build),"--config","Release","--parallel",str(a.threads),"--target","inference-matched-bench"],cwd=src)
-    exe=find(build);out=run([str(exe),str(model),str(ids),str(a.threads),str(a.generation_tokens),str(a.repetitions)],cwd=src)
-    print("LLAMA_CPP_COMMIT="+SHA,flush=True);print(f"LLAMA_CPP_CPU_THREADS={a.threads}",flush=True);print("LLAMA_CPP_AVX2=1",flush=True);print("LLAMA_CPP_AVX512=0",flush=True)
-    if "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND=" not in out or "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND=" not in out:raise RuntimeError("Matched result fields missing.")
+
+PINNED_COMMIT = "d5805a310531ead22814f7be4c148252bb0bcb4b"
+
+
+def run(command: Sequence[str], cwd: pathlib.Path | None = None) -> str:
+    shown = " ".join(f'"{item}"' if " " in item else item for item in command)
+    print("RUN: " + shown, flush=True)
+    result = subprocess.run(
+        list(command),
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n", flush=True)
+    if result.returncode:
+        raise RuntimeError(f"Command failed ({result.returncode}): {shown}")
+    return result.stdout
+
+
+def find_executable(build: pathlib.Path) -> pathlib.Path:
+    names = (
+        ("inference_llama_cpp_matched_bench.exe", "inference_llama_cpp_matched_bench")
+        if os.name == "nt"
+        else ("inference_llama_cpp_matched_bench",)
+    )
+    candidates = [build / "llama_cpp_bin" / name for name in names]
+    candidates += [build / "llama_cpp_bin" / "Release" / name for name in names]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    for name in names:
+        matches = list(build.rglob(name))
+        if matches:
+            return matches[0]
+    raise FileNotFoundError("The matched benchmark executable was not produced by CMake.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=pathlib.Path)
+    parser.add_argument(
+        "--work-dir", required=True, type=pathlib.Path,
+        help="CMake build directory; it is reused on subsequent runs",
+    )
+    parser.add_argument("--token-ids-file", required=True, type=pathlib.Path)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--generation-tokens", type=int, default=32)
+    parser.add_argument("--repetitions", type=int, default=5)
+    args = parser.parse_args()
+
+    model = args.model.resolve(strict=True)
+    token_ids = args.token_ids_file.resolve(strict=True)
+    project = pathlib.Path(__file__).resolve().parents[1]
+    source = project / "third_party" / "llama.cpp"
+    build = args.work_dir.resolve()
+
+    if not model.is_file() or model.stat().st_size < 50 * 1024 * 1024:
+        raise SystemExit("A complete Qwen3.5 GGUF model is required.")
+    if not token_ids.is_file() or token_ids.stat().st_size == 0:
+        raise SystemExit("A non-empty matched token-ID file is required.")
+    if not (
+        1 <= args.threads <= 64
+        and 1 <= args.generation_tokens <= 4096
+        and 3 <= args.repetitions <= 20
+    ):
+        raise SystemExit("Invalid benchmark parameters.")
+    if not (source / "CMakeLists.txt").is_file():
+        raise SystemExit(
+            "Missing llama.cpp submodule. Run: git submodule update --init --recursive"
+        )
+
+    commit = run(["git", "rev-parse", "HEAD"], cwd=source).strip()
+    if commit != PINNED_COMMIT:
+        raise SystemExit(f"llama.cpp submodule is not at the pinned commit: {commit}")
+
+    build.mkdir(parents=True, exist_ok=True)
+    run([
+        "cmake", "-S", str(project), "-B", str(build),
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON",
+        "-DINFERENCE_BUILD_TESTS=OFF",
+        "-DINFERENCE_BUILD_RUNTIME=OFF",
+        "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+        "-DINFERENCE_ENABLE_VULKAN=OFF",
+    ])
+    run([
+        "cmake", "--build", str(build), "--config", "Release",
+        "--parallel", str(args.threads),
+        "--target", "inference_llama_cpp_matched_bench",
+    ])
+
+    executable = find_executable(build)
+    output = run([
+        str(executable), str(model), str(token_ids), str(args.threads),
+        str(args.generation_tokens), str(args.repetitions),
+    ])
+    print(f"LLAMA_CPP_COMMIT={PINNED_COMMIT}", flush=True)
+    print(f"LLAMA_CPP_CPU_THREADS={args.threads}", flush=True)
+    print("GGML_NATIVE=1", flush=True)
+    print("GGML_CPU_REPACK=1", flush=True)
+    print("GGML_LLAMAFILE=1", flush=True)
+    print("GGML_OPENMP=1", flush=True)
+    print("CPU_ONLY=1", flush=True)
+    if (
+        "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND=" not in output
+        or "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND=" not in output
+    ):
+        raise RuntimeError("Matched llama.cpp result fields are missing.")
     return 0
-if __name__=="__main__":
-    try:raise SystemExit(main())
-    except Exception as e:print("Matched llama.cpp benchmark failed: "+str(e),file=sys.stderr);raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print("Matched llama.cpp benchmark failed: " + str(error), file=sys.stderr)
+        raise SystemExit(1)

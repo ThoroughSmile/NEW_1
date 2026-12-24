@@ -172,8 +172,10 @@ int main(int argc, char** argv) {
             return sample;
         };
 
-        // One warmup primes persistent workers and one-time runtime paths.
+        // One warmup primes CPU workers, compiles backend pipelines and uploads
+        // any persistent Vulkan projection weights before timed repetitions.
         (void)generate_once();
+        const auto vulkan_after_warmup = model->weights().vulkan_linear_stats();
         constexpr std::size_t benchmark_repetitions = 5;
         std::vector<GenerationSample> samples;
         samples.reserve(benchmark_repetitions);
@@ -313,6 +315,63 @@ int main(int argc, char** argv) {
                           << " LOGICAL_ENCODED_MIB_PER_RUN=" << average_mib << '\n';
             }
         };
+        const auto vulkan_after_benchmark = model->weights().vulkan_linear_stats();
+        const auto vulkan_delta = [](std::uint64_t current, std::uint64_t previous) {
+            return current >= previous ? current - previous : current;
+        };
+        const auto vulkan_measured_activation_upload_bytes = vulkan_delta(
+            vulkan_after_benchmark.activation_upload_bytes,
+            vulkan_after_warmup.activation_upload_bytes);
+        const auto vulkan_measured_activation_upload_ns = vulkan_delta(
+            vulkan_after_benchmark.activation_upload_nanoseconds,
+            vulkan_after_warmup.activation_upload_nanoseconds);
+        const auto vulkan_measured_readback_bytes = vulkan_delta(
+            vulkan_after_benchmark.output_readback_bytes,
+            vulkan_after_warmup.output_readback_bytes);
+        const auto vulkan_measured_submissions = vulkan_delta(
+            vulkan_after_benchmark.graph_submissions,
+            vulkan_after_warmup.graph_submissions);
+        const auto vulkan_measured_matrix_calls = vulkan_delta(
+            vulkan_after_benchmark.matrix_calls,
+            vulkan_after_warmup.matrix_calls);
+        const auto vulkan_measured_compute_ns = vulkan_delta(
+            vulkan_after_benchmark.matrix_compute_nanoseconds,
+            vulkan_after_warmup.matrix_compute_nanoseconds);
+        const auto vulkan_measured_readback_ns = vulkan_delta(
+            vulkan_after_benchmark.matrix_readback_nanoseconds,
+            vulkan_after_warmup.matrix_readback_nanoseconds);
+        const auto vulkan_measured_skipped = vulkan_delta(
+            vulkan_after_benchmark.unsupported_or_skipped_calls,
+            vulkan_after_warmup.unsupported_or_skipped_calls);
+        const auto vulkan_measured_failures = vulkan_delta(
+            vulkan_after_benchmark.failed_calls,
+            vulkan_after_warmup.failed_calls);
+
+        std::cerr << "VULKAN_COMPILED=" << (vulkan_after_benchmark.compiled ? 1 : 0) << '\n'
+                  << "VULKAN_AVAILABLE=" << (vulkan_after_benchmark.available ? 1 : 0) << '\n'
+                  << "VULKAN_DISABLED_AFTER_ERROR=" << (vulkan_after_benchmark.disabled_after_error ? 1 : 0) << '\n'
+                  << "VULKAN_DEVICE=" << vulkan_after_benchmark.device_name << '\n'
+                  << "VULKAN_DEVICE_CLASS=" << vulkan_after_benchmark.device_class << '\n'
+                  << "VULKAN_MINIMUM_BATCH_SIZE=" << vulkan_after_benchmark.minimum_batch_size << '\n'
+                  << "VULKAN_DIAGNOSTIC=" << vulkan_after_benchmark.diagnostic << '\n'
+                  << "VULKAN_WEIGHT_CACHE_LIMIT_BYTES=" << vulkan_after_benchmark.weight_cache_limit_bytes << '\n'
+                  << "VULKAN_WEIGHT_CACHED_BYTES=" << vulkan_after_benchmark.cached_weight_bytes << '\n'
+                  << "VULKAN_WEIGHT_UPLOAD_BYTES_TOTAL=" << vulkan_after_benchmark.weight_upload_bytes << '\n'
+                  << "VULKAN_WEIGHT_UPLOAD_MS_TOTAL="
+                  << static_cast<double>(vulkan_after_benchmark.weight_upload_nanoseconds) / 1.0e6 << '\n'
+                  << "VULKAN_MEASURED_GRAPH_SUBMISSIONS=" << vulkan_measured_submissions << '\n'
+                  << "VULKAN_MEASURED_MATRIX_CALLS=" << vulkan_measured_matrix_calls << '\n'
+                  << "VULKAN_MEASURED_ACTIVATION_UPLOAD_BYTES=" << vulkan_measured_activation_upload_bytes << '\n'
+                  << "VULKAN_MEASURED_ACTIVATION_UPLOAD_MS="
+                  << static_cast<double>(vulkan_measured_activation_upload_ns) / 1.0e6 << '\n'
+                  << "VULKAN_MEASURED_OUTPUT_READBACK_BYTES=" << vulkan_measured_readback_bytes << '\n'
+                  << "VULKAN_MEASURED_GRAPH_COMPUTE_MS="
+                  << static_cast<double>(vulkan_measured_compute_ns) / 1.0e6 << '\n'
+                  << "VULKAN_MEASURED_READBACK_MS="
+                  << static_cast<double>(vulkan_measured_readback_ns) / 1.0e6 << '\n'
+                  << "VULKAN_MEASURED_SKIPPED_CALLS=" << vulkan_measured_skipped << '\n'
+                  << "VULKAN_MEASURED_FAILED_CALLS=" << vulkan_measured_failures << '\n';
+
         const bool kernel_profiling_enabled = !samples.front().decode_profile.empty();
         std::cerr << "KERNEL_PROFILE_ENABLED=" << (kernel_profiling_enabled ? 1 : 0) << '\n';
         if (kernel_profiling_enabled) {
