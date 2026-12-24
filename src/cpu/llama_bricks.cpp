@@ -971,13 +971,14 @@ void llama_bricks_rms_norm_gated(
         throw std::invalid_argument("llama.cpp GGML gated RMSNorm dimensions or epsilon are invalid.");
     }
     if (output.empty()) return;
-    ContextOwner context{graph_memory(input.size() * 6U + 8U)};
+    ContextOwner context{graph_memory(input.size() * 7U + 8U)};
     auto* x = new_vector(context.get(), input);
     auto* w = new_vector(context.get(), weight);
     auto* g = new_vector(context.get(), gate);
     auto* normalized = ggml_rms_norm(context.get(), x, epsilon);
+    auto* weighted = ggml_mul(context.get(), normalized, w);
     auto* gated = ggml_silu(context.get(), g);
-    auto* result = ggml_mul(context.get(), normalized, gated);
+    auto* result = ggml_mul(context.get(), weighted, gated);
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);
     copy_vector(result, output, "gated RMSNorm output");

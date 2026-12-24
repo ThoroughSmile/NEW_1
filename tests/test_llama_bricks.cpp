@@ -130,6 +130,8 @@ void test_independent_brick_override() {
     inference::set_cpu_brick_backend(
         inference::CpuBrick::Linear, 12U, inference::CpuBrickBackend::Inherit);
 
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Dequantize, 11U, inference::CpuBrickBackend::Inherit);
     require(
         !inference::supports_ggml_dequantization(11U),
         "Q3_K decoder is not advertised while the native backend is selected");
