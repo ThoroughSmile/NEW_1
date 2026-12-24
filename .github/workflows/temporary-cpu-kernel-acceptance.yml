@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/llama-brick-replacement, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/llama-brick-replacement, research/qwen35-flash-attention, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -84,6 +84,9 @@ jobs:
           PY
       - name: Real Qwen3.5 model timing and per-kernel profiling
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        env:
+          INFERENCE_CPU_BRICK_BACKEND: native
+          INFERENCE_CPU_BRICK_ATTENTION_PREFILL: llama
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -111,6 +114,9 @@ jobs:
           cmake --build previous-best-build --config Release --parallel 4 --target inference_generate
       - name: Benchmark protected best and repeat candidate on short context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        env:
+          INFERENCE_CPU_BRICK_BACKEND: native
+          INFERENCE_CPU_BRICK_ATTENTION_PREFILL: llama
         shell: bash
         run: |
           set -euo pipefail
@@ -189,6 +195,9 @@ jobs:
           done
       - name: Long-context Qwen3.5 generation benchmark
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        env:
+          INFERENCE_CPU_BRICK_BACKEND: native
+          INFERENCE_CPU_BRICK_ATTENTION_PREFILL: llama
         shell: bash
         run: |
           set -euo pipefail
@@ -213,6 +222,9 @@ jobs:
           printf '%s\n' "$PROMPT_TOKENS" > long_context_prompt_tokens.txt
       - name: Benchmark protected best and repeat candidate on long context
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        env:
+          INFERENCE_CPU_BRICK_BACKEND: native
+          INFERENCE_CPU_BRICK_ATTENTION_PREFILL: llama
         timeout-minutes: 5
         continue-on-error: true
         shell: bash
