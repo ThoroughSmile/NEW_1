@@ -64,7 +64,7 @@ void scalar_gdn_reference(
 }
 
 void test_gdn_wide_state_matches_scalar_reference() {
-    constexpr std::size_t heads = 2;
+    constexpr std::size_t heads = 16;
     constexpr std::size_t dimension = 128;
     const std::size_t vector_size = heads * dimension;
     inference::Qwen35GatedDeltaState actual(heads, dimension);
