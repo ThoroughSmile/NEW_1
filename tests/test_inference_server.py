@@ -72,6 +72,7 @@ class FakeBridge:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.is_alive = True
+        self.active_backend = "cpu"
 
     def request(self, messages, max_tokens, temperature, top_p, top_k, seed, on_chunk=None):
         self.calls.append({
@@ -132,6 +133,7 @@ class InferenceServerTests(unittest.TestCase):
         status, _, body = self.request("GET", "/health")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["status"], "ok")
+        self.assertEqual(json.loads(body)["runtime_mode"], "cpu")
 
         status, _, body = self.request("GET", "/v1/models")
         self.assertEqual(status, 200)
