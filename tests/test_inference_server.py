@@ -22,12 +22,15 @@ class FakeLlamaProcess:
 
 
 class FakeLlamaApiHandler(BaseHTTPRequestHandler):
+    last_payload: dict[str, Any] = {}
+
     def log_message(self, _fmt: str, *_args: Any) -> None:
         pass
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
+        type(self).last_payload = payload
         if payload.get("stream"):
             events = [
                 {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]},
@@ -230,6 +233,7 @@ class InferenceServerTests(unittest.TestCase):
             self.assertEqual(result["finish_reason"], "stop")
             self.assertEqual(result["prompt_tokens"], 7)
             self.assertEqual(result["completion_tokens"], 2)
+            self.assertEqual(FakeLlamaApiHandler.last_payload["model"], "local-model")
         finally:
             api.shutdown()
             api.server_close()
@@ -258,6 +262,8 @@ class InferenceServerTests(unittest.TestCase):
             self.assertEqual(result["finish_reason"], "stop")
             self.assertEqual(result["prompt_tokens"], 7)
             self.assertEqual(result["completion_tokens"], 2)
+            self.assertEqual(FakeLlamaApiHandler.last_payload["model"], "local-model")
+            self.assertTrue(FakeLlamaApiHandler.last_payload["stream"])
         finally:
             api.shutdown()
             api.server_close()
