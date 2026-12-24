@@ -44,7 +44,7 @@ To start the packaged runtime:
 .\bin\inference_server.exe --llama-server .\bin\llama-server.exe --model "D:\models\model.gguf" --gpu-device Radeon --max-context 4096
 ```
 
-The bridge binds only to loopback by default. It starts llama.cpp as a child process, waits for its health endpoint, and forwards chat-completion requests to the upstream server. The `Radeon` filter is an adapter-name substring passed through `GGML_D3D11_ONLY`; `--gpu-layers 0` forces CPU-only operation, while the default `99` asks llama.cpp to offload all eligible layers. Unsupported graph operations remain on the CPU backend.
+The bridge binds only to loopback by default. It starts llama.cpp as a child process, waits for its health endpoint, and forwards chat-completion requests to the upstream server. The `Radeon` filter is an adapter-name substring passed through `GGML_D3D11_ONLY`. GPU layer placement defaults to `auto`, with llama.cpp's memory-fit logic enabled and a 1 GiB VRAM safety margin; this avoids pinning the whole model to a small discrete GPU. Use `--gpu-layers 0` to force CPU-only operation or set a fixed layer count for controlled comparisons. Unsupported graph operations remain on the CPU backend.
 
 ## Validation status
 
