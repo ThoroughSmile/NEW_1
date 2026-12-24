@@ -65,6 +65,29 @@ Our state is stored with the value/output-row portion contiguous inside each key
 
 The expected benefits are better work granularity and a smaller per-task state working set (16 KiB instead of a 64 KiB whole-head matrix). The risks are duplicated Q/K gathering and dot-product setup across the four slices, scratch/register pressure, and a possible loss on shorter prefills. The current 16 whole-head tasks already keep four workers occupied; the value of tiling must therefore be demonstrated by state locality and better scheduling, not assumed from task count alone.
 
+
+## Additional pipeline discovery: prefill convolution is serialized in the native layer
+
+The cross-engine comparison exposed a second candidate outside the recurrent state operator itself.
+
+In `src/cpu/qwen35_layer.cpp`, `qwen35_recurrent_block_prefill_f32` loops over prompt tokens. For each token it gathers all 6,144 QKV channels, calls the one-token causal convolution step, applies SiLU, and then performs Q/K normalization and gate preparation. The per-token AVX2 convolution vectorizes across channels, but the prefill driver does not distribute independent channels across the CPU thread pool. This leaves the entire convolution pass on the caller thread and imposes a serial token loop around it.
+
+MNN's `CPULinearAttention::gated_delta_rule_mnn` does the opposite for prefill: its causal-convolution phase builds the channel histories and runs depthwise Conv1D + SiLU in a parallel loop over batch × channels, before dispatching the recurrent part over batch × value heads. This is a direct architectural match for the native layer's independent convolution channels.
+
+### Candidate to evaluate separately
+
+If stage profiling shows convolution is a significant portion of prefill time, prototype a bulk causal-convolution prefill routine:
+
+- Input and output are feature/channel-major with contiguous token spans, matching the current `[feature][token]` buffers.
+- Each independent channel (or a small block of channels) owns its history, convolution weights and output token span.
+- Use a per-thread padded history buffer, vectorize across consecutive tokens, fuse SiLU, and write the final `kernel_size - 1` raw inputs back to the existing convolution state once.
+- Preserve the single-token decode implementation unchanged.
+- Parallelize Q/K normalization and beta/decay-gate preparation over (token, value-head) only if profiling shows that stage is also material.
+- Test split-prefill equivalence, non-zero initial convolution history, sequence lengths below/equal/above the kernel width, and final convolution state—not only output values.
+
+Keep this as a separate experiment from the GDN recurrent tiling PR. The two changes affect different phases and need independent benchmarks so their gains and regressions remain attributable. Do not implement both in one patch or assume convolution is dominant without stage measurements.
+
+
 ## Priority order
 
 ### 1. Correctness before performance
