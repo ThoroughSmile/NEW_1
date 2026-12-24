@@ -59,6 +59,69 @@ float dot_product_avx2(
     return result;
 }
 
+
+template <std::size_t RowCount>
+void update_value_rows_avx2(
+    float* state,
+    const float* q,
+    const float* k,
+    const float* v,
+    float decay_scalar,
+    float beta_scalar,
+    float* output,
+    std::size_t key_dimension,
+    float output_scale) noexcept {
+    const __m256 decay = _mm256_set1_ps(decay_scalar);
+    __m256 state_dot_k_vectors[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        state_dot_k_vectors[row] = _mm256_setzero_ps();
+    }
+
+    // Share each Q/K vector load across four independent value-state rows.
+    std::size_t column = 0;
+    for (; column + 8U <= key_dimension; column += 8U) {
+        const __m256 k_values = _mm256_loadu_ps(k + column);
+        for (std::size_t row = 0; row < RowCount; ++row) {
+            const __m256 decayed = _mm256_mul_ps(
+                _mm256_loadu_ps(state + row * key_dimension + column), decay);
+            state_dot_k_vectors[row] = _mm256_fmadd_ps(
+                decayed, k_values, state_dot_k_vectors[row]);
+        }
+    }
+
+    float deltas[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        const float predicted = horizontal_sum(state_dot_k_vectors[row]);
+        deltas[row] = (v[row] - predicted) * beta_scalar;
+    }
+
+    // One state read/update/write pass also produces S_new @ q.
+    __m256 state_dot_q_vectors[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        state_dot_q_vectors[row] = _mm256_setzero_ps();
+    }
+    column = 0;
+    for (; column + 8U <= key_dimension; column += 8U) {
+        const __m256 k_values = _mm256_loadu_ps(k + column);
+        const __m256 q_values = _mm256_loadu_ps(q + column);
+        for (std::size_t row = 0; row < RowCount; ++row) {
+            const __m256 old_state =
+                _mm256_loadu_ps(state + row * key_dimension + column);
+            const __m256 updated = _mm256_fmadd_ps(
+                _mm256_set1_ps(deltas[row]),
+                k_values,
+                _mm256_mul_ps(old_state, decay));
+            _mm256_storeu_ps(state + row * key_dimension + column, updated);
+            state_dot_q_vectors[row] = _mm256_fmadd_ps(
+                updated, q_values, state_dot_q_vectors[row]);
+        }
+    }
+
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        output[row] = horizontal_sum(state_dot_q_vectors[row]) * output_scale;
+    }
+}
+
 float update_state_column_and_dot(
     float* state_column,
     const float* key,
@@ -142,51 +205,35 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const std::size_t heads = state.heads;
     const std::size_t dimension = state.dimension;
     const std::size_t matrix_size = dimension * dimension;
+    const std::size_t tiles_per_head = dimension / 4U;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
-
     const auto& decays = state.decay_scratch;
-    auto& delta = state.delta_scratch;
-    for (std::size_t head = 0; head < heads; ++head) {
-        float* matrix = state.values.data() + head * matrix_size;
-        const float* q_head = q.data() + head * dimension;
-        const float* k_head = k.data() + head * dimension;
-        const float* v_head = v.data() + head * dimension;
-        float* out_head = output.data() + head * dimension;
 
-        const float decay = decays[head];
+    // Match IK's decode structure: schedule independent four-value-row tiles,
+    // reuse each Q/K vector load across the four rows, and fuse state writeback
+    // with the output dot product. The caller only dispatches AVX2 for key
+    // dimensions that are multiples of eight, so every tile is complete.
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(heads * tiles_per_head, 1U,
+        [&](std::size_t begin, std::size_t end) {
+            for (std::size_t task = begin; task < end; ++task) {
+                const std::size_t head = task / tiles_per_head;
+                const std::size_t tile = task % tiles_per_head;
+                const std::size_t value_start = tile * 4U;
+                float* state_rows = state.values.data()
+                    + head * matrix_size + value_start * dimension;
+                const float* q_head = q.data() + head * dimension;
+                const float* k_head = k.data() + head * dimension;
+                const float* v_rows = v.data() + head * dimension + value_start;
+                float* output_rows = output.data() + head * dimension + value_start;
 
-        // The decay factor is constant for all 128 state columns in this
-        // head. Pre-scale the key once, then reuse it for every state-column
-        // dot product instead of multiplying every state value by decay.
-        float* scaled_key = state.scaled_key_scratch.data();
-        const __m256 decay_factor = _mm256_set1_ps(decay);
-        std::size_t scaled_index = 0;
-        for (; scaled_index + 7U < dimension; scaled_index += 8U) {
-            const __m256 key_values = _mm256_loadu_ps(k_head + scaled_index);
-            _mm256_storeu_ps(
-                scaled_key + scaled_index,
-                _mm256_mul_ps(key_values, decay_factor));
-        }
-        for (; scaled_index < dimension; ++scaled_index) {
-            scaled_key[scaled_index] = k_head[scaled_index] * decay;
-        }
-
-        for (std::size_t column = 0; column < dimension; ++column) {
-            const float* state_column = matrix + column * dimension;
-            const float predicted = dot_product_avx2(
-                state_column, scaled_key, dimension);
-            delta[column] = (v_head[column] - predicted) * beta[head];
-        }
-
-        for (std::size_t column = 0; column < dimension; ++column) {
-            float* state_column = matrix + column * dimension;
-            out_head[column] = update_state_column_and_dot(
-                state_column, k_head, q_head, dimension, decay, delta[column])
-                * output_scale;
-        }
-    }
+                update_value_rows_avx2<4>(
+                    state_rows, q_head, k_head, v_rows,
+                    decays[head], beta[head], output_rows,
+                    dimension, output_scale);
+            }
+        });
 }
-
 
 void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     std::span<const float> q,
