@@ -202,6 +202,104 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     const std::size_t matrix_size = dimension * dimension;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
 
+    // A long prefill exposes independent value-column tiles within each head.
+    // The state is [head][value_column][key_row], so tile the value-column
+    // axis (not the contiguous key-row axis). Each task owns 32 complete
+    // key-vectors and therefore has exclusive state/output ownership.
+    constexpr std::size_t kValueRows = 32U;
+    if (batch_size >= kValueRows
+        && dimension >= kValueRows
+        && dimension % kValueRows == 0U) {
+        const std::size_t tiles_per_head = dimension / kValueRows;
+        auto& pool = CpuThreadPool::instance();
+        pool.parallel_for(heads * tiles_per_head, 1U,
+            [&](std::size_t begin, std::size_t end) {
+                std::vector<float> q_head(dimension), k_head(dimension);
+                std::vector<float> scaled_key(dimension);
+                std::vector<float> v_tile(kValueRows), delta_tile(kValueRows);
+                // 32 value columns x D key rows: 16 KiB at D=128.
+                std::vector<float> state_tile(kValueRows * dimension);
+
+                for (std::size_t task = begin; task < end; ++task) {
+                    const std::size_t head = task / tiles_per_head;
+                    const std::size_t tile = task % tiles_per_head;
+                    const std::size_t value_start = tile * kValueRows;
+                    float* matrix = state.values.data() + head * matrix_size;
+
+                    // Copy the task's discontiguous columns into a compact,
+                    // cache-local buffer. Each local column is contiguous.
+                    for (std::size_t lane = 0; lane < kValueRows; ++lane) {
+                        std::copy_n(
+                            matrix + (value_start + lane) * dimension,
+                            dimension,
+                            state_tile.data() + lane * dimension);
+                    }
+
+                    for (std::size_t token = 0; token < batch_size; ++token) {
+                        for (std::size_t feature = 0; feature < dimension; ++feature) {
+                            const std::size_t source =
+                                (head * dimension + feature) * batch_size + token;
+                            q_head[feature] = q[source];
+                            k_head[feature] = k[source];
+                        }
+                        for (std::size_t lane = 0; lane < kValueRows; ++lane) {
+                            const std::size_t feature = value_start + lane;
+                            v_tile[lane] =
+                                v[(head * dimension + feature) * batch_size + token];
+                        }
+
+                        const float decay = decays[head * batch_size + token];
+                        const float beta_value = beta[head * batch_size + token];
+                        const __m256 decay_factor = _mm256_set1_ps(decay);
+                        std::size_t row = 0;
+                        for (; row + 7U < dimension; row += 8U) {
+                            _mm256_storeu_ps(
+                                scaled_key.data() + row,
+                                _mm256_mul_ps(
+                                    _mm256_loadu_ps(k_head.data() + row),
+                                    decay_factor));
+                        }
+                        for (; row < dimension; ++row) {
+                            scaled_key[row] = k_head[row] * decay;
+                        }
+
+                        // Each value column has its own delta and recurrent
+                        // state. The reduction still spans its complete key
+                        // dimension; only independent value columns are split.
+                        for (std::size_t lane = 0; lane < kValueRows; ++lane) {
+                            const float* state_column =
+                                state_tile.data() + lane * dimension;
+                            const float predicted = dot_product_avx2(
+                                state_column, scaled_key.data(), dimension);
+                            delta_tile[lane] =
+                                (v_tile[lane] - predicted) * beta_value;
+                        }
+
+                        for (std::size_t lane = 0; lane < kValueRows; ++lane) {
+                            float* state_column =
+                                state_tile.data() + lane * dimension;
+                            const std::size_t feature = value_start + lane;
+                            output[(head * dimension + feature) * batch_size + token] =
+                                update_state_column_and_dot(
+                                    state_column, k_head.data(), q_head.data(),
+                                    dimension, decay, delta_tile[lane]) * output_scale;
+                        }
+                    }
+
+                    // Commit each owned value column once after its sequence.
+                    for (std::size_t lane = 0; lane < kValueRows; ++lane) {
+                        std::copy_n(
+                            state_tile.data() + lane * dimension,
+                            dimension,
+                            matrix + (value_start + lane) * dimension);
+                    }
+                }
+            });
+        return;
+    }
+
+    // Short prefills and unsupported head sizes retain the original
+    // whole-head AVX2 path.
     auto& pool = CpuThreadPool::instance();
     pool.parallel_for(heads, 1U, [&](std::size_t begin, std::size_t end) {
         std::vector<float> q_head(dimension), k_head(dimension), v_head(dimension);
@@ -248,7 +346,6 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
         }
     });
 }
-
 void qwen35_ssm_conv_step_f32_avx2_unchecked(
     std::span<const float> input,
     std::span<const float> kernel_weights,
