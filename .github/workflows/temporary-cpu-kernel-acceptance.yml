@@ -6,7 +6,7 @@ on:
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
