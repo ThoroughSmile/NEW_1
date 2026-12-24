@@ -2,8 +2,6 @@
 param(
     [ValidateRange(1, 4096)]
     [int]$DecodeSteps = 128,
-    [ValidateRange(3, 20)]
-    [int]$Repetitions = 5,
     [ValidateRange(1, 64)]
     [int]$Jobs = 4
 )
@@ -11,6 +9,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BuildDirectory = Join-Path $RepositoryRoot "build-hardware-gpu"
+$Repetitions = 5 # Keep matched with inference_generate's fixed five measured runs.
 
 function Invoke-Checked {
     param(
