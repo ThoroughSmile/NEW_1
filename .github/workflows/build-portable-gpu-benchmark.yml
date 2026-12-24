@@ -17,8 +17,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: portable-gpu-benchmark-\${{ github.ref }}
-  cancel-in-progress: false
+  group: portable-gpu-benchmark-main
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
       - name: Configure Release build
         shell: pwsh
         run: |
-          cmake -S . -B build-gpu -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=ON -DINFERENCE_LLAMA_CPP_NATIVE=ON
+          cmake -S . -B build-gpu -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=ON -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF
           if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed." }
 
       - name: Build custom engine, full-graph Vulkan reference, and focused tests
