@@ -167,7 +167,7 @@ class LlamaServerBridge:
         gpu_device: str = "Radeon",
         gpu_layers: int = 99,
         threads: int = 4,
-        startup_timeout: float = 300.0,
+        startup_timeout: float = 600.0,
     ) -> None:
         executable = os.path.abspath(server_executable)
         model = os.path.abspath(model_path)
@@ -604,7 +604,7 @@ def main() -> int:
                         help="Number of model layers to offload when using --llama-server.")
     parser.add_argument("--threads", type=int, default=4,
                         help="CPU threads used by the upstream runtime.")
-    parser.add_argument("--startup-timeout", type=float, default=300.0,
+    parser.add_argument("--startup-timeout", type=float, default=600.0,
                         help="Maximum seconds to wait for model loading.")
     args = parser.parse_args()
 
