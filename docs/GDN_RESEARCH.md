@@ -88,6 +88,27 @@ If stage profiling shows convolution is a significant portion of prefill time, p
 Keep this as a separate experiment from the GDN recurrent tiling PR. The two changes affect different phases and need independent benchmarks so their gains and regressions remain attributable. Do not implement both in one patch or assume convolution is dominant without stage measurements.
 
 
+
+## Additional pipeline discovery: Qwen35-CPU's 16-token causal-convolution kernel
+
+The independent `Danmoreng/qwen35-cpu` implementation has a useful AVX2 convolution kernel in `src/cpu/activation_avx2.cpp`. For the standard kernel width of four, it processes 16 consecutive tokens per channel tile. Eight channels are vectorized together; the four convolution weights and three history values remain in YMM registers across the token loop, and SiLU is fused into the convolution output. The final three history values are written back after the tile.
+
+NEW_1 currently handles recurrent prefill by iterating over prompt tokens in `qwen35_recurrent_block_prefill_f32` and invoking the one-token `qwen35_ssm_conv_step_f32` for all 6,144 QKV channels. Its AVX2 convolution vectorizes across channels, but the prefill driver does not provide a multi-token kernel or parallel channel-block dispatch for the whole prompt.
+
+This creates a separate, testable opportunity:
+
+- Build a bulk kernel for the feature-major `[channel][token]` prefill buffers.
+- Process small token tiles (start with the upstream 16-token tile) while keeping the four tap weights and three prior inputs in registers.
+- Fuse SiLU and write the final three raw inputs back to the persistent convolution state once per channel block.
+- Parallelize over channel blocks through the existing CPU thread pool.
+- Preserve the current one-token decode operator unchanged.
+- Compare outputs and final convolution history with repeated one-token calls for non-zero initial history and lengths around 15/16/17 and 31/32/33.
+
+Treat this as a separate branch from the GDN recurrent row-tile experiments. It affects a different phase and should only be pursued after per-stage profiling confirms that convolution is a significant share of prefill time.
+
+Source reference: `Danmoreng/qwen35-cpu`, `src/cpu/activation_avx2.cpp`, revision `940cb16c11ac15ccf7eda855ae82a24d7cdacf67` (MIT; notice retained in the experiment branches).
+
+
 ## Priority order
 
 ### 1. Correctness before performance
