@@ -975,7 +975,7 @@ void q6k_r4_rows_q8k(
             for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
                 const __m256i scale_lanes = _mm256_cvtepi8_epi32(
                     _mm_loadl_epi64(reinterpret_cast<const __m128i*>(
-                        scale_bytes + 2U * subblock)));
+                        scale_bytes + 8U * subblock)));
                 const __m256 scales_f32 = _mm256_mul_ps(
                     row_scales, _mm256_cvtepi32_ps(scale_lanes));
 
