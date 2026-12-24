@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only OpenAI-compatible HTTP bridge for inference_daemon."""
+"""Loopback-only OpenAI-compatible server for the NEW_1 CPU or upstream D3D11 runtime."""
 
 from __future__ import annotations
 
@@ -396,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     @property
-    def bridge(self) -> DaemonBridge:
+    def bridge(self) -> Any:
         return self.server.bridge  # type: ignore[attr-defined]
 
     @property
@@ -645,7 +645,7 @@ def main() -> int:
         raise
     server.bridge = bridge  # type: ignore[attr-defined]
     server.model_id = args.model_id
-    print(f"Qwen3.5 runtime ready at http://{args.host}:{args.port}/v1", flush=True)
+    print(f"Local inference runtime ready at http://{args.host}:{args.port}/v1", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
