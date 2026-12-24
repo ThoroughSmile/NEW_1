@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -231,6 +232,70 @@ void test_sampling_greedy_and_filtered() {
     require(in_top_40(llama_token), "llama.cpp sampled token remains within top-k candidates");
 }
 
+void test_fused_attention_prefill_matches_reference() {
+    constexpr std::size_t batch_size = 3;
+    constexpr std::size_t kv_tokens = 7;
+    constexpr std::size_t query_heads = 4;
+    constexpr std::size_t key_value_heads = 2;
+    constexpr std::size_t head_dimension = 16;
+    constexpr float score_scale = 0.25F;
+
+    std::vector<float> queries(batch_size * query_heads * head_dimension);
+    std::vector<float> keys(kv_tokens * key_value_heads * head_dimension);
+    std::vector<float> values(keys.size());
+    std::vector<float> expected(queries.size(), 0.0F);
+    std::vector<float> actual(queries.size(), 0.0F);
+
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        queries[i] = std::sin(static_cast<float>(i) * 0.071F) * 0.8F;
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = std::cos(static_cast<float>(i) * 0.037F) * 0.7F;
+        values[i] = std::sin(static_cast<float>(i) * 0.053F) * 1.1F;
+    }
+
+    const auto first_query_position = kv_tokens - batch_size;
+    const auto queries_per_kv_head = query_heads / key_value_heads;
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        const auto position = first_query_position + token;
+        for (std::size_t head = 0; head < query_heads; ++head) {
+            const auto kv_head = head / queries_per_kv_head;
+            const auto query_offset = (token * query_heads + head) * head_dimension;
+            std::vector<float> scores(position + 1U);
+            float max_score = -std::numeric_limits<float>::infinity();
+            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                const auto key_offset =
+                    (key_position * key_value_heads + kv_head) * head_dimension;
+                float score = 0.0F;
+                for (std::size_t feature = 0; feature < head_dimension; ++feature) {
+                    score += queries[query_offset + feature] * keys[key_offset + feature];
+                }
+                scores[key_position] = score * score_scale;
+                max_score = std::max(max_score, scores[key_position]);
+            }
+            float denominator = 0.0F;
+            for (auto& score : scores) {
+                score = std::exp(score - max_score);
+                denominator += score;
+            }
+            for (std::size_t key_position = 0; key_position <= position; ++key_position) {
+                const auto key_offset =
+                    (key_position * key_value_heads + kv_head) * head_dimension;
+                const float probability = scores[key_position] / denominator;
+                for (std::size_t feature = 0; feature < head_dimension; ++feature) {
+                    expected[query_offset + feature] +=
+                        probability * values[key_offset + feature];
+                }
+            }
+        }
+    }
+
+    inference::llama_bricks_attention_prefill_f32(
+        queries, keys, values, batch_size, kv_tokens,
+        query_heads, key_value_heads, head_dimension, score_scale, actual);
+    check_close("fused flash-attention prefill", expected, actual, 2.0e-3F);
+}
+
 void test_attention_primitives() {
     constexpr std::size_t dimension = 257;
     std::array<std::vector<float>, 4> queries;
@@ -429,6 +494,7 @@ int main() {
         test_gated_delta_step_and_prefill();
         test_ssm_convolution_step();
         test_attention_primitives();
+        test_fused_attention_prefill_matches_reference();
         test_sampling_greedy_and_filtered();
         test_independent_brick_override();
         inference::set_cpu_brick_backend(inference::CpuBrickBackend::Native);
