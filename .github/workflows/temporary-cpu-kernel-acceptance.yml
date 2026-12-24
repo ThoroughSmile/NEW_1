@@ -290,8 +290,10 @@ jobs:
           source mixed_bricks.env
           set +a
           export INFERENCE_CPU_BRICK_BACKEND=native
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee mixed_short_1.log
-          ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee mixed_long_1.log
+          for repetition in 1 2; do
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee "mixed_short_${repetition}.log"
+            ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee "mixed_long_${repetition}.log"
+          done
           python - <<'PY'
           import pathlib, re
           def ids(path):
