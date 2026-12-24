@@ -11,6 +11,7 @@ on:
       - "CMakeLists.txt"
       - "tools/benchmark_llama_cpp_matched.cpp"
       - "tools/ik_bench/CMakeLists.txt"
+      - "tools/compare_ik_benchmark.py"
       - ".github/workflows/ik-avx2-matched.yml"
   workflow_dispatch:
 
