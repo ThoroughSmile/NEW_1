@@ -106,6 +106,9 @@ class RuntimePackageBuilderTests(unittest.TestCase):
             binary_dir.mkdir()
             llama_server = binary_dir / "llama-server.exe"
             llama_server.write_bytes(b"MZ" + b"upstream D3D11 server fixture")
+            shader_cache = root / "d3d11-shader-cache"
+            shader_cache.mkdir()
+            (shader_cache / "matmul-q4.bin").write_bytes(b"precompiled shader fixture")
 
             def fake_pyinstaller(command, check):
                 self.assertTrue(check)
@@ -123,6 +126,7 @@ class RuntimePackageBuilderTests(unittest.TestCase):
                 "--version", version,
                 "--backend", "d3d11",
                 "--llama-server", str(llama_server),
+                "--shader-cache", str(shader_cache),
             ]
             with (
                 patch.object(sys, "argv", argv),
@@ -139,6 +143,7 @@ class RuntimePackageBuilderTests(unittest.TestCase):
             self.assertEqual(set(manifest["files"]), {
                 "inference_server.exe",
                 "llama-server.exe",
+                "d3d11-shader-cache/matmul-q4.bin",
             })
             self.assertFalse((package / "bin" / "inference_daemon.exe").exists())
             readme = (package / "PACKAGE_README.txt").read_text(encoding="utf-8")
@@ -148,6 +153,7 @@ class RuntimePackageBuilderTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path) as archive:
                 self.assertIn("bin/llama-server.exe", archive.namelist())
                 self.assertIn("bin/inference_server.exe", archive.namelist())
+                self.assertIn("bin/d3d11-shader-cache/matmul-q4.bin", archive.namelist())
 
     def test_failed_pyinstaller_does_not_leave_a_partial_package(self):
         with tempfile.TemporaryDirectory(prefix="runtime-package-failure-") as temporary:
