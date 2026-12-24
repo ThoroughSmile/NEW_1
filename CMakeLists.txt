@@ -120,6 +120,13 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
     endif()
 endif()
 
+set(INFERENCE_HAS_GGML_VULKAN 0)
+if(INFERENCE_BUILD_LLAMA_CPP_BACKEND AND INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
+    set(INFERENCE_HAS_GGML_VULKAN 1)
+elseif(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
+    message(FATAL_ERROR "INFERENCE_ENABLE_LLAMA_CPP_VULKAN requires INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON")
+endif()
+
 add_library(inference_core
     src/cpu/operators_f32.cpp
     src/cpu/qwen35_recurrent.cpp
@@ -144,6 +151,7 @@ add_library(inference_core
     src/planning/cost_model.cpp
     src/vulkan/vulkan_backend.cpp
     src/vulkan/vulkan_matmul.cpp
+    src/vulkan/ggml_vulkan_linear.cpp
     ${INFERENCE_CPU_SOURCES}
 )
 add_library(inference::core ALIAS inference_core)
@@ -159,6 +167,7 @@ target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
+    INFERENCE_HAS_GGML_VULKAN=${INFERENCE_HAS_GGML_VULKAN}
     INFERENCE_ENABLE_WEIGHT_PROFILING=$<BOOL:${INFERENCE_ENABLE_WEIGHT_PROFILING}>
 )
 
@@ -470,23 +479,4 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
 
     add_custom_target(inference_llama_cpp_cpu_runtime
         DEPENDS llama-cli llama-server llama-bench inference_llama_cpp_matched_bench)
-
-    if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
-        if(NOT TARGET ggml-vulkan)
-            message(FATAL_ERROR
-                "INFERENCE_ENABLE_LLAMA_CPP_VULKAN is ON, but upstream ggml-vulkan was not built")
-        endif()
-        target_sources(inference_core PRIVATE src/vulkan/ggml_vulkan_linear.cpp)
-        target_include_directories(inference_core PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
-        target_link_libraries(inference_core PRIVATE ggml)
-        target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_VULKAN=1)
-        message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
-        if(INFERENCE_BUILD_RUNTIME)
-            add_custom_target(inference_hybrid_vulkan_runtime
-                DEPENDS inference_generate inference_daemon inference_llama_cpp_matched_bench)
-        endif()
-    else()
-        target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_VULKAN=0)
-    endif()
 endif()
