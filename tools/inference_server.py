@@ -165,7 +165,7 @@ class LlamaServerBridge:
         model_path: str,
         max_context: int,
         gpu_device: str = "Radeon",
-        gpu_layers: int = 99,
+        gpu_layers: str = "auto",
         threads: int = 4,
         startup_timeout: float = 600.0,
     ) -> None:
@@ -177,8 +177,11 @@ class LlamaServerBridge:
             raise FileNotFoundError(f"GGUF model was not found: {model}")
         if not 1 <= max_context <= MAX_CONTEXT_TOKENS:
             raise ValueError(f"Context must be between 1 and {MAX_CONTEXT_TOKENS} tokens.")
-        if not 0 <= gpu_layers <= 512:
-            raise ValueError("GPU layer count must be between 0 and 512.")
+        gpu_layers = str(gpu_layers).strip().lower()
+        if gpu_layers not in ("auto", "all") and (
+            not gpu_layers.isdigit() or not 0 <= int(gpu_layers) <= 512
+        ):
+            raise ValueError("GPU layers must be auto, all, or an integer between 0 and 512.")
         if not 1 <= threads <= 64:
             raise ValueError("CPU thread count must be between 1 and 64.")
         if not 5.0 <= startup_timeout <= 900.0:
@@ -205,7 +208,10 @@ class LlamaServerBridge:
             executable,
             "--model", model,
             "--ctx-size", str(max_context),
-            "--n-gpu-layers", str(gpu_layers),
+            "--n-gpu-layers", gpu_layers,
+            "--fit", "on",
+            "--fit-target", "1024",
+            "--alias", "local-model",
             "--threads", str(threads),
             "--host", "127.0.0.1",
             "--port", str(self._port),
@@ -277,6 +283,7 @@ class LlamaServerBridge:
 
         streaming = on_chunk is not None
         payload: dict[str, Any] = {
+            "model": "local-model",
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -600,8 +607,8 @@ def main() -> int:
     parser.add_argument("--max-context", type=int, default=4096)
     parser.add_argument("--gpu-device", default="Radeon",
                         help="D3D11 adapter-name filter; default selects the Radeon adapter.")
-    parser.add_argument("--gpu-layers", type=int, default=99,
-                        help="Number of model layers to offload when using --llama-server.")
+    parser.add_argument("--gpu-layers", default="auto",
+                        help="GPU layer placement: auto (fit VRAM), all, or a fixed layer count.")
     parser.add_argument("--threads", type=int, default=4,
                         help="CPU threads used by the upstream runtime.")
     parser.add_argument("--startup-timeout", type=float, default=600.0,
