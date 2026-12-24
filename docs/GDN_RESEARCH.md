@@ -109,6 +109,24 @@ Treat this as a separate branch from the GDN recurrent row-tile experiments. It 
 Source reference: `Danmoreng/qwen35-cpu`, `src/cpu/activation_avx2.cpp`, revision `940cb16c11ac15ccf7eda855ae82a24d7cdacf67` (MIT; notice retained in the experiment branches).
 
 
+
+## Additional decode discovery: four-value-row fused state update
+
+The native `qwen35_gated_delta_step_f32_avx2_unchecked` currently iterates heads and then all 128 value rows serially. It pre-scales K, computes each row's prediction dot product, then calls a separate row update/output helper. The update helper fuses state writeback with the output dot product, but Q and K vector loads are repeated for each value row and the GDN step itself does not use the CPU thread pool.
+
+The qwen35x / Qwen35-CPU AVX2 decode kernel uses `update_value_rows<4>` instead:
+
+- Four adjacent value-state rows are processed together.
+- Each eight-element Q/K vector is loaded once and reused across all four rows.
+- Four independent prediction accumulators hide FMA latency.
+- A second pass updates all four state rows and accumulates their outputs before writing them back.
+- The executor partitions the flattened head/value-row work across CPU workers; the kernel keeps the four-row grouping inside each worker's range.
+
+A separate `experiment/gdn-ik-4row-decode` branch ports this structure to NEW_1 and schedules four-row tiles through the existing CPU thread pool. The test expands the wide-state scalar comparison to the actual 16-head, 128-wide shape. This should be evaluated independently from the prefill tile because it targets token-by-token generation rather than prompt processing.
+
+Source reference: `Danmoreng/qwen35-cpu`, `src/cpu/delta_net_avx2.cpp`, revision `940cb16c11ac15ccf7eda855ae82a24d7cdacf67` (MIT; notice retained in the experiment branch).
+
+
 ## Priority order
 
 ### 1. Correctness before performance
