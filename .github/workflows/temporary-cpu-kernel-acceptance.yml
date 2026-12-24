@@ -5,7 +5,7 @@ on:
     branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/llama-brick-replacement, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
 
 concurrency:
-  group: cpu-inference-${{ github.ref }}
+  group: cpu-inference-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: true
 
 permissions:
