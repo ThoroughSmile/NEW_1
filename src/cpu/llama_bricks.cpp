@@ -976,7 +976,7 @@ void llama_bricks_rms_norm_gated(
     auto* w = new_vector(context.get(), weight);
     auto* g = new_vector(context.get(), gate);
     auto* normalized = ggml_rms_norm(context.get(), x, epsilon);
-    auto* gated = ggml_sigmoid(context.get(), g);
+    auto* gated = ggml_silu(context.get(), g);
     auto* result = ggml_mul(context.get(), normalized, gated);
     ggml_tensor* outputs[] = {result};
     execute_graph(context.get(), outputs, 1);

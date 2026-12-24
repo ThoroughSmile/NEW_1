@@ -270,7 +270,8 @@ bool supports_ggml_dequantization(std::uint32_t type) noexcept {
     case 12: case 13: case 14: case 30: return true;
     default:
 #if INFERENCE_ENABLE_LLAMA_BRICKS
-        return llama_bricks_supports_dequantize(type);
+        return cpu_brick_backend(CpuBrick::Dequantize, type) == CpuBrickBackend::LlamaCppCpu
+            && llama_bricks_supports_dequantize(type);
 #else
         return false;
 #endif
