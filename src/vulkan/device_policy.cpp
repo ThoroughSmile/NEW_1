@@ -85,18 +85,23 @@ std::uint64_t vulkan_device_weight_cache_limit(
     VulkanDeviceClass device_class,
     std::uint64_t free_bytes,
     std::uint64_t total_bytes) noexcept {
-    const std::uint64_t available = free_bytes != 0 ? free_bytes : total_bytes;
+    // The upstream Vulkan query reports the total heap as free when the
+    // driver has no memory-budget extension. A real zero-free result must
+    // never be replaced with total VRAM.
+    const std::uint64_t available = total_bytes != 0
+        ? std::min(free_bytes, total_bytes)
+        : free_bytes;
 
     switch (device_class) {
     case VulkanDeviceClass::amd_discrete: {
-        if (available == 0) return 1ULL * kGiB;
+        if (available == 0) return 0;
         const std::uint64_t usable = available > kAmdReservedBytes
             ? available - kAmdReservedBytes
             : available / 2U;
         return std::min(kAmdMaxCacheBytes, usable);
     }
     case VulkanDeviceClass::intel_integrated:
-        if (available == 0) return 512ULL * kMiB;
+        if (available == 0) return 0;
         return std::min(kIntelMaxCacheBytes, available / 3U);
     case VulkanDeviceClass::unsupported:
     default:
