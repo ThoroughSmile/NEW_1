@@ -37,7 +37,11 @@ def main() -> int:
     parser.add_argument("--backend", choices=("cpu", "d3d11"), default="cpu")
     parser.add_argument(
         "--llama-server", type=Path,
-        help="Path to the built upstream llama-server executable (required for --backend d3d11).",
+        help="Path to the upstream llama-server executable (required for --backend d3d11).",
+    )
+    parser.add_argument(
+        "--shader-cache", type=Path,
+        help="Optional path to the upstream D3D11 precompiled shader-cache directory.",
     )
     args = parser.parse_args()
 
@@ -66,6 +70,8 @@ def main() -> int:
     if args.backend == "d3d11":
         if system != "windows":
             raise SystemExit("The D3D11 backend can only be packaged for Windows.")
+        if args.shader_cache is not None and not args.shader_cache.resolve().is_dir():
+            raise SystemExit(f"D3D11 shader cache directory was not found: {args.shader_cache}")
         if args.llama_server is not None:
             candidates = [args.llama_server.resolve()]
         else:
@@ -134,6 +140,12 @@ def main() -> int:
     if llama_server_source is not None:
         shutil.copy2(llama_server_source, binary_dir / llama_server_source.name)
 
+    if args.backend == "d3d11" and args.shader_cache is not None:
+        shutil.copytree(
+            args.shader_cache.resolve(),
+            binary_dir / "d3d11-shader-cache",
+        )
+
     server_target = binary_dir / server_name
     server_target.write_bytes(server_binary)
     if system != "windows":
@@ -148,8 +160,10 @@ def main() -> int:
             "Start the local API with:\n"
             "  bin\\inference_server.exe --llama-server bin\\llama-server.exe "
             "--model <path-to-model.gguf> --gpu-device Radeon --max-context 4096\n"
-            "The Radeon adapter is selected by its Windows display name. The D3D11 runtime "
+            "The Radeon adapter is selected by its Windows display name. GPU layers are fitted "
+            "automatically to available VRAM with a 1 GiB safety margin. The D3D11 runtime "
             "uses the Windows graphics driver and does not require the Vulkan SDK.\n"
+            "The optional d3d11-shader-cache folder contains precompiled GPU shaders.\n"
         )
     else:
         package_readme = (
@@ -163,10 +177,11 @@ def main() -> int:
     (package_root / "PACKAGE_README.txt").write_text(package_readme, encoding="utf-8")
 
     files = {}
-    for path in sorted(binary_dir.iterdir()):
+    for path in sorted(binary_dir.rglob("*")):
         if not path.is_file():
-            raise SystemExit(f"Unexpected package entry: {path}")
-        files[path.name] = {
+            continue
+        relative_path = path.relative_to(binary_dir).as_posix()
+        files[relative_path] = {
             "size": path.stat().st_size,
             "sha256": sha256_file(path),
         }
