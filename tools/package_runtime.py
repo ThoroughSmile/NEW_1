@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a portable CPU inference runtime package from a completed CMake build."""
+"""Assemble a portable CPU or D3D11 inference runtime package from a completed CMake build."""
 
 from __future__ import annotations
 
