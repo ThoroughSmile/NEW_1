@@ -49,7 +49,8 @@ Exit condition: a clean install can import a published package, select the nativ
 
 - [ ] Benchmark the same target GGUF and prompts against llama.cpp CPU.
 - [ ] Record load, prefill, time-to-first-token, decode tokens/sec, memory, and variance.
-- [ ] Complete the cross-engine GDN CPU research and evaluate AVX2 row-tiled recurrent prefill before selecting a kernel design; findings are tracked in [GDN_RESEARCH.md](GDN_RESEARCH.md).
+- [x] Complete the first cross-engine GDN CPU research pass and record findings in [GDN_RESEARCH.md](GDN_RESEARCH.md).
+- [ ] Validate the AVX2 row-tiled GDN prototype (draft PR #3) with CI, scalar-reference tests, and matched full-model prefill benchmarks.
 - [ ] Profile actual CPU inference to identify the highest-impact bottlenecks.
 - [ ] Implement only measured optimizations and rerun correctness gates after each change.
 
