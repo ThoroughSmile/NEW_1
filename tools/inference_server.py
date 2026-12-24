@@ -263,10 +263,22 @@ class LlamaServerBridge:
                     return
 
                 if self._process.poll() is None:
-                    raise TimeoutError(
-                        f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
-                        + self._startup_log_excerpt()
+                    self._log_stream.write(
+                        f"\\n[NEW_1] {mode} startup exceeded {startup_timeout:.0f} seconds.\\n".encode("utf-8")
                     )
+                    self._process.terminate()
+                    try:
+                        self._process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self._process.kill()
+                        self._process.wait(timeout=5)
+                    self._process = None
+                    if mode == "cpu" or mode == "cpu-fallback":
+                        raise TimeoutError(
+                            f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
+                            + self._startup_log_excerpt()
+                        )
+                    continue
 
                 exit_code = self._process.returncode
                 self._log_stream.write(
