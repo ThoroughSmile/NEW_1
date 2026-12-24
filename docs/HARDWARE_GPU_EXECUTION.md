@@ -4,7 +4,9 @@
 
 ### Primary candidate: full-graph multi-GPU Vulkan
 
-The full upstream ggml scheduler is the primary GPU candidate. The matched benchmark requests all model layers on all available GPU devices and uses layer splitting. With both adapters enabled, this includes the AMD Radeon 530 and Intel UHD 620 together. The scheduler owns weight placement, activation transfers and graph execution. This avoids NEW_1's initial one-graph-per-projection dispatch pattern.
+The full upstream ggml scheduler is the primary GPU candidate. The matched benchmark explicitly enumerates the backend devices and passes the selected device list to the model loader. It does not rely on upstream's default device selection, because upstream's default layer-split path omits integrated GPUs when it finds a discrete GPU.
+
+The benchmark exposes three hardware profiles: Radeon-only, Intel-only, and Radeon-plus-Intel. In the dual-GPU profile both adapters are passed explicitly. With `tensor_split=nullptr`, upstream's layer loader allocates model weights according to each selected device's reported free memory. The scheduler owns weight placement, activation transfers and graph execution. This avoids NEW_1's initial one-graph-per-projection dispatch pattern.
 
 The Radeon 530 contributes its discrete graphics-memory heap and GCN compute path. The UHD 620 contributes a separate integrated-GPU execution device. Their layer allocation is handled by the scheduler rather than assigning the same percentage of work to each device.
 
@@ -38,16 +40,22 @@ The build also includes the complete upstream llama.cpp runtime with Vulkan enab
 The matched benchmark accepts a final `gpu_layers` argument:
 
 - `0` runs the pinned llama.cpp CPU backend.
-- `-1` requests all model layers on all available GPU devices. The benchmark passes a null device list and uses layer-split scheduling, so when both the Radeon 530 and UHD 620 are enabled, both are included automatically. When only one is available, it uses that device.
+- `-1` requests all model layers on both explicitly selected target GPUs.
+- `-2` requests all layers on the Radeon discrete GPU only.
+- `-3` requests all layers on the Intel integrated GPU only.
+
+The benchmark explicitly passes the selected device pointers to llama.cpp. The CPU baseline does not request GPU layers.
 
 Run both commands against the same model and token-ID file, for example:
 
 ```powershell
 .\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 0
 .\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -1
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -2
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -3
 ```
 
-The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter. It also exercises multi-GPU layer splitting when both graphics devices are enabled.
+The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter. The three GPU runs isolate the Radeon, Intel iGPU and combined layer split, so the faster profile can be selected from measured results rather than assumed.
 
 This is the first GPU candidate to qualify for end-to-end comparison. It is not a performance claim: a result only qualifies when measured on the target device and compared against the CPU run.
 
