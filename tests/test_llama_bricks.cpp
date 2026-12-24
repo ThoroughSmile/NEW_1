@@ -107,6 +107,8 @@ void test_dequantize_f32() {
 void test_independent_brick_override() {
     inference::set_cpu_brick_backend(inference::CpuBrickBackend::Native);
     inference::set_cpu_brick_backend(
+        inference::CpuBrick::Dequantize, inference::CpuBrickBackend::Native);
+    inference::set_cpu_brick_backend(
         inference::CpuBrick::SiLU, inference::CpuBrickBackend::LlamaCppCpu);
     require(
         inference::cpu_brick_backend(inference::CpuBrick::SiLU)
@@ -142,6 +144,8 @@ void test_independent_brick_override() {
         "Q3_K decoder is advertised when its llama.cpp per-type brick is selected");
     inference::set_cpu_brick_backend(
         inference::CpuBrick::Dequantize, 11U, inference::CpuBrickBackend::Inherit);
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Dequantize, inference::CpuBrickBackend::Inherit);
 
     const auto input = std::vector<float>{-4.0F, -1.0F, 0.0F, 0.5F, 3.0F};
     std::vector<float> output(input.size());
