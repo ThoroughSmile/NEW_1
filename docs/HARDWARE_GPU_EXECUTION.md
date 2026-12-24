@@ -31,6 +31,26 @@ The generation benchmark reports the selected device class, selected device, min
 
 Each benchmark run performs one warmup and five measured repetitions. Greedy output must be identical across repetitions. A result is not accepted as a speed improvement unless it is compared against the pinned llama.cpp CPU runtime using the same GGUF file, prompt token IDs, context, generation length and CPU thread settings.
 
+## Full-graph Vulkan reference benchmark
+
+The build also includes the complete upstream llama.cpp runtime with Vulkan enabled. This provides a full-model graph-scheduler comparison rather than only NEW_1's experimental per-projection adapter.
+
+The matched benchmark accepts a final `gpu_layers` argument:
+
+- `0` runs the pinned llama.cpp CPU backend.
+- `99` requests full layer offload through the selected Vulkan device; the upstream scheduler handles operator placement and transfers.
+
+Run both commands against the same model and token-ID file, for example:
+
+```powershell
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 0
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 99
+```
+
+The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter.
+
+This is the first GPU candidate to qualify for end-to-end comparison. It is not a performance claim: a result only qualifies when measured on the target device and compared against the CPU run.
+
 ## Validation status
 
 The policy is unit-tested and the Vulkan runtime is build-tested in CI. CI does not contain a Radeon 530 or UHD 620, so those checks validate device selection policy and compilation, not GPU throughput. No performance claim is made until matched model benchmarks report a repeatable improvement over the pinned llama.cpp CPU baseline.
