@@ -16,6 +16,11 @@ foreach ($required in @($CustomExe, $LlamaExe)) {
     }
 }
 
+$loader = Join-Path $Bin "vulkan-1.dll"
+if (-not (Test-Path -LiteralPath $loader)) {
+    Write-Host "Using the Vulkan loader installed with your graphics driver."
+}
+
 $env:PATH = $Bin + [IO.Path]::PathSeparator + $env:PATH
 
 Write-Host ""
