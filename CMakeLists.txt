@@ -463,7 +463,6 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
         FetchContent_Declare(inference_llama_cpp_d3d11
             GIT_REPOSITORY https://github.com/koza-coder/llama.cpp-directx11.git
             GIT_TAG 5c7087e4484287aa795db6ad51e0ce90eb59331a
-            GIT_SHALLOW TRUE
         )
     else()
         if(NOT EXISTS "${_llama_cpp_source_dir}/CMakeLists.txt")
