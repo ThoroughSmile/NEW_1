@@ -10,11 +10,15 @@ import json
 import math
 import os
 import secrets
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -150,6 +154,239 @@ class DaemonBridge:
         for stream in (self._process.stdin, self._process.stdout):
             if stream is not None:
                 stream.close()
+
+
+class LlamaServerBridge:
+    """OpenAI-compatible adapter for the complete upstream llama.cpp server."""
+
+    def __init__(
+        self,
+        server_executable: str,
+        model_path: str,
+        max_context: int,
+        gpu_device: str = "Radeon",
+        gpu_layers: int = 99,
+        threads: int = 4,
+        startup_timeout: float = 300.0,
+    ) -> None:
+        executable = os.path.abspath(server_executable)
+        model = os.path.abspath(model_path)
+        if not os.path.isfile(executable):
+            raise FileNotFoundError(f"llama-server executable was not found: {executable}")
+        if not os.path.isfile(model):
+            raise FileNotFoundError(f"GGUF model was not found: {model}")
+        if not 1 <= max_context <= MAX_CONTEXT_TOKENS:
+            raise ValueError(f"Context must be between 1 and {MAX_CONTEXT_TOKENS} tokens.")
+        if not 0 <= gpu_layers <= 512:
+            raise ValueError("GPU layer count must be between 0 and 512.")
+        if not 1 <= threads <= 64:
+            raise ValueError("CPU thread count must be between 1 and 64.")
+        if not 5.0 <= startup_timeout <= 900.0:
+            raise ValueError("Startup timeout must be between 5 and 900 seconds.")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            self._port = int(listener.getsockname()[1])
+        self._base_url = f"http://127.0.0.1:{self._port}"
+        self._log_path = tempfile.mktemp(prefix="new1-llama-server-", suffix=".log")
+        self._log_stream = open(self._log_path, "ab", buffering=0)
+        self._process: subprocess.Popen[bytes] | None = None
+        environment = os.environ.copy()
+        environment["GGML_D3D11_STATS"] = environment.get("GGML_D3D11_STATS", "1")
+        if gpu_device.strip():
+            environment["GGML_D3D11_ONLY"] = gpu_device.strip()
+        else:
+            environment.pop("GGML_D3D11_ONLY", None)
+
+        command = [
+            executable,
+            "--model", model,
+            "--ctx-size", str(max_context),
+            "--n-gpu-layers", str(gpu_layers),
+            "--threads", str(threads),
+            "--host", "127.0.0.1",
+            "--port", str(self._port),
+            "--no-webui",
+        ]
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            self._process = subprocess.Popen(
+                command,
+                cwd=os.path.dirname(executable),
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_stream,
+                stderr=subprocess.STDOUT,
+                env=environment,
+                shell=False,
+                creationflags=creation_flags,
+            )
+            deadline = time.monotonic() + startup_timeout
+            while time.monotonic() < deadline:
+                if self._process.poll() is not None:
+                    raise RuntimeError(
+                        "llama-server exited during startup. "
+                        + self._startup_log_excerpt()
+                    )
+                try:
+                    request = urllib.request.Request(self._base_url + "/health", method="GET")
+                    with urllib.request.urlopen(request, timeout=1.0) as response:
+                        if response.status == 200:
+                            return
+                except (OSError, urllib.error.URLError, TimeoutError):
+                    pass
+                time.sleep(0.25)
+            raise TimeoutError(
+                f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
+                + self._startup_log_excerpt()
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _startup_log_excerpt(self) -> str:
+        try:
+            self._log_stream.flush()
+            with open(self._log_path, "rb") as source:
+                source.seek(0, os.SEEK_END)
+                size = source.tell()
+                source.seek(max(0, size - 12000), os.SEEK_SET)
+                excerpt = source.read().decode("utf-8", errors="replace").strip()
+            return f"Backend log ({self._log_path}):\n{excerpt or '[empty]'}"
+        except OSError:
+            return f"Backend log: {self._log_path}"
+
+    @property
+    def is_alive(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def request(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        seed: int,
+        on_chunk=None,
+    ) -> dict[str, Any]:
+        if not self.is_alive:
+            raise RuntimeError("llama-server is not running.")
+
+        streaming = on_chunk is not None
+        payload: dict[str, Any] = {
+            "model": "local-model",
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "seed": seed,
+            "stream": streaming,
+        }
+        if streaming:
+            payload["stream_options"] = {"include_usage": True}
+        request = urllib.request.Request(
+            self._base_url + "/v1/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        try:
+            response = urllib.request.urlopen(request, timeout=3600)
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"llama-server returned HTTP {error.code}: {detail}") from error
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"Could not reach llama-server: {error.reason}") from error
+
+        with response:
+            if not streaming:
+                result = json.loads(response.read().decode("utf-8"))
+                if isinstance(result.get("error"), dict):
+                    raise RuntimeError(result["error"].get("message", "llama-server request failed."))
+                choices = result.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    raise RuntimeError("llama-server returned no completion choices.")
+                choice = choices[0]
+                message = choice.get("message", {})
+                content = message.get("content", "") if isinstance(message, dict) else ""
+                if not isinstance(content, str):
+                    raise RuntimeError("llama-server returned a non-text completion.")
+                usage = result.get("usage") or {}
+                return {
+                    "content": content,
+                    "finish_reason": choice.get("finish_reason") or "length",
+                    "completion_tokens": int(usage.get("completion_tokens", 0)),
+                    "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                }
+
+            content_parts: list[str] = []
+            callback_error: Exception | None = None
+            finish_reason = "length"
+            prompt_tokens = 0
+            completion_tokens = 0
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data:
+                    continue
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError("llama-server emitted malformed streaming JSON.") from error
+                if isinstance(event.get("error"), dict):
+                    raise RuntimeError(event["error"].get("message", "llama-server streaming failed."))
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens))
+                    completion_tokens = int(usage.get("completion_tokens", completion_tokens))
+                choices = event.get("choices", [])
+                if not isinstance(choices, list):
+                    continue
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    reason = choice.get("finish_reason")
+                    if reason:
+                        finish_reason = str(reason)
+                    delta = choice.get("delta", {})
+                    piece = delta.get("content") if isinstance(delta, dict) else None
+                    if not isinstance(piece, str) or not piece:
+                        continue
+                    content_parts.append(piece)
+                    if callback_error is None:
+                        try:
+                            on_chunk(piece)
+                        except Exception as error:
+                            # Drain the response so the backend finishes this request cleanly.
+                            callback_error = error
+            if callback_error is not None:
+                raise RuntimeError("Streaming callback failed after the backend response was drained.") from callback_error
+            return {
+                "content": "".join(content_parts),
+                "finish_reason": finish_reason,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens": prompt_tokens,
+            }
+
+    def close(self) -> None:
+        process = self._process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        self._process = None
+        stream = getattr(self, "_log_stream", None)
+        if stream is not None and not stream.closed:
+            stream.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -350,13 +587,23 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="OpenAI-compatible local Qwen3.5 runtime.")
-    parser.add_argument("--daemon", required=True, help="Path to inference_daemon executable.")
-    parser.add_argument("--model", required=True, help="Path to Qwen3.5-0.8B GGUF.")
+    parser = argparse.ArgumentParser(description="OpenAI-compatible local inference runtime.")
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--daemon", help="Path to the NEW_1 inference_daemon executable.")
+    backend.add_argument("--llama-server", help="Path to the complete upstream llama-server executable.")
+    parser.add_argument("--model", required=True, help="Path to a GGUF model.")
     parser.add_argument("--model-id", default=MODEL_ID, help="Model ID advertised to OpenAI-compatible clients.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=4096)
+    parser.add_argument("--gpu-device", default="Radeon",
+                        help="D3D11 adapter-name filter; default selects the Radeon adapter.")
+    parser.add_argument("--gpu-layers", type=int, default=99,
+                        help="Number of model layers to offload when using --llama-server.")
+    parser.add_argument("--threads", type=int, default=4,
+                        help="CPU threads used by the upstream runtime.")
+    parser.add_argument("--startup-timeout", type=float, default=300.0,
+                        help="Maximum seconds to wait for model loading.")
     args = parser.parse_args()
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
@@ -368,7 +615,25 @@ def main() -> int:
     if not args.model_id.strip() or len(args.model_id) > 4096:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
 
-    bridge = DaemonBridge([os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)])
+    if not os.path.isfile(args.model):
+        parser.error(f"Model file was not found: {args.model}")
+    if args.daemon:
+        bridge = DaemonBridge([
+            os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)
+        ])
+    else:
+        try:
+            bridge = LlamaServerBridge(
+                args.llama_server,
+                args.model,
+                args.max_context,
+                gpu_device=args.gpu_device,
+                gpu_layers=args.gpu_layers,
+                threads=args.threads,
+                startup_timeout=args.startup_timeout,
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+            parser.error(str(error))
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except BaseException:
