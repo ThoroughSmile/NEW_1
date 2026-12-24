@@ -2,7 +2,7 @@ name: CPU inference engine acceptance
 
 on:
   push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined, research/q6k-r4-output-head]
 
 concurrency:
   group: cpu-inference-${{ github.ref }}
@@ -344,6 +344,97 @@ jobs:
               print("DIRECT_Q4_DECISION=KEEP")
           else:
               print("DIRECT_Q4_DECISION=REVERT_OR_REWORK")
+          PY
+      - name: Checkout exact pre-change baseline for the Q6_K R4 experiment
+        if: contains(github.event.head_commit.message, '[q6k-r4]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          ref: 5a66fe0edcf7516075c4a9f1a638aaed98507eae
+          path: q6k-r4-baseline-source
+      - name: Build exact pre-change Q6_K R4 baseline
+        if: contains(github.event.head_commit.message, '[q6k-r4]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S q6k-r4-baseline-source -B q6k-r4-baseline-build -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF
+          cmake --build q6k-r4-baseline-build --config Release --parallel 4 --target inference_generate
+      - name: Run matched same-machine Q6_K R4 baseline prompts
+        if: contains(github.event.head_commit.message, '[q6k-r4]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASELINE=./q6k-r4-baseline-build/Release/inference_generate.exe
+          MODEL=./Qwen3.5-0.8B-Q4_K_M.gguf
+          "$BASELINE" "$MODEL" "Hello" 32 128 32 2>&1 | tee q6k_r4_baseline_short_1.log
+          "$BASELINE" "$MODEL" "Hello" 32 128 32 2>&1 | tee q6k_r4_baseline_short_2.log
+          "$BASELINE" "$MODEL" "Hello" 32 1024 32 2>&1 | tee q6k_r4_baseline_long_1.log
+          "$BASELINE" "$MODEL" "Hello" 32 1024 32 2>&1 | tee q6k_r4_baseline_long_2.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, flags=re.MULTILINE)
+              if not found:
+                  raise SystemExit(f"{path} did not emit prompt token IDs")
+              return found[-1]
+          pairs = (
+              ("q6k_r4_baseline_short_1.log", "short_context_engine.log"),
+              ("q6k_r4_baseline_short_2.log", "short_context_engine.log"),
+              ("q6k_r4_baseline_long_1.log", "long_context_engine.log"),
+              ("q6k_r4_baseline_long_2.log", "long_context_engine.log"),
+          )
+          for baseline, candidate in pairs:
+              if ids(baseline) != ids(candidate):
+                  raise SystemExit(f"Prompt token IDs differ: {baseline} vs {candidate}")
+          print("Q6K_R4_BASELINE_PROMPT_IDS_MATCH=1")
+          PY
+      - name: Score Q6_K R4 candidate against exact pre-change baseline
+        if: contains(github.event.head_commit.message, '[q6k-r4]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE)
+              if not values:
+                  raise SystemExit(f"{path} did not report {name}")
+              return float(values[-1])
+          def mean(paths, name):
+              return sum(metric(path, name) for path in paths) / len(paths)
+          candidate = {
+              "short": ["short_context_engine.log", "short_context_engine_repeat.log"],
+              "long": ["long_context_engine.log", "long_context_engine_repeat.log"],
+          }
+          baseline = {
+              "short": ["q6k_r4_baseline_short_1.log", "q6k_r4_baseline_short_2.log"],
+              "long": ["q6k_r4_baseline_long_1.log", "q6k_r4_baseline_long_2.log"],
+          }
+          decode_ratios = []
+          prefill_ratios = []
+          for context in ("short", "long"):
+              old_prefill = mean(baseline[context], "PREFILL_MS")
+              new_prefill = mean(candidate[context], "PREFILL_MS")
+              old_decode = mean(baseline[context], "MODEL_DECODE_TOKENS_PER_SECOND")
+              new_decode = mean(candidate[context], "MODEL_DECODE_TOKENS_PER_SECOND")
+              prefill_ratio = old_prefill / new_prefill
+              decode_ratio = new_decode / old_decode
+              prefill_ratios.append(prefill_ratio)
+              decode_ratios.append(decode_ratio)
+              print(f"Q6K_R4_{context.upper()}_PREFILL_BASELINE_MS={old_prefill:.3f} CANDIDATE_MS={new_prefill:.3f} RATIO={prefill_ratio*100:.2f}%")
+              print(f"Q6K_R4_{context.upper()}_DECODE_BASELINE_TOKENS_PER_SECOND={old_decode:.3f} CANDIDATE={new_decode:.3f} RATIO={decode_ratio*100:.2f}%")
+          decode_score = math.sqrt(math.prod(decode_ratios))
+          prefill_score = math.sqrt(math.prod(prefill_ratios))
+          print(f"Q6K_R4_DECODE_GEOMEAN={decode_score*100:.2f}%")
+          print(f"Q6K_R4_DECODE_WORST={min(decode_ratios)*100:.2f}%")
+          print(f"Q6K_R4_PREFILL_GEOMEAN={prefill_score*100:.2f}%")
+          print(f"Q6K_R4_PREFILL_WORST={min(prefill_ratios)*100:.2f}%")
+          if decode_score >= 1.05 and min(decode_ratios) >= 1.03 and min(prefill_ratios) >= 0.97:
+              print("Q6K_R4_DECISION=KEEP")
+          else:
+              print("Q6K_R4_DECISION=REJECT_OR_REWORK")
           PY
       - name: Score candidate by the affected phase and against matched llama.cpp
         if: contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
