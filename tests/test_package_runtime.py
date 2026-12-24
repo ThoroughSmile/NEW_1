@@ -95,6 +95,60 @@ class RuntimePackageBuilderTests(unittest.TestCase):
                 names = set(archive.namelist())
             self.assertEqual(names, relative_files)
 
+    def test_d3d11_package_contains_full_upstream_server_without_custom_daemon(self):
+        with tempfile.TemporaryDirectory(prefix="runtime-d3d11-package-") as temporary:
+            root = Path(temporary)
+            build = root / "build"
+            output = root / "dist"
+            build.mkdir()
+            output.mkdir()
+            binary_dir = build / "llama_cpp_bin"
+            binary_dir.mkdir()
+            llama_server = binary_dir / "llama-server.exe"
+            llama_server.write_bytes(b"MZ" + b"upstream D3D11 server fixture")
+
+            def fake_pyinstaller(command, check):
+                self.assertTrue(check)
+                dist_dir = Path(command[command.index("--distpath") + 1])
+                dist_dir.mkdir(parents=True, exist_ok=True)
+                (dist_dir / "inference_server.exe").write_bytes(
+                    b"MZ" + b"packaged OpenAI bridge fixture"
+                )
+
+            version = "d3d11.test.1"
+            argv = [
+                "package_runtime.py",
+                "--build-dir", str(build),
+                "--output-dir", str(output),
+                "--version", version,
+                "--backend", "d3d11",
+                "--llama-server", str(llama_server),
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(package_module.platform, "system", return_value="Windows"),
+                patch.object(package_module.platform, "machine", return_value="AMD64"),
+                patch.object(package_module.subprocess, "run", side_effect=fake_pyinstaller),
+            ):
+                self.assertEqual(package_module.main(), 0)
+
+            package = output / f"package-windows-x64-{version}"
+            manifest = json.loads((package / "runtime-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["backend"], "d3d11")
+            self.assertEqual(manifest["engine"], "llama.cpp-d3d11")
+            self.assertEqual(set(manifest["files"]), {
+                "inference_server.exe",
+                "llama-server.exe",
+            })
+            self.assertFalse((package / "bin" / "inference_daemon.exe").exists())
+            readme = (package / "PACKAGE_README.txt").read_text(encoding="utf-8")
+            self.assertIn("--gpu-device Radeon", readme)
+            archive_path = output / f"inference-runtime-windows-x64-{version}.zip"
+            self.assertTrue(archive_path.is_file())
+            with zipfile.ZipFile(archive_path) as archive:
+                self.assertIn("bin/llama-server.exe", archive.namelist())
+                self.assertIn("bin/inference_server.exe", archive.namelist())
+
     def test_failed_pyinstaller_does_not_leave_a_partial_package(self):
         with tempfile.TemporaryDirectory(prefix="runtime-package-failure-") as temporary:
             root = Path(temporary)
