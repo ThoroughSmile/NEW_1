@@ -204,48 +204,74 @@ class LlamaServerBridge:
         else:
             environment.pop("GGML_D3D11_ONLY", None)
 
-        command = [
-            executable,
-            "--model", model,
-            "--ctx-size", str(max_context),
-            "--n-gpu-layers", gpu_layers,
-            "--fit", "on",
-            "--fit-target", "1024",
-            "--alias", "local-model",
-            "--threads", str(threads),
-            "--host", "127.0.0.1",
-            "--port", str(self._port),
-            "--no-webui",
-        ]
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        attempts: list[tuple[str, dict[str, str], str]] = [
+            ("d3d11", environment, gpu_layers)
+        ]
+        if gpu_device.strip() and gpu_layers != "0":
+            cpu_environment = environment.copy()
+            cpu_environment["GGML_D3D11_DISABLE"] = "1"
+            cpu_environment.pop("GGML_D3D11_ONLY", None)
+            attempts.append(("cpu-fallback", cpu_environment, "0"))
+
         try:
-            self._process = subprocess.Popen(
-                command,
-                cwd=os.path.dirname(executable),
-                stdin=subprocess.DEVNULL,
-                stdout=self._log_stream,
-                stderr=subprocess.STDOUT,
-                env=environment,
-                shell=False,
-                creationflags=creation_flags,
-            )
-            deadline = time.monotonic() + startup_timeout
-            while time.monotonic() < deadline:
-                if self._process.poll() is not None:
-                    raise RuntimeError(
-                        "llama-server exited during startup. "
+            for mode, attempt_environment, attempt_gpu_layers in attempts:
+                command = [
+                    executable,
+                    "--model", model,
+                    "--ctx-size", str(max_context),
+                    "--n-gpu-layers", attempt_gpu_layers,
+                    "--fit", "on",
+                    "--fit-target", "1024",
+                    "--alias", "local-model",
+                    "--threads", str(threads),
+                    "--host", "127.0.0.1",
+                    "--port", str(self._port),
+                    "--no-webui",
+                ]
+                self._process = subprocess.Popen(
+                    command,
+                    cwd=os.path.dirname(executable),
+                    stdin=subprocess.DEVNULL,
+                    stdout=self._log_stream,
+                    stderr=subprocess.STDOUT,
+                    env=attempt_environment,
+                    shell=False,
+                    creationflags=creation_flags,
+                )
+                deadline = time.monotonic() + startup_timeout
+                ready = False
+                while time.monotonic() < deadline:
+                    if self._process.poll() is not None:
+                        break
+                    try:
+                        request = urllib.request.Request(self._base_url + "/health", method="GET")
+                        with urllib.request.urlopen(request, timeout=1.0) as response:
+                            if response.status == 200:
+                                ready = True
+                                break
+                    except (OSError, urllib.error.URLError, TimeoutError):
+                        pass
+                    time.sleep(0.25)
+
+                if ready:
+                    self.active_backend = mode
+                    return
+
+                if self._process.poll() is None:
+                    raise TimeoutError(
+                        f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
                         + self._startup_log_excerpt()
                     )
-                try:
-                    request = urllib.request.Request(self._base_url + "/health", method="GET")
-                    with urllib.request.urlopen(request, timeout=1.0) as response:
-                        if response.status == 200:
-                            return
-                except (OSError, urllib.error.URLError, TimeoutError):
-                    pass
-                time.sleep(0.25)
-            raise TimeoutError(
-                f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
+
+                exit_code = self._process.returncode
+                self._log_stream.write(
+                    f"\\n[NEW_1] {mode} startup exited with code {exit_code}.\\n".encode("utf-8")
+                )
+                self._process = None
+
+            raise RuntimeError(
+                "D3D11 startup failed and the CPU-only fallback also exited. "
                 + self._startup_log_excerpt()
             )
         except BaseException:
