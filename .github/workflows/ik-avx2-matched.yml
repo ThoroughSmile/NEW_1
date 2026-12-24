@@ -83,8 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           MODEL="$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf"
-          UPSTREAM="$(find build-upstream -type f \\( -name inference_llama_cpp_matched_bench -o -name inference_llama_cpp_matched_bench.exe \\) | head -n 1)"
-          IK="$(find build-ik -type f \\( -name inference_ik_matched_bench -o -name inference_ik_matched_bench.exe \\) | head -n 1)"
+          UPSTREAM="$(find build-upstream -type f -name "inference_llama_cpp_matched_bench*" | head -n 1)"
+          IK="$(find build-ik -type f -name "inference_ik_matched_bench*" | head -n 1)"
           test -n "$UPSTREAM"
           test -n "$IK"
           "$UPSTREAM" "$MODEL" 4 512 128 5 | tee upstream-results.txt
