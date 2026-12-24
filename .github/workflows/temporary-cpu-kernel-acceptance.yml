@@ -351,6 +351,15 @@ jobs:
                   return None
               return sum(metric(path, name) for path in available) / len(available)
 
+          def mean_if_complete(paths, name):
+              values = []
+              for path in paths:
+                  try:
+                      values.append(metric(path, name))
+                  except (OSError, SystemExit):
+                      continue
+              return sum(values) / len(values) if values else None
+
           def score(values):
               return math.prod(values) ** (1.0 / len(values)) * 100.0 if values else None
 
@@ -372,14 +381,14 @@ jobs:
 
               native_vs_protected.extend((protected_prefill / native_prefill, native_decode / protected_decode))
 
-              all_prefill = mean([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "PREFILL_MS")
-              all_decode = mean([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              all_prefill = mean_if_complete([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "PREFILL_MS")
+              all_decode = mean_if_complete([f"all_llama_{label.lower()}_1.log", f"all_llama_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
               if all_prefill is not None and all_decode is not None:
                   all_llama_vs_protected.extend((protected_prefill / all_prefill, all_decode / protected_decode))
                   all_llama_contexts.append(label)
 
-              mixed_prefill = mean([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "PREFILL_MS")
-              mixed_decode = mean([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
+              mixed_prefill = mean_if_complete([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "PREFILL_MS")
+              mixed_decode = mean_if_complete([f"mixed_{label.lower()}_1.log", f"mixed_{label.lower()}_2.log"], "MODEL_DECODE_TOKENS_PER_SECOND")
               if mixed_prefill is not None and mixed_decode is not None:
                   mixed_contexts.append(label)
                   mixed_vs_protected.extend((protected_prefill / mixed_prefill, mixed_decode / protected_decode))
