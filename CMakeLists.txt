@@ -14,6 +14,7 @@ option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK 
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build the pinned upstream llama.cpp CPU runtime" OFF)
+option(INFERENCE_LLAMA_CPP_NATIVE "Compile the upstream CPU backend for the build host native ISA" ON)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -435,7 +436,17 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
     set(LLAMA_USE_SYSTEM_GGML OFF CACHE BOOL "" FORCE)
 
     set(GGML_CPU ON CACHE BOOL "" FORCE)
-    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    set(GGML_NATIVE ${INFERENCE_LLAMA_CPP_NATIVE} CACHE BOOL "" FORCE)
+    if(NOT INFERENCE_LLAMA_CPP_NATIVE)
+        # Matched cross-engine benchmarks use the common AVX2/FMA ISA instead
+        # of letting one engine compile AVX-512-specific kernels.
+        set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+        set(GGML_FMA ON CACHE BOOL "" FORCE)
+        set(GGML_AVX512 OFF CACHE BOOL "" FORCE)
+        set(GGML_AVX512_VNNI OFF CACHE BOOL "" FORCE)
+        set(GGML_AVX512_VBMI OFF CACHE BOOL "" FORCE)
+        set(GGML_AVXVNNI OFF CACHE BOOL "" FORCE)
+    endif()
     set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
     set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
     set(GGML_OPENMP ON CACHE BOOL "" FORCE)
