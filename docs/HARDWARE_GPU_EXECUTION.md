@@ -30,13 +30,15 @@ The complete upstream llama.cpp Vulkan backend remains available as a separate r
 
 ## D3D11 runtime package
 
-Build and package the complete D3D11 runtime on Windows with:
+Build and package the Windows D3D11 runtime with:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\build_windows_d3d11_runtime.ps1
 ```
 
-The script configures the pinned llama.cpp D3D11 fork, builds `llama-server.exe`, and packages it with NEW_1's OpenAI-compatible local server bridge. It does not build or launch the former Vulkan benchmark executable. The runtime uses the Windows graphics driver and does not require a Vulkan SDK.
+The default packaging path downloads the pinned `v0.8.3` Windows x64 release from the D3D11 backend maintainer, verifies the release SHA-256 digest (or the release checksum file), extracts the prebuilt `llama-server.exe` and precompiled `d3d11-shader-cache`, and freezes NEW_1's OpenAI-compatible local server bridge. It does not compile a second GPU executable, invoke the old Vulkan benchmark, or require CMake, Git or Visual Studio. Python 3.10+ and an internet connection are needed for packaging and the initial release download. The package itself uses the installed Windows graphics driver and does not require a Vulkan SDK.
+
+The optional source build for engine development remains available as `tools/build_windows_d3d11_from_source.ps1`; it uses CMake, Git and Visual Studio C++ Build Tools.
 
 To start the packaged runtime:
 
@@ -48,4 +50,4 @@ The bridge binds only to loopback by default. It starts llama.cpp as a child pro
 
 ## Validation status
 
-The D3D11 backend integration, server bridge and packaging path are committed to the repository. They have not yet been compiled and run on the target Radeon R7 M460. No GPU speedup or hardware correctness claim is made until a real Qwen3.5 model completes inference and produces correct output on that machine. The previous custom Vulkan benchmark package is retired and is not part of the D3D11 build.
+The D3D11 runtime integration and packaging source are committed. The pinned upstream Windows binaries are not compiled by NEW_1, and the resulting package has not yet been launched against the target Radeon R7 M460. No GPU speedup or hardware correctness claim is made until a real Qwen3.5 model completes inference and produces correct output on that machine. The previous custom Vulkan benchmark package is retired and is not part of the D3D11 runtime.
