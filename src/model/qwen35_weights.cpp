@@ -272,7 +272,7 @@ void Qwen35WeightStore::linear_concat(
 
 #if INFERENCE_HAS_GGML_VULKAN
     if (vulkan_linear_backend_
-        && batch_size >= GgmlVulkanLinearBackend::minimum_prefill_batch()
+        && batch_size >= vulkan_linear_backend_->minimum_batch_size()
         && vulkan_linear_backend_->try_linear_concat(
             first_weight_name, second_weight_name, input, batch_size, output)) {
         return;
