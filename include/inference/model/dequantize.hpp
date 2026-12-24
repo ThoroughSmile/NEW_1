@@ -131,6 +131,19 @@ void ggml_q6_k_matvec_f32_avx2(
     std::span<const float> input,
     std::span<float> output);
 
+// Losslessly interleave four Q6_K output rows for AVX2 single-token decode.
+void ggml_q6_k_repack_rows_r4_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked);
+void ggml_q6_k_matvec_r4_f32_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output);
+
 // Q6_K weights × a feature-major batch of Q8_K-quantized activation columns.
 void ggml_q6_k_matmul_f32_avx2(
     std::span<const std::byte> encoded,
