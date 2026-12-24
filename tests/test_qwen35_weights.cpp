@@ -1586,6 +1586,79 @@ void test_q5k_q6k_projections_use_bounded_scratch() {
     }
 }
 
+void test_q6k_four_row_output_projection_matches_reference() {
+    constexpr std::size_t rows = 4U;
+    constexpr std::size_t columns = 256U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    inference::GGUFTensorInfo embedding;
+    embedding.name = "token_embd.weight";
+    embedding.dimensions = {columns, rows};
+    embedding.element_count = columns * rows;
+    embedding.ggml_type = 14U;
+    embedding.offset = 0U;
+    embedding.absolute_file_offset = 64U;
+    embedding.byte_size = rows * 210U;
+    model.file.tensors.push_back(embedding);
+    for (std::size_t row = 0; row < rows; ++row) {
+        append_q6k_row(
+            model.tensor_storage,
+            static_cast<std::uint8_t>(row * 37U + 11U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        const int pattern = static_cast<int>((feature * 29U + 17U) % 127U) - 63;
+        input[feature] = static_cast<float>(pattern) / 71.0F;
+    }
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> output(rows);
+    weights.linear("token_embd.weight", input, 1U, output);
+
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        inference::dequantize_ggml_to_f32(
+            14U, payload.subspan(row * 210U, 210U), decoded);
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float product = decoded[feature] * input[feature];
+            expected += product;
+            absolute_dot_bound += std::abs(product);
+        }
+        const float tolerance = 0.012F * absolute_dot_bound + 0.01F;
+        require(std::abs(output[row] - expected) <= tolerance,
+                "four-row Q6_K output projection matches decoded weight reference");
+    }
+
+    const auto capabilities = inference::detect_cpu_capabilities();
+    if (capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported) {
+        std::vector<std::byte> repacked(payload.size());
+        inference::ggml_q6_k_repack_rows_r4_avx2(
+            payload, rows, columns, repacked);
+        require(repacked.size() == payload.size(),
+                "four-row Q6_K packing preserves the original compressed storage size");
+
+        std::vector<float> direct(rows);
+        inference::ggml_q6_k_matvec_r4_f32_avx2(
+            repacked, rows, columns, input, direct);
+        for (std::size_t row = 0; row < rows; ++row) {
+            require(std::abs(direct[row] - output[row])
+                        <= 0.003F + std::abs(output[row]) * 0.001F,
+                    "direct Q6_K R4 kernel agrees with the weight-store output projection");
+        }
+    }
+    require(weights.decoded_bytes() == 0U,
+            "four-row Q6_K output projection retains quantized weights");
+}
+
 void test_linear_projection_uses_gguf_weight_layout() {
     const auto model = make_model();
     inference::Qwen35WeightStore weights(model);
@@ -1655,6 +1728,7 @@ int main() {
         test_q5k_parallel_q8_activation_integer_dot_matches_reference();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q6k_four_row_output_projection_matches_reference();
         test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
         test_q4k_parallel_q8_activation_integer_dot_matches_reference();
