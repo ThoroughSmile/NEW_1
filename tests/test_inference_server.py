@@ -6,7 +6,7 @@ import json
 import pathlib
 import threading
 import unittest
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 MODULE_PATH = pathlib.Path(__file__).resolve().parents[1] / "tools" / "inference_server.py"
