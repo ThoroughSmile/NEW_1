@@ -4,7 +4,7 @@
 
 ### Primary Windows GPU backend: full-graph Direct3D 11
 
-The Windows target now has a complete upstream llama.cpp D3D11 runtime path. It is a full ggml backend, not a NEW_1 projection adapter. The backend is pinned to `koza-coder/llama.cpp-directx11` commit `5c7087e4484287aa795db6ad51e0ce90eb59331a`.
+The Windows target now has a complete upstream llama.cpp D3D11 runtime path. It is a full ggml backend, not a NEW_1 projection adapter. The optional source build pins `koza-coder/llama.cpp-directx11` commit `5c7087e4484287aa795db6ad51e0ce90eb59331a`; the default portable package uses the maintainer's checksummed Windows x64 release `v0.8.3`.
 
 The D3D11 path is selected with:
 
