@@ -1640,20 +1640,11 @@ void test_q6k_four_row_output_projection_matches_reference() {
     if (capabilities.avx2 == inference::FeatureSupport::Supported
         && capabilities.fma == inference::FeatureSupport::Supported
         && capabilities.f16c == inference::FeatureSupport::Supported) {
-        std::vector<std::byte> repacked(payload.size());
-        inference::ggml_q6_k_repack_rows_r4_avx2(
-            payload, rows, columns, repacked);
-        require(repacked.size() == payload.size(),
-                "four-row Q6_K packing preserves the original compressed storage size");
-
-        std::vector<float> direct(rows);
-        inference::ggml_q6_k_matvec_r4_f32_avx2(
-            repacked, rows, columns, input, direct);
-        for (std::size_t row = 0; row < rows; ++row) {
-            require(std::abs(direct[row] - output[row])
-                        <= 0.003F + std::abs(output[row]) * 0.001F,
-                    "direct Q6_K R4 kernel agrees with the weight-store output projection");
-        }
+        require(weights.q6k_r4_cached_bytes() == payload.size(),
+                "four-row Q6_K output projection is repacked once without increasing compressed storage size");
+    } else {
+        require(weights.q6k_r4_cached_bytes() == 0U,
+                "Q6_K four-row packing remains disabled without the required CPU features");
     }
     require(weights.decoded_bytes() == 0U,
             "four-row Q6_K output projection retains quantized weights");
