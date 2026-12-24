@@ -16,7 +16,9 @@ struct GgmlVulkanLinearStats {
     bool available{false};
     bool disabled_after_error{false};
     std::string device_name;
+    std::string device_class;
     std::string diagnostic;
+    std::uint64_t minimum_batch_size{32};
     std::uint64_t device_memory_free_bytes{0};
     std::uint64_t device_memory_total_bytes{0};
     std::uint64_t weight_cache_limit_bytes{0};
@@ -36,9 +38,10 @@ struct GgmlVulkanLinearStats {
     std::uint64_t failed_calls{0};
 };
 
-// Hardware-specific, selective Vulkan projection backend. It sends only
-// batched quantized projections to an Intel integrated GPU. GDN, attention,
-// normalization, sampling and single-token decode remain on the CPU.
+// Hardware-aware Vulkan projection backend. It prioritizes AMD discrete
+// Radeon GPUs (including the Radeon 530) for prefill and batch-one decode,
+// with Intel integrated graphics as a batched-prefill fallback. GDN, attention,
+// normalization and sampling remain on the CPU.
 class GgmlVulkanLinearBackend {
 public:
     explicit GgmlVulkanLinearBackend(const GGUFLoadedModel& model);
@@ -47,9 +50,9 @@ public:
     GgmlVulkanLinearBackend(const GgmlVulkanLinearBackend&) = delete;
     GgmlVulkanLinearBackend& operator=(const GgmlVulkanLinearBackend&) = delete;
 
-    [[nodiscard]] static constexpr std::size_t minimum_prefill_batch() noexcept {
-        return 32;
-    }
+    // Device policy is selected at initialization: AMD discrete GPUs accept
+    // batch-one decode; Intel integrated GPUs use the larger prefill threshold.
+    [[nodiscard]] std::size_t minimum_batch_size() const noexcept;
 
     [[nodiscard]] bool try_linear(
         std::string_view weight_name,
