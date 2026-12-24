@@ -215,8 +215,15 @@ void qwen35_recurrent_block_step_f32(
         std::copy_n(fused.begin() + static_cast<std::ptrdiff_t>(qkv_size),
                     gate_size, z.begin());
     } else {
-        weights.linear(qkv_projection_name, normalized, 1, qkv);
-        weights.linear(z_projection_name, normalized, 1, z);
+        // These projections consume the same normalized activation. Keep them
+        // in one linear operation so the Vulkan path uploads the activation
+        // once and submits one graph instead of two.
+        weights.linear_concat(
+            qkv_projection_name, z_projection_name,
+            normalized, 1, state.fused);
+        std::copy_n(state.fused.begin(), qkv_size, qkv.begin());
+        std::copy_n(state.fused.begin() + static_cast<std::ptrdiff_t>(qkv_size),
+                    gate_size, z.begin());
     }
 
     const auto& convolution = weights.tensor(conv_name).values;
@@ -228,12 +235,9 @@ void qwen35_recurrent_block_step_f32(
     if (weights.has_tensor(beta_alpha_name)) {
         weights.linear(beta_alpha_name, normalized, 1, beta_alpha);
     } else {
-        auto& beta_projection = state.beta_projection;
-        auto& alpha_projection = state.alpha_projection;
-        weights.linear(beta_name, normalized, 1, beta_projection);
-        weights.linear(alpha_name, normalized, 1, alpha_projection);
-        std::copy(beta_projection.begin(), beta_projection.end(), beta_alpha.begin());
-        std::copy(alpha_projection.begin(), alpha_projection.end(), beta_alpha.begin() + heads);
+        // Beta and alpha are also independent projections of the same input.
+        // Concatenating them avoids a second GPU graph submission and upload.
+        weights.linear_concat(beta_name, alpha_name, normalized, 1, beta_alpha);
     }
 
     const auto& dt_bias = weights.tensor(dt_bias_name).values;
@@ -364,13 +368,11 @@ void qwen35_recurrent_block_prefill_f32(
     if (weights.has_tensor(beta_alpha_name)) {
         weights.linear(beta_alpha_name, normalized, batch_size, beta_alpha_all);
     } else {
-        std::vector<float> beta_all(heads * batch_size);
-        std::vector<float> alpha_all(heads * batch_size);
-        weights.linear(name("ssm_beta", "weight"), normalized, batch_size, beta_all);
-        weights.linear(name("ssm_alpha", "weight"), normalized, batch_size, alpha_all);
-        std::copy(beta_all.begin(), beta_all.end(), beta_alpha_all.begin());
-        std::copy(alpha_all.begin(), alpha_all.end(),
-                  beta_alpha_all.begin() + static_cast<std::ptrdiff_t>(heads * batch_size));
+        // Both projections share the same normalized prompt. The joined path
+        // reuses one activation pack and one Vulkan graph submission.
+        weights.linear_concat(
+            name("ssm_beta", "weight"), name("ssm_alpha", "weight"),
+            normalized, batch_size, beta_alpha_all);
     }
 
     const auto& convolution = weights.tensor(name("ssm_conv1d", "weight")).values;
