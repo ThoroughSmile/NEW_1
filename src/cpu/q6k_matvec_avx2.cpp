@@ -913,7 +913,11 @@ void q6k_r4_rows_q8k(
             const auto* packed = reinterpret_cast<const Q6KR4Block*>(block);
             const __m128 d_low = _mm_cvtph_ps(_mm_loadl_epi64(
                 reinterpret_cast<const __m128i*>(packed->d)));
-            const __m256 row_scales = _mm256_set_m128(d_low, d_low);
+            // Q8_K stores the activation scale separately; fold it into
+            // the four row scales once, as the reference R4 kernel does.
+            const __m256 row_scales = _mm256_mul_ps(
+                _mm256_set_m128(d_low, d_low),
+                _mm256_set1_ps(activation.scale));
             const __m256 minimum_scale = _mm256_mul_ps(
                 row_scales, _mm256_set1_ps(-32.0F));
 
