@@ -1551,6 +1551,44 @@ void test_q4k_concatenated_projection_matches_two_linear_calls() {
     }
 }
 
+void test_q6k_same_type_concat_keeps_vulkan_dispatch_eligible() {
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64;
+
+    const auto add_q6k = [&](const std::string& name) {
+        inference::GGUFTensorInfo weight;
+        weight.name = name;
+        weight.dimensions = {256, 2};
+        weight.element_count = 512;
+        weight.ggml_type = 14U;
+        weight.offset = model.tensor_storage.size();
+        weight.absolute_file_offset = model.file.tensor_data_offset + weight.offset;
+        weight.byte_size = inference::ggml_storage_size_bytes(14U, 512U);
+        require(weight.byte_size.has_value(), "Q6_K grouped fixture storage size");
+        model.tensor_storage.resize(
+            model.tensor_storage.size() + static_cast<std::size_t>(*weight.byte_size),
+            std::byte{0});
+        model.file.tensors.push_back(std::move(weight));
+    };
+
+    add_q6k("test.q6.first.weight");
+    add_q6k("test.q6.second.weight");
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    inference::Qwen35WeightStore weights(model);
+    const std::vector<float> input(256U, 1.0F);
+    std::vector<float> output(4U, 123.0F);
+    weights.linear_concat(
+        "test.q6.first.weight", "test.q6.second.weight",
+        input, 1U, output);
+
+    require(output == std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F},
+            "same-type Q6_K grouped projections return both correct outputs");
+    require(weights.cached_tensor_count() == 0U && weights.decoded_bytes() == 0U,
+            "same-type Q6_K grouped projections keep both weights compressed");
+}
+
 void test_q5k_q6k_projections_use_bounded_scratch() {
     for (const std::uint32_t type : {13U, 14U}) {
         inference::GGUFLoadedModel model;
@@ -1668,6 +1706,7 @@ int main() {
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q6k_tiled_prefill_odd_row_tails_match_dequantized_reference();
         test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
+        test_q6k_same_type_concat_keeps_vulkan_dispatch_eligible();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();
