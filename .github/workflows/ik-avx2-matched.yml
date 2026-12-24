@@ -1,0 +1,100 @@
+name: IK AVX2 matched model benchmark
+
+on:
+  push:
+    branches:
+      - engine/ik-avx2-candidate
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "tools/benchmark_llama_cpp_matched.cpp"
+      - "tools/ik_bench/CMakeLists.txt"
+      - ".github/workflows/ik-avx2-matched.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matched-benchmark:
+    name: Same-model AVX2 comparison (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout NEW_1 and pinned upstream llama.cpp
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Fetch pinned IK source
+        shell: bash
+        run: |
+          git clone --filter=blob:none https://github.com/ikawrakow/ik_llama.cpp.git "$RUNNER_TEMP/ik_llama.cpp"
+          git -C "$RUNNER_TEMP/ik_llama.cpp" fetch --depth 1 origin 0a394f92f9a8c0d73fad6e900faef6ead4791131
+          git -C "$RUNNER_TEMP/ik_llama.cpp" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/ik_llama.cpp" rev-parse HEAD)" = "0a394f92f9a8c0d73fad6e900faef6ead4791131"
+
+      - name: Build upstream llama.cpp with common AVX2 ISA
+        shell: bash
+        run: |
+          cmake -S . -B build-upstream \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON \
+            -DINFERENCE_LLAMA_CPP_NATIVE=OFF \
+            -DINFERENCE_BUILD_TESTS=OFF \
+            -DINFERENCE_BUILD_RUNTIME=OFF \
+            -DINFERENCE_BUILD_BENCHMARKS=OFF \
+            -DINFERENCE_ENABLE_VULKAN=OFF
+          cmake --build build-upstream --config Release --parallel 4 --target inference_llama_cpp_matched_bench
+
+      - name: Build IK with the same AVX2 ISA
+        shell: bash
+        run: |
+          cmake -S tools/ik_bench -B build-ik \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DIK_SOURCE_DIR="$RUNNER_TEMP/ik_llama.cpp" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_AVX512=OFF \
+            -DGGML_AVX512_VNNI=OFF \
+            -DGGML_AVX512_VBMI=OFF \
+            -DGGML_AVXVNNI=OFF \
+            -DGGML_OPENMP=ON
+          cmake --build build-ik --config Release --parallel 4 --target inference_ik_matched_bench
+
+      - name: Download Qwen3.5 0.8B Q4_K_M benchmark model
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/models"
+          curl --fail --location --retry 4 --retry-delay 2 \
+            "https://huggingface.co/gguf/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf?download=true" \
+            --output "$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf"
+          test "$(wc -c < "$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf")" -gt 500000000
+
+      - name: Run identical Qwen3.5 prompt and decode workloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="$RUNNER_TEMP/models/qwen35-0.8b-q4_k_m.gguf"
+          UPSTREAM="$(find build-upstream -type f \\( -name inference_llama_cpp_matched_bench -o -name inference_llama_cpp_matched_bench.exe \\) | head -n 1)"
+          IK="$(find build-ik -type f \\( -name inference_ik_matched_bench -o -name inference_ik_matched_bench.exe \\) | head -n 1)"
+          test -n "$UPSTREAM"
+          test -n "$IK"
+          "$UPSTREAM" "$MODEL" 4 512 128 5 | tee upstream-results.txt
+          "$IK" "$MODEL" 4 512 128 5 | tee ik-results.txt
+          python tools/compare_ik_benchmark.py upstream-results.txt ik-results.txt
+
+      - name: Upload matched benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ik-avx2-matched-results-${{ matrix.os }}
+          path: |
+            upstream-results.txt
+            ik-results.txt
