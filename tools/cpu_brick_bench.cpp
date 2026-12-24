@@ -237,7 +237,7 @@ void report_state_pair(
     } else {
         std::cout << " STATUS=BOTH_IMPLEMENTATIONS_FAILED DECISION=INVESTIGATE";
     }
-    std::cout << '\\n';
+    std::cout << '\n';
 }
 
 void report_pair(
@@ -367,7 +367,7 @@ void benchmark_sampling(std::span<const float> logits) {
                       ? " STATUS=BELOW_90_PERCENT DECISION=REPLACE_WITH_LLAMA_CPP"
                       : " STATUS=AT_OR_ABOVE_90_PERCENT DECISION=KEEP_NATIVE");
     }
-    std::cout << '\\n';
+    std::cout << '\n';
 
     inference::SamplingConfig sampled;
     sampled.temperature = 0.8F;
@@ -410,7 +410,7 @@ void benchmark_sampling(std::span<const float> logits) {
                       ? " STATUS=BELOW_90_PERCENT DECISION=REPLACE_WITH_LLAMA_CPP"
                       : " STATUS=AT_OR_ABOVE_90_PERCENT DECISION=KEEP_NATIVE");
     }
-    std::cout << '\\n';
+    std::cout << '\n';
 }
 
 void benchmark_attention_bricks() {
@@ -578,10 +578,10 @@ void benchmark_vector_bricks(const inference::Qwen35Config& config) {
                 q, k, v, gate, beta, initial_state, 5U);
             report_state_pair("gated_delta_net.prefill.batch_32", native, upstream, 5.0e-3F);
         } else {
-            std::cout << "BRICK name=gated_delta_net.prefill STATUS=SIZE_OVERFLOW DECISION=BLOCKED\\n";
+            std::cout << "BRICK name=gated_delta_net.prefill STATUS=SIZE_OVERFLOW DECISION=BLOCKED\n";
         }
     } else {
-        std::cout << "BRICK name=gated_delta_net.prefill STATUS=MODEL_CONFIG_UNAVAILABLE DECISION=BLOCKED\\n";
+        std::cout << "BRICK name=gated_delta_net.prefill STATUS=MODEL_CONFIG_UNAVAILABLE DECISION=BLOCKED\n";
     }
 }
 
@@ -725,7 +725,7 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
             }
         }
     } else {
-        std::cout << "BRICK name=linear_concat STATUS=NO_COMPATIBLE_WEIGHT_PAIR DECISION=BLOCKED\\n";
+        std::cout << "BRICK name=linear_concat STATUS=NO_COMPATIBLE_WEIGHT_PAIR DECISION=BLOCKED\n";
     }
 }
 
@@ -734,7 +734,7 @@ void benchmark_ssm_convolution(const inference::Qwen35Config& config) {
     const auto kernel_size = static_cast<std::size_t>(config.ssm_convolution_kernel);
     if (channels == 0U || kernel_size < 2U
         || channels > std::numeric_limits<std::size_t>::max() / kernel_size) {
-        std::cout << "BRICK name=ssm_convolution.step STATUS=MODEL_CONFIG_UNAVAILABLE DECISION=BLOCKED\\n";
+        std::cout << "BRICK name=ssm_convolution.step STATUS=MODEL_CONFIG_UNAVAILABLE DECISION=BLOCKED\n";
         return;
     }
     const auto input = make_values(channels, 0.07F, 0.2F);
