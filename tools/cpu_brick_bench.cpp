@@ -746,6 +746,164 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
     }
 }
 
+
+void benchmark_profile_hot_projections(inference::Qwen35Model& model) {
+    const auto& descriptors = model.gguf().file.tensors;
+    const auto find_tensor = [&](const std::string& name)
+        -> const inference::GGUFTensorInfo* {
+        const auto it = std::find_if(
+            descriptors.begin(), descriptors.end(),
+            [&](const inference::GGUFTensorInfo& item) { return item.name == name; });
+        return it == descriptors.end() ? nullptr : &*it;
+    };
+
+    // These projection families were the largest per-tensor costs in the
+    // instrumented 1,036-token Qwen run. Test the exact large-prompt batch,
+    // not just the 1/32/128 microbenchmark sizes.
+    const auto benchmark_hot_linear = [&](const inference::GGUFTensorInfo* descriptor) {
+        if (!descriptor || descriptor->dimensions.size() != 2U
+            || descriptor->dimensions[0] == 0U || descriptor->dimensions[1] == 0U
+            || descriptor->dimensions[0] > std::numeric_limits<std::size_t>::max()
+            || descriptor->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+            if (descriptor) {
+                std::cout << "BRICK name=hot_linear." << descriptor->name
+                          << " STATUS=INVALID_DIMENSIONS DECISION=BLOCKED\\n";
+            }
+            return;
+        }
+        const auto input_features = static_cast<std::size_t>(descriptor->dimensions[0]);
+        const auto rows = static_cast<std::size_t>(descriptor->dimensions[1]);
+        for (const std::size_t batch : {128U, 1036U}) {
+            if (input_features > std::numeric_limits<std::size_t>::max() / batch
+                || rows > std::numeric_limits<std::size_t>::max() / batch) {
+                continue;
+            }
+            const auto output_count = rows * batch;
+            if (output_count > 32U * 1024U * 1024U) {
+                std::cout << "BRICK name=hot_linear.type_" << descriptor->ggml_type
+                          << ".batch_" << batch << "." << descriptor->name
+                          << " STATUS=OUTPUT_TOO_LARGE DECISION=BLOCKED\\n";
+                continue;
+            }
+            const auto input = make_values(input_features * batch, 0.021F, 0.43F);
+            const auto operation = [&](std::span<float> out) {
+                model.weights().linear(descriptor->name, input, batch, out);
+            };
+            const auto native = time_operation(
+                inference::CpuBrickBackend::Native, output_count, operation, 3U);
+            const auto upstream = time_operation(
+                inference::CpuBrickBackend::LlamaCppCpu, output_count, operation, 3U);
+            report_pair(
+                "hot_linear.type_" + std::to_string(descriptor->ggml_type)
+                    + ".batch_" + std::to_string(batch) + "." + descriptor->name,
+                native, upstream, 5.0e-3F);
+        }
+    };
+
+    const auto* ffn_down = find_tensor("blk.0.ffn_down.weight");
+    const auto* ssm_out = find_tensor("blk.0.ssm_out.weight");
+    const auto attn_output_it = std::find_if(
+        descriptors.begin(), descriptors.end(),
+        [](const inference::GGUFTensorInfo& item) {
+            return item.ggml_type == 13U
+                && item.name.find(".attn_output.weight") != std::string::npos;
+        });
+    const auto* attn_output = attn_output_it == descriptors.end()
+        ? nullptr : &*attn_output_it;
+
+    benchmark_hot_linear(ffn_down);
+    benchmark_hot_linear(ssm_out);
+    benchmark_hot_linear(attn_output);
+
+    const auto benchmark_hot_concat = [&](const std::string& label,
+                                          const std::string& first_name,
+                                          const std::string& second_name) {
+        const auto* first = find_tensor(first_name);
+        const auto* second = find_tensor(second_name);
+        if (!first || !second || first->dimensions.size() != 2U
+            || second->dimensions.size() != 2U
+            || first->dimensions[0] != second->dimensions[0]
+            || first->dimensions[0] == 0U
+            || first->dimensions[0] > std::numeric_limits<std::size_t>::max()
+            || first->dimensions[1] > std::numeric_limits<std::size_t>::max()
+            || second->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+            std::cout << "BRICK name=hot_linear_concat." << label
+                      << " STATUS=PAIR_UNAVAILABLE DECISION=BLOCKED\\n";
+            return;
+        }
+        const auto input_features = static_cast<std::size_t>(first->dimensions[0]);
+        const auto first_rows = static_cast<std::size_t>(first->dimensions[1]);
+        const auto second_rows = static_cast<std::size_t>(second->dimensions[1]);
+        if (first_rows > std::numeric_limits<std::size_t>::max() - second_rows) {
+            std::cout << "BRICK name=hot_linear_concat." << label
+                      << " STATUS=ROW_OVERFLOW DECISION=BLOCKED\\n";
+            return;
+        }
+        const auto total_rows = first_rows + second_rows;
+        for (const std::size_t batch : {128U, 1036U}) {
+            if (input_features > std::numeric_limits<std::size_t>::max() / batch
+                || total_rows > std::numeric_limits<std::size_t>::max() / batch) {
+                continue;
+            }
+            const auto output_count = total_rows * batch;
+            if (output_count > 32U * 1024U * 1024U) {
+                std::cout << "BRICK name=hot_linear_concat." << label
+                          << ".batch_" << batch
+                          << " STATUS=OUTPUT_TOO_LARGE DECISION=BLOCKED\\n";
+                continue;
+            }
+            const auto input = make_values(input_features * batch, 0.019F, 0.91F);
+            const auto operation = [&](std::span<float> out) {
+                model.weights().linear_concat(
+                    first_name, second_name, input, batch, out);
+            };
+            const auto native = time_operation(
+                inference::CpuBrickBackend::Native, output_count, operation, 3U);
+            const auto upstream = time_operation(
+                inference::CpuBrickBackend::LlamaCppCpu, output_count, operation, 3U);
+            report_pair(
+                "hot_linear_concat." + label + ".batch_" + std::to_string(batch)
+                    + "." + first_name + "+" + second_name,
+                native, upstream, 5.0e-3F);
+        }
+    };
+
+    // These are the actual fused pairs used by Qwen35Layer::forward: mixed
+    // Q6_K/Q4_K attention QKV+gate and same-type Q4_K FFN gate+up.
+    benchmark_hot_concat(
+        "pair_q6k_q4k", "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight");
+    benchmark_hot_concat(
+        "pair_q4k_ffn", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight");
+
+    // The tied embedding matrix is the output projection when output.weight
+    // is absent. It is intentionally excluded from the ordinary small-matrix
+    // sweep, but profiling showed it is a significant decode cost.
+    const auto* output_weight = find_tensor("output.weight");
+    if (!output_weight) output_weight = find_tensor("token_embd.weight");
+    if (output_weight && output_weight->dimensions.size() == 2U
+        && output_weight->dimensions[0] > 0U && output_weight->dimensions[1] > 0U
+        && output_weight->dimensions[0] <= std::numeric_limits<std::size_t>::max()
+        && output_weight->dimensions[1] <= std::numeric_limits<std::size_t>::max()
+        && inference::llama_bricks_supports_linear(output_weight->ggml_type)) {
+        const auto input_features = static_cast<std::size_t>(output_weight->dimensions[0]);
+        const auto rows = static_cast<std::size_t>(output_weight->dimensions[1]);
+        const auto input = make_values(input_features, 0.017F, 0.29F);
+        const auto operation = [&](std::span<float> out) {
+            model.weights().linear(output_weight->name, input, 1U, out);
+        };
+        const auto native = time_operation(
+            inference::CpuBrickBackend::Native, rows, operation, 3U);
+        const auto upstream = time_operation(
+            inference::CpuBrickBackend::LlamaCppCpu, rows, operation, 3U);
+        report_pair(
+            "hot_linear.output_projection.type_" + std::to_string(output_weight->ggml_type)
+                + ".batch_1." + output_weight->name,
+            native, upstream, 5.0e-3F);
+    } else {
+        std::cout << "BRICK name=hot_linear.output_projection STATUS=UNAVAILABLE DECISION=BLOCKED\\n";
+    }
+}
+
 void benchmark_ssm_convolution(const inference::Qwen35Config& config) {
     const auto channels = static_cast<std::size_t>(config.ssm_inner_size);
     const auto kernel_size = static_cast<std::size_t>(config.ssm_convolution_kernel);
@@ -794,6 +952,7 @@ int main(int argc, char** argv) {
         benchmark_sampling(sample_logits);
         benchmark_f32_matmul();
         benchmark_weight_bricks(*model);
+        benchmark_profile_hot_projections(*model);
         benchmark_ssm_convolution(model->config());
         inference::set_cpu_brick_backend(inference::CpuBrickBackend::Native);
         std::cout << "BRICK_BENCHMARK_COMPLETE=1\n";
