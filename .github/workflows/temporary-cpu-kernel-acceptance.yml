@@ -1,8 +1,7 @@
 name: CPU inference engine acceptance
 
 on:
-  push:
-    branches: [main, perf/top-k-sampling, perf/measured-candidate, research/upstream-macrotiles-prefill, research/ik-runtime-swap, research/llama-brick-replacement, research/narrow-batch-tiled-dispatch, research/q8-register-tile, research/q8-q6-combined]
+  workflow_dispatch:
 
 concurrency:
   group: cpu-inference-${{ github.ref }}

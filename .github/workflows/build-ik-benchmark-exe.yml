@@ -1,15 +1,6 @@
 name: Build IK benchmark Windows executable
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "tools/ik-benchmark-app/**"
-      - "tools/benchmark_llama_cpp_matched.cpp"
-      - "tools/ik_bench/**"
-      - "CMakeLists.txt"
-      - ".github/workflows/build-ik-benchmark-exe.yml"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +14,7 @@ jobs:
       - name: Checkout NEW_1 and pinned upstream llama.cpp
         uses: actions/checkout@v4
         with:
-          ref: engine/ik-avx2-candidate
+          ref: main
           submodules: recursive
 
       - name: Set up .NET
@@ -50,7 +41,7 @@ jobs:
       - name: Build upstream llama.cpp matched runner
         shell: pwsh
         run: |
-          cmake -S . -B build-upstream -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_VULKAN=OFF
+          cmake -S . -B build-upstream -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DINFERENCE_LLAMA_CPP_CPU_REPACK=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_AVX512=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVXVNNI=OFF -DGGML_OPENMP=ON -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_VULKAN=OFF
           if ($LASTEXITCODE -ne 0) { throw "Upstream CMake configure failed." }
           cmake --build build-upstream --config Release --parallel 4 --target inference_llama_cpp_matched_bench
           if ($LASTEXITCODE -ne 0) { throw "Upstream matched runner build failed." }
