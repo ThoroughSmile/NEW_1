@@ -1,0 +1,128 @@
+name: Build IK benchmark Windows executable
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "tools/ik-benchmark-app/**"
+      - "tools/benchmark_llama_cpp_matched.cpp"
+      - "tools/ik_bench/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/build-ik-benchmark-exe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout NEW_1 and pinned upstream llama.cpp
+        uses: actions/checkout@v4
+        with:
+          ref: engine/ik-avx2-candidate
+          submodules: recursive
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Fetch pinned IK source
+        shell: pwsh
+        run: |
+          $ikSource = Join-Path $env:RUNNER_TEMP "ik_llama.cpp"
+          git clone --filter=blob:none https://github.com/ikawrakow/ik_llama.cpp.git $ikSource
+          if ($LASTEXITCODE -ne 0) { throw "IK clone failed." }
+          git -C $ikSource fetch --depth 1 origin 0a394f92f9a8c0d73fad6e900faef6ead4791131
+          if ($LASTEXITCODE -ne 0) { throw "Pinned IK fetch failed." }
+          git -C $ikSource checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Pinned IK checkout failed." }
+          $actual = (git -C $ikSource rev-parse HEAD).Trim()
+          if ($actual -ne "0a394f92f9a8c0d73fad6e900faef6ead4791131") {
+            throw "Pinned IK source revision mismatch: $actual"
+          }
+          "IK_SOURCE=$ikSource" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build upstream llama.cpp matched runner
+        shell: pwsh
+        run: |
+          cmake -S . -B build-upstream -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_VULKAN=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Upstream CMake configure failed." }
+          cmake --build build-upstream --config Release --parallel 4 --target inference_llama_cpp_matched_bench
+          if ($LASTEXITCODE -ne 0) { throw "Upstream matched runner build failed." }
+
+      - name: Build IK matched runner with the same AVX2 profile
+        shell: pwsh
+        run: |
+          cmake -S tools/ik_bench -B build-ik -A x64 -DCMAKE_BUILD_TYPE=Release "-DIK_SOURCE_DIR=$env:IK_SOURCE" -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_AVX512=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVXVNNI=OFF -DGGML_OPENMP=ON
+          if ($LASTEXITCODE -ne 0) { throw "IK CMake configure failed." }
+          cmake --build build-ik --config Release --parallel 4 --target inference_ik_matched_bench
+          if ($LASTEXITCODE -ne 0) { throw "IK matched runner build failed." }
+
+      - name: Package native runners and Microsoft runtime DLLs
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "ik-benchmark-payload"
+          $upstreamDir = Join-Path $stage "upstream"
+          $ikDir = Join-Path $stage "ik"
+          New-Item -ItemType Directory -Force -Path $upstreamDir, $ikDir | Out-Null
+
+          $upstreamExe = Get-ChildItem build-upstream -Filter "inference_llama_cpp_matched_bench.exe" -File -Recurse | Select-Object -First 1
+          $ikExe = Get-ChildItem build-ik -Filter "inference_ik_matched_bench.exe" -File -Recurse | Select-Object -First 1
+          if (-not $upstreamExe) { throw "Upstream benchmark executable not found." }
+          if (-not $ikExe) { throw "IK benchmark executable not found." }
+          Copy-Item $upstreamExe.FullName (Join-Path $upstreamDir $upstreamExe.Name)
+          Copy-Item $ikExe.FullName (Join-Path $ikDir $ikExe.Name)
+
+          foreach ($pair in @(
+            @{ Source = "build-upstream"; Destination = $upstreamDir },
+            @{ Source = "build-ik"; Destination = $ikDir }
+          )) {
+            Get-ChildItem $pair.Source -Filter "*.dll" -File -Recurse |
+              ForEach-Object { Copy-Item $_.FullName $pair.Destination -Force }
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          $vsRoot = & $vswhere -latest -property installationPath
+          if (-not $vsRoot) { throw "Visual Studio installation was not found." }
+          $redistRoot = Join-Path $vsRoot "VC/Redist/MSVC"
+          $redist = Get-ChildItem $redistRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $redist) { throw "Microsoft C++ redistributable files were not found." }
+
+          foreach ($runtimeSubdir in @("Microsoft.VC143.CRT", "Microsoft.VC143.OpenMP")) {
+            $runtimeDir = Join-Path $redist.FullName ("x64/" + $runtimeSubdir)
+            if (Test-Path $runtimeDir) {
+              foreach ($destination in @($upstreamDir, $ikDir)) {
+                Get-ChildItem $runtimeDir -Filter "*.dll" -File |
+                  ForEach-Object { Copy-Item $_.FullName $destination -Force }
+              }
+            }
+          }
+
+          if (-not (Get-ChildItem $upstreamDir -Filter "*.dll" -File)) {
+            Write-Host "No extra upstream DLLs were emitted; the runner may be statically linked."
+          }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath "tools/ik-benchmark-app/runner-payload.zip" -Force
+
+      - name: Publish single-file Windows app
+        shell: pwsh
+        run: |
+          dotnet publish tools/ik-benchmark-app/IKBenchmark.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeAllContentForSelfExtract=true -o "$env:RUNNER_TEMP/publish"
+          if ($LASTEXITCODE -ne 0) { throw ".NET single-file publish failed." }
+          $exe = Join-Path $env:RUNNER_TEMP "publish/IK-Benchmark.exe"
+          if (-not (Test-Path $exe)) { throw "Single-file benchmark executable was not produced." }
+          Get-FileHash $exe -Algorithm SHA256 | Select-Object Algorithm, Hash | Format-List | Out-String | Set-Content (Join-Path $env:RUNNER_TEMP "publish/SHA256.txt")
+
+      - name: Upload the ready-to-run EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: IK-Benchmark-Windows-x64
+          path: |
+            ${{ runner.temp }}/publish/IK-Benchmark.exe
+            ${{ runner.temp }}/publish/SHA256.txt
+          if-no-files-found: error
+          retention-days: 30
