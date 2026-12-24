@@ -479,4 +479,19 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
 
     add_custom_target(inference_llama_cpp_cpu_runtime
         DEPENDS llama-cli llama-server llama-bench inference_llama_cpp_matched_bench)
+
+    if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
+        if(NOT TARGET ggml-vulkan)
+            message(FATAL_ERROR
+                "INFERENCE_ENABLE_LLAMA_CPP_VULKAN is ON, but upstream ggml-vulkan was not built")
+        endif()
+        target_include_directories(inference_core PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
+        target_link_libraries(inference_core PRIVATE ggml)
+        message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
+        if(INFERENCE_BUILD_RUNTIME)
+            add_custom_target(inference_hybrid_vulkan_runtime
+                DEPENDS inference_generate inference_daemon inference_llama_cpp_matched_bench)
+        endif()
+    endif()
 endif()
