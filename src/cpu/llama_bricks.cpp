@@ -188,11 +188,15 @@ std::size_t checked_bytes(std::size_t elements, std::size_t element_size, const 
 
 std::size_t graph_memory(std::size_t float_elements) {
     const auto payload_bytes = checked_bytes(float_elements, sizeof(float), "GGML graph");
-    constexpr std::size_t metadata_reserve = 4U * 1024U * 1024U;
+    // Context memory is allocated and freed by ggml_init/ggml_free for each
+    // brick call. A 16 MiB floor made tiny operators allocate a large arena
+    // even when their tensors only needed a few kilobytes. Keep the reserve
+    // bounded while leaving enough space for graph/tensor metadata.
+    constexpr std::size_t metadata_reserve = 256U * 1024U;
     if (payload_bytes > std::numeric_limits<std::size_t>::max() - metadata_reserve) {
         throw std::invalid_argument("GGML graph memory size overflows size_t.");
     }
-    return std::max<std::size_t>(16U * 1024U * 1024U, payload_bytes + metadata_reserve);
+    return std::max<std::size_t>(1U * 1024U * 1024U, payload_bytes + metadata_reserve);
 }
 
 enum ggml_type convert_type(std::uint32_t type) {
