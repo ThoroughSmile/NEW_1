@@ -36,7 +36,7 @@ bool gpu_layers_arg(std::string_view text, std::int32_t& value) {
     std::int64_t parsed = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
     if (error != std::errc{} || end != text.data() + text.size()
-        || parsed < -1 || parsed > 512) {
+        || parsed < -3 || parsed > 512) {
         return false;
     }
     value = static_cast<std::int32_t>(parsed);
@@ -84,7 +84,7 @@ struct SelectedGpuDevices {
     std::vector<std::string> names;
 };
 
-SelectedGpuDevices select_target_gpu_devices() {
+SelectedGpuDevices select_target_gpu_devices(std::int32_t gpu_mode) {
     SelectedGpuDevices selected;
     std::vector<std::pair<ggml_backend_dev_t, std::string>> amd_devices;
     std::vector<std::pair<ggml_backend_dev_t, std::string>> intel_devices;
@@ -117,13 +117,19 @@ SelectedGpuDevices select_target_gpu_devices() {
 
     // Stable order: discrete Radeon first, integrated Intel second. With a
     // null tensor_split, upstream assigns layers in proportion to free memory.
-    for (const auto& candidate : amd_devices) {
-        selected.devices.push_back(candidate.first);
-        selected.names.push_back(candidate.second);
+    const bool include_amd = gpu_mode != -3;
+    const bool include_intel = gpu_mode != -2;
+    if (include_amd) {
+        for (const auto& candidate : amd_devices) {
+            selected.devices.push_back(candidate.first);
+            selected.names.push_back(candidate.second);
+        }
     }
-    for (const auto& candidate : intel_devices) {
-        selected.devices.push_back(candidate.first);
-        selected.names.push_back(candidate.second);
+    if (include_intel) {
+        for (const auto& candidate : intel_devices) {
+            selected.devices.push_back(candidate.first);
+            selected.names.push_back(candidate.second);
+        }
     }
 
     if (selected.devices.size() > llama_max_devices()) {
@@ -207,7 +213,9 @@ int main(int argc, char** argv) {
         std::cerr
             << "Usage: inference-matched-bench model.gguf ids.txt threads steps reps gpu_layers\n"
             << "  gpu_layers=0: CPU only\n"
-            << "  gpu_layers=-1: all layers, explicitly selected Radeon and Intel GPUs\n";
+            << "  gpu_layers=-1: all layers across Radeon and Intel GPUs\n"
+            << "  gpu_layers=-2: all layers on Radeon GPU only\n"
+            << "  gpu_layers=-3: all layers on Intel integrated GPU only\n";
         return 2;
     }
 
@@ -239,14 +247,14 @@ int main(int argc, char** argv) {
         backend_initialized = true;
 
         auto model_params = llama_model_default_params();
-        model_params.n_gpu_layers = gpu_layers;
+        model_params.n_gpu_layers = gpu_layers < 0 ? -1 : gpu_layers;
         model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
         model_params.tensor_split = nullptr;
 
         if (gpu_layers == 0) {
             model_params.devices = nullptr;
         } else {
-            selected_devices = select_target_gpu_devices();
+            selected_devices = select_target_gpu_devices(gpu_layers);
             model_params.devices = selected_devices.devices.data();
         }
 
@@ -300,7 +308,9 @@ int main(int argc, char** argv) {
             << "LLAMA_CPP_MATCHED_REPETITIONS=" << repetitions << '\n'
             << "LLAMA_CPP_MATCHED_GPU_LAYERS=" << gpu_layers << '\n'
             << "LLAMA_CPP_MATCHED_DEVICE_POLICY="
-            << (gpu_layers == 0 ? "CPU_ONLY" : "EXPLICIT_RADEON_PLUS_INTEL") << '\n'
+            << (gpu_layers == 0 ? "CPU_ONLY"
+                : gpu_layers == -2 ? "RADEON_ONLY"
+                : gpu_layers == -3 ? "INTEL_ONLY" : "RADEON_PLUS_INTEL") << '\n'
             << "LLAMA_CPP_MATCHED_SPLIT_MODE=" << (gpu_layers == 0 ? "CPU" : "LAYER") << '\n'
             << "LLAMA_CPP_MATCHED_GPU_DEVICE_COUNT=" << selected_devices.names.size() << '\n';
         for (std::size_t i = 0; i < selected_devices.names.size(); ++i) {
