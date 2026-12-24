@@ -999,7 +999,7 @@ void q6k_r4_rows_q8k(
                 // four-row/eight-value weight arrangement in the packed block.
                 const __m256i q8 = _mm256_loadu_si256(
                     reinterpret_cast<const __m256i*>(
-                        activation.values.data() + subblock));
+                        activation.values.data() + subblock * 32U));
                 const __m256i pair0 = _mm256_add_epi16(
                     _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
                     _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
