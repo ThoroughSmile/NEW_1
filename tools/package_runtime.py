@@ -34,6 +34,11 @@ def main() -> int:
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--version", default="0.1.0-preview.1")
+    parser.add_argument("--backend", choices=("cpu", "d3d11"), default="cpu")
+    parser.add_argument(
+        "--llama-server", type=Path,
+        help="Path to the built upstream llama-server executable (required for --backend d3d11).",
+    )
     args = parser.parse_args()
 
     if not isinstance(args.version, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", args.version):
@@ -55,13 +60,34 @@ def main() -> int:
 
     extension = ".exe" if system == "windows" else ""
     daemon_name = "inference_daemon" + extension
-    daemon_candidates = [
-        build_dir / daemon_name,
-        build_dir / "Release" / daemon_name,
-    ]
-    daemon_source = next((path for path in daemon_candidates if path.is_file()), None)
-    if daemon_source is None:
-        raise SystemExit("inference_daemon was not found. Build with INFERENCE_BUILD_RUNTIME=ON first.")
+    daemon_source: Path | None = None
+    llama_server_source: Path | None = None
+
+    if args.backend == "d3d11":
+        if system != "windows":
+            raise SystemExit("The D3D11 backend can only be packaged for Windows.")
+        if args.llama_server is not None:
+            candidates = [args.llama_server.resolve()]
+        else:
+            candidates = [
+                build_dir / "llama_cpp_bin" / "llama-server.exe",
+                build_dir / "llama_cpp_bin" / "Release" / "llama-server.exe",
+            ]
+        llama_server_source = next((path for path in candidates if path.is_file()), None)
+        if llama_server_source is None:
+            raise SystemExit(
+                "llama-server.exe was not found. Build the D3D11 runtime or pass --llama-server."
+            )
+    else:
+        daemon_candidates = [
+            build_dir / daemon_name,
+            build_dir / "Release" / daemon_name,
+        ]
+        daemon_source = next((path for path in daemon_candidates if path.is_file()), None)
+        if daemon_source is None:
+            raise SystemExit(
+                "inference_daemon was not found. Build with INFERENCE_BUILD_RUNTIME=ON first."
+            )
 
     # Build and verify the server executable before touching the destination package.
     # A missing PyInstaller install or failed freezer run must not leave a partial
@@ -99,25 +125,42 @@ def main() -> int:
     binary_dir = package_root / "bin"
     binary_dir.mkdir(parents=True)
 
-    daemon_target = binary_dir / daemon_name
-    shutil.copy2(daemon_source, daemon_target)
-    if system != "windows":
-        daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
+    if daemon_source is not None:
+        daemon_target = binary_dir / daemon_name
+        shutil.copy2(daemon_source, daemon_target)
+        if system != "windows":
+            daemon_target.chmod(daemon_target.stat().st_mode | 0o111)
+
+    if llama_server_source is not None:
+        shutil.copy2(llama_server_source, binary_dir / llama_server_source.name)
 
     server_target = binary_dir / server_name
     server_target.write_bytes(server_binary)
     if system != "windows":
         server_target.chmod(server_target.stat().st_mode | 0o111)
 
-    (package_root / "PACKAGE_README.txt").write_text(
-        "Custom Inference Engine runtime package\n"
-        f"Version: {args.version}\n"
-        f"Platform: {system}-{architecture}\n"
-        "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
-        "Maximum configured context: 32768 tokens (default: 4096).\n"
-        "In Workspace, open Settings > Manage Inference and import this extracted folder.\n",
-        encoding="utf-8",
-    )
+    if args.backend == "d3d11":
+        package_readme = (
+            "NEW_1 local runtime package (upstream llama.cpp + Direct3D 11)\n"
+            f"Version: {args.version}\n"
+            f"Platform: {system}-{architecture}\n"
+            "Full-graph D3D11 inference with ggml CPU fallback for unsupported operations.\n"
+            "Start the local API with:\n"
+            "  bin\\inference_server.exe --llama-server bin\\llama-server.exe "
+            "--model <path-to-model.gguf> --gpu-device Radeon --max-context 4096\n"
+            "The Radeon adapter is selected by its Windows display name. The D3D11 runtime "
+            "uses the Windows graphics driver and does not require the Vulkan SDK.\n"
+        )
+    else:
+        package_readme = (
+            "Custom Inference Engine runtime package\n"
+            f"Version: {args.version}\n"
+            f"Platform: {system}-{architecture}\n"
+            "CPU-only Qwen3.5 0.8B GGUF runtime.\n"
+            "Maximum configured context: 32768 tokens (default: 4096).\n"
+            "In Workspace, open Settings > Manage Inference and import this extracted folder.\n"
+        )
+    (package_root / "PACKAGE_README.txt").write_text(package_readme, encoding="utf-8")
 
     files = {}
     for path in sorted(binary_dir.iterdir()):
@@ -130,11 +173,11 @@ def main() -> int:
 
     manifest = {
         "format_version": 1,
-        "engine": "custom-inference-engine",
+        "engine": "llama.cpp-d3d11" if args.backend == "d3d11" else "custom-inference-engine",
         "version": args.version,
         "platform": f"{system}-{architecture}",
-        "backend": "cpu",
-        "model": "qwen3.5-0.8b",
+        "backend": args.backend,
+        "model": "gguf" if args.backend == "d3d11" else "qwen3.5-0.8b",
         "max_context": 32768,
         "files": files,
     }
