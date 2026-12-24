@@ -1,0 +1,65 @@
+name: Package Windows OpenMP runtime dependency
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/package-openmp-runtime.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Install Microsoft Visual C++ runtime
+        shell: pwsh
+        run: |
+          choco install vcredist140 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Microsoft Visual C++ runtime installation failed." }
+
+      - name: Package the 64-bit OpenMP runtime
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:WINDIR "System32/vcomp140.dll"
+          if (-not (Test-Path -LiteralPath $runtime)) {
+            $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+            $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio/Installer/vswhere.exe"
+            if (Test-Path -LiteralPath $vswhere) {
+              $vsRoot = & $vswhere -latest -property installationPath
+              if ($vsRoot) {
+                $matches = Get-ChildItem -LiteralPath (Join-Path $vsRoot "VC") -Filter "vcomp140.dll" -File -Recurse -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "\\x64\\" } |
+                  Select-Object -First 1
+                if ($matches) { $runtime = $matches.FullName }
+              }
+            }
+          }
+          if (-not (Test-Path -LiteralPath $runtime)) {
+            throw "The 64-bit vcomp140.dll OpenMP runtime could not be located."
+          }
+
+          $stage = Join-Path $env:RUNNER_TEMP "NEW1-OpenMP-Runtime"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $runtime -Destination (Join-Path $stage "vcomp140.dll")
+          @'
+          Microsoft Visual C++ OpenMP runtime dependency
+          Place vcomp140.dll beside the NEW_1 benchmark executables in the bin folder.
+          This is the 64-bit Microsoft runtime installed by the Visual C++ Redistributable.
+          '@ | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding UTF8
+
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath "NEW1-OpenMP-Runtime-Windows-x64.zip" -CompressionLevel Optimal -Force
+          Get-FileHash "NEW1-OpenMP-Runtime-Windows-x64.zip" -Algorithm SHA256 | Format-List | Out-String | Set-Content "NEW1-OpenMP-Runtime-Windows-x64.sha256.txt"
+
+      - name: Upload OpenMP runtime dependency
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEW1-OpenMP-Runtime-Windows-x64
+          path: |
+            NEW1-OpenMP-Runtime-Windows-x64.zip
+            NEW1-OpenMP-Runtime-Windows-x64.sha256.txt
+          if-no-files-found: error
+          retention-days: 30
