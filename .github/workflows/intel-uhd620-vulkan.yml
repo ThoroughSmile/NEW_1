@@ -1,4 +1,4 @@
-name: Intel UHD 620 hybrid backend builds
+name: Radeon-first hardware GPU backend builds
 
 on:
   push:
@@ -11,8 +11,12 @@ on:
       - "CMakeLists.txt"
       - "include/inference/model/qwen35_weights.hpp"
       - "include/inference/vulkan/ggml_vulkan_linear.hpp"
+      - "include/inference/vulkan/device_policy.hpp"
       - "src/model/qwen35_weights.cpp"
       - "src/vulkan/ggml_vulkan_linear.cpp"
+      - "src/vulkan/device_policy.cpp"
+      - "tests/test_vulkan_device_policy.cpp"
+      - "docs/HARDWARE_GPU_EXECUTION.md"
       - "tools/inference_generate.cpp"
       - ".github/workflows/intel-uhd620-vulkan.yml"
       - "third_party/llama.cpp"
@@ -34,12 +38,14 @@ jobs:
           cmake -S . -B build-native
           -DCMAKE_BUILD_TYPE=Release
           -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=OFF
-          -DINFERENCE_BUILD_TESTS=OFF
+          -DINFERENCE_BUILD_TESTS=ON
           -DINFERENCE_BUILD_RUNTIME=ON
           -DINFERENCE_BUILD_BENCHMARKS=OFF
           -DINFERENCE_ENABLE_VULKAN=OFF
-      - name: Compile custom runtime
-        run: cmake --build build-native --config Release --parallel 4 --target inference_generate
+      - name: Compile custom runtime and GPU policy test
+        run: cmake --build build-native --config Release --parallel 4 --target inference_generate inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-native -C Release -R inference_vulkan_device_policy_tests --output-on-failure
 
   linux-native:
     name: Linux native CPU fallback
@@ -53,12 +59,14 @@ jobs:
           cmake -S . -B build-native
           -DCMAKE_BUILD_TYPE=Release
           -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=OFF
-          -DINFERENCE_BUILD_TESTS=OFF
+          -DINFERENCE_BUILD_TESTS=ON
           -DINFERENCE_BUILD_RUNTIME=ON
           -DINFERENCE_BUILD_BENCHMARKS=OFF
           -DINFERENCE_ENABLE_VULKAN=OFF
-      - name: Compile custom runtime
-        run: cmake --build build-native --config Release --parallel 4 --target inference_generate
+      - name: Compile custom runtime and GPU policy test
+        run: cmake --build build-native --config Release --parallel 4 --target inference_generate inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-native -C Release -R inference_vulkan_device_policy_tests --output-on-failure
 
   linux-vulkan:
     name: Linux upstream quantized Vulkan integration
@@ -78,9 +86,11 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON
           -DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=ON
-          -DINFERENCE_BUILD_TESTS=OFF
+          -DINFERENCE_BUILD_TESTS=ON
           -DINFERENCE_BUILD_RUNTIME=ON
           -DINFERENCE_BUILD_BENCHMARKS=OFF
           -DINFERENCE_ENABLE_VULKAN=OFF
-      - name: Compile custom hybrid inference runtime
-        run: cmake --build build-vulkan --config Release --parallel 4 --target inference_hybrid_vulkan_runtime
+      - name: Compile custom hybrid runtime and GPU policy test
+        run: cmake --build build-vulkan --config Release --parallel 4 --target inference_hybrid_vulkan_runtime inference_vulkan_device_policy_tests
+      - name: Test hardware selection policy
+        run: ctest --test-dir build-vulkan -R inference_vulkan_device_policy_tests --output-on-failure
