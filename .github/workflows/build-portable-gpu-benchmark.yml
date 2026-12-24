@@ -92,6 +92,21 @@ jobs:
               Get-ChildItem $runtimeDir -Filter "*.dll" -File | ForEach-Object { Copy-Item $_.FullName $bin -Force }
             }
           }
+          # The upstream Vulkan benchmark uses the MSVC OpenMP runtime.
+          # Some VS Build Tools images do not stage it in the VC redist tree,
+          # so install the x64 redistributable when it is not already present.
+          $openmpRuntime = Join-Path $env:WINDIR "System32/vcomp140.dll"
+          if (-not (Test-Path -LiteralPath $openmpRuntime)) {
+            choco install vcredist140 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Microsoft OpenMP runtime installation failed." }
+          }
+          if (-not (Test-Path -LiteralPath $openmpRuntime)) {
+            throw "The x64 vcomp140.dll OpenMP runtime could not be located."
+          }
+          Copy-Item -LiteralPath $openmpRuntime -Destination (Join-Path $bin "vcomp140.dll") -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $bin "vcomp140.dll"))) {
+            throw "The portable benchmark package is missing vcomp140.dll."
+          }
           $loader = Join-Path $env:VULKAN_SDK "Bin/vulkan-1.dll"
           if (Test-Path $loader) { Copy-Item $loader $bin -Force }
           Copy-Item "dist/Run-GpuBenchmark.ps1" $stage
@@ -103,9 +118,10 @@ jobs:
           The package runs NEW_1 custom inference and matched upstream llama.cpp
           CPU, Radeon-only, Intel-only, and dual-GPU profiles using the same token IDs.
 
-          The Vulkan SDK is used only on the build machine and is not needed on the
-          target PC. A working AMD or Intel graphics driver with Vulkan support is
-          required. Re-enable the AMD Radeon adapter before benchmarking it.
+          The Vulkan SDK and Microsoft OpenMP runtime are bundled or used only for
+          the build; no SDK or compiler is needed on the target PC. A working AMD or
+          Intel graphics driver with Vulkan support is required. Re-enable the AMD
+          Radeon adapter before benchmarking it.
 
           Results and a ZIP of all logs are written beside the launcher.
           '@ | Set-Content (Join-Path $stage "README.txt") -Encoding UTF8
