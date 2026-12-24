@@ -10,7 +10,7 @@ The native single-token AVX2 GDN step walks each head and each of its 128 value 
 
 ## Experimental path
 
-The new path creates one independent work item per (head, four-value-row tile). For Qwen3.5-0.8B this exposes 16 × 32 = 512? No: each 128-wide value head contains 32 four-row tiles, so the layer exposes 512 independent work items.
+The new path creates one independent work item per (head, four-value-row tile). For Qwen3.5-0.8B, each of the 16 value heads contains 32 four-row tiles, exposing 512 independent work items across the layer.
 
 Each tile performs:
 
