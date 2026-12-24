@@ -38,16 +38,16 @@ The build also includes the complete upstream llama.cpp runtime with Vulkan enab
 The matched benchmark accepts a final `gpu_layers` argument:
 
 - `0` runs the pinned llama.cpp CPU backend.
-- `99` requests full layer offload through the selected Vulkan device; the upstream scheduler handles operator placement and transfers.
+- `-1` requests all model layers on all available GPU devices. The benchmark passes a null device list and uses layer-split scheduling, so when both the Radeon 530 and UHD 620 are enabled, both are included automatically. When only one is available, it uses that device.
 
 Run both commands against the same model and token-ID file, for example:
 
 ```powershell
 .\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 0
-.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 99
+.\build-hardware-gpu\llama_cpp_bin\inference_llama_cpp_matched_bench.exe model.gguf prompt_ids.txt 4 128 5 -1
 ```
 
-The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter.
+The runner reports median prompt-processing and decode throughput over five measured repetitions after warmup. The model, token IDs, thread count, context length and generation steps are held constant. This benchmark exercises the complete ggml graph scheduler with layer-resident weights, avoiding the separate one-graph-per-projection submission pattern used by the initial NEW_1 adapter. It also exercises multi-GPU layer splitting when both graphics devices are enabled.
 
 This is the first GPU candidate to qualify for end-to-end comparison. It is not a performance claim: a result only qualifies when measured on the target device and compared against the CPU run.
 
