@@ -219,13 +219,8 @@ void Qwen35WeightStore::linear_concat(
 
     const auto* first = model_.find_tensor(first_weight_name);
     const auto* second = model_.find_tensor(second_weight_name);
-    const bool supported_pair_types = first && second
-        && ((first->ggml_type == 12U && second->ggml_type == 12U)
-            || (first->ggml_type == 12U && second->ggml_type == 14U)
-            || (first->ggml_type == 14U && second->ggml_type == 12U));
     if (!first || !second || first->dimensions.size() != 2
         || second->dimensions.size() != 2
-        || !supported_pair_types
         || first->dimensions[0] != second->dimensions[0]
         || first->dimensions[0] > std::numeric_limits<std::size_t>::max()
         || first->dimensions[1] > std::numeric_limits<std::size_t>::max()
@@ -237,10 +232,7 @@ void Qwen35WeightStore::linear_concat(
     const std::size_t input_features = static_cast<std::size_t>(first->dimensions[0]);
     const std::size_t first_rows = static_cast<std::size_t>(first->dimensions[1]);
     const std::size_t second_rows = static_cast<std::size_t>(second->dimensions[1]);
-    const bool use_tiled_batch = batch_size >= 64U;
     if (input_features == 0 || first_rows == 0 || second_rows == 0
-        || input_features % 256U != 0U
-        || (!use_tiled_batch && (first_rows % 8U != 0U || second_rows % 8U != 0U))
         || batch_size > std::numeric_limits<std::size_t>::max() / input_features
         || first_rows > std::numeric_limits<std::size_t>::max() / batch_size
         || second_rows > std::numeric_limits<std::size_t>::max() / batch_size
@@ -253,15 +245,6 @@ void Qwen35WeightStore::linear_concat(
     if (total_rows > std::numeric_limits<std::size_t>::max() / batch_size) {
         throw std::invalid_argument("Concatenated linear output dimensions overflow size_t.");
     }
-    if (!use_tiled_batch
-        && (total_rows > static_cast<std::size_t>(std::numeric_limits<int>::max())
-            || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
-            || batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())
-            || (batch_size != 1U && (batch_size < 4U || batch_size % 4U != 0U)))) {
-        fallback();
-        return;
-    }
-
     const std::size_t first_output_count = first_rows * batch_size;
     const std::size_t second_output_count = second_rows * batch_size;
     if (input.size() != input_features * batch_size
@@ -270,6 +253,9 @@ void Qwen35WeightStore::linear_concat(
             "Concatenated linear input/output spans do not match the two weight dimensions.");
     }
 
+    // Try the Vulkan graph before applying the narrower CPU-kernel format and
+    // tiling rules. ggml Vulkan supports Q8_0/Q4_K/Q5_K/Q6_K pairs, including
+    // same-type pairs such as Q6_K + Q6_K that the custom CPU fusion does not.
 #if INFERENCE_HAS_GGML_VULKAN
     if (vulkan_linear_backend_
         && batch_size >= vulkan_linear_backend_->minimum_batch_size()
@@ -278,6 +264,31 @@ void Qwen35WeightStore::linear_concat(
         return;
     }
 #endif
+
+    const bool supported_cpu_pair_types =
+        (first->ggml_type == 12U && second->ggml_type == 12U)
+        || (first->ggml_type == 12U && second->ggml_type == 14U)
+        || (first->ggml_type == 14U && second->ggml_type == 12U);
+    if (!supported_cpu_pair_types) {
+        fallback();
+        return;
+    }
+
+    const bool use_tiled_batch = batch_size >= 64U;
+    if (input_features % 256U != 0U
+        || (!use_tiled_batch && (first_rows % 8U != 0U || second_rows % 8U != 0U))) {
+        fallback();
+        return;
+    }
+
+    if (!use_tiled_batch
+        && (total_rows > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || (batch_size != 1U && (batch_size < 4U || batch_size % 4U != 0U)))) {
+        fallback();
+        return;
+    }
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
