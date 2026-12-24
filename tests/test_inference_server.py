@@ -16,6 +16,55 @@ server_module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server_module)
 
 
+class FakeLlamaProcess:
+    def poll(self):
+        return None
+
+
+class FakeLlamaApiHandler(BaseHTTPRequestHandler):
+    def log_message(self, _fmt: str, *_args: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length))
+        if payload.get("stream"):
+            events = [
+                {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]},
+                {"choices": [{"delta": {"content": " world"}, "finish_reason": None}]},
+                {
+                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+                },
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for event in events:
+                record = "data: " + json.dumps(event, separators=(",", ":")) + "\n\n"
+                self.wfile.write(record.encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.close_connection = True
+            return
+
+        body = json.dumps({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Hello world"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+        }, separators=(",", ":")).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+
 class FakeBridge:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -160,6 +209,59 @@ class InferenceServerTests(unittest.TestCase):
             status, _, body = self.request("POST", "/v1/chat/completions", payload)
             self.assertEqual(status, 400, body.decode("utf-8"))
 
+
+    def test_llama_server_bridge_non_streaming_response(self) -> None:
+        api = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlamaApiHandler)
+        thread = threading.Thread(target=api.serve_forever, daemon=True)
+        thread.start()
+        bridge = object.__new__(server_module.LlamaServerBridge)
+        bridge._base_url = f"http://127.0.0.1:{api.server_address[1]}"
+        bridge._process = FakeLlamaProcess()
+        try:
+            result = bridge.request(
+                [{"role": "user", "content": "Say hello."}],
+                max_tokens=12,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=1,
+                seed=123,
+            )
+            self.assertEqual(result["content"], "Hello world")
+            self.assertEqual(result["finish_reason"], "stop")
+            self.assertEqual(result["prompt_tokens"], 7)
+            self.assertEqual(result["completion_tokens"], 2)
+        finally:
+            api.shutdown()
+            api.server_close()
+            thread.join(timeout=2)
+
+    def test_llama_server_bridge_streaming_response(self) -> None:
+        api = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlamaApiHandler)
+        thread = threading.Thread(target=api.serve_forever, daemon=True)
+        thread.start()
+        bridge = object.__new__(server_module.LlamaServerBridge)
+        bridge._base_url = f"http://127.0.0.1:{api.server_address[1]}"
+        bridge._process = FakeLlamaProcess()
+        chunks: list[str] = []
+        try:
+            result = bridge.request(
+                [{"role": "user", "content": "Stream hello."}],
+                max_tokens=12,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=1,
+                seed=123,
+                on_chunk=chunks.append,
+            )
+            self.assertEqual(chunks, ["Hello", " world"])
+            self.assertEqual(result["content"], "Hello world")
+            self.assertEqual(result["finish_reason"], "stop")
+            self.assertEqual(result["prompt_tokens"], 7)
+            self.assertEqual(result["completion_tokens"], 2)
+        finally:
+            api.shutdown()
+            api.server_close()
+            thread.join(timeout=2)
 
     def test_daemon_bridge_subprocess_protocol(self) -> None:
         import sys
