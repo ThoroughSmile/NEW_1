@@ -530,9 +530,10 @@ bool GgmlVulkanLinearBackend::try_linear_concat(
     std::span<const float> input, std::size_t batch_size,
     std::span<float> output) noexcept {
 #if INFERENCE_HAS_GGML_VULKAN
-    if (impl_ == nullptr || batch_size < minimum_prefill_batch()) return false;
+    if (impl_ == nullptr) return false;
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->stats.available || impl_->backend == nullptr) return false;
+    if (!impl_->stats.available || impl_->backend == nullptr
+        || batch_size < impl_->minimum_batch_size) return false;
 
     try {
         const auto* first = impl_->model.find_tensor(first_weight_name);
@@ -578,6 +579,10 @@ bool GgmlVulkanLinearBackend::try_linear_concat(
     (void) input; (void) batch_size; (void) output;
     return false;
 #endif
+}
+
+std::size_t GgmlVulkanLinearBackend::minimum_batch_size() const noexcept {
+    return impl_ != nullptr ? impl_->minimum_batch_size : 32U;
 }
 
 GgmlVulkanLinearStats GgmlVulkanLinearBackend::stats() const {
