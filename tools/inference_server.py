@@ -188,7 +188,10 @@ class LlamaServerBridge:
             listener.bind(("127.0.0.1", 0))
             self._port = int(listener.getsockname()[1])
         self._base_url = f"http://127.0.0.1:{self._port}"
-        self._log_path = tempfile.mktemp(prefix="new1-llama-server-", suffix=".log")
+        log_descriptor, self._log_path = tempfile.mkstemp(
+            prefix="new1-llama-server-", suffix=".log"
+        )
+        os.close(log_descriptor)
         self._log_stream = open(self._log_path, "ab", buffering=0)
         self._process: subprocess.Popen[bytes] | None = None
         environment = os.environ.copy()
@@ -274,7 +277,6 @@ class LlamaServerBridge:
 
         streaming = on_chunk is not None
         payload: dict[str, Any] = {
-            "model": "local-model",
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
