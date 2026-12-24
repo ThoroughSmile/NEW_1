@@ -40,9 +40,11 @@ if (-not $cmake) { throw "CMake 3.24+ was not found." }
 if (-not $python) { throw "Python 3.10+ was not found." }
 
 $cmakeVersionText = (& cmake --version | Select-Object -First 1)
-if ($cmakeVersionText -notmatch 'cmake version ([0-9]+\.[0-9]+\.[0-9]+)'
-    -or [version]$Matches[1] -lt [version]"3.24.0") {
-    throw "CMake 3.24 or newer is required."
+if ($cmakeVersionText -notmatch 'cmake version ([0-9]+\.[0-9]+\.[0-9]+)') {
+    throw "Could not determine the installed CMake version."
+}
+if ([version]$Matches[1] -lt [version]"3.24.0") {
+    throw "CMake 3.24 or newer is required; found $($Matches[1])."
 }
 & python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.10 or newer is required." }
