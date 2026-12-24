@@ -279,31 +279,6 @@ jobs:
             *.log
           if-no-files-found: warn
           retention-days: 7
-      - name: Run bounded all-upstream diagnostic control
-        if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
-        timeout-minutes: 8
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 128 32 2>&1 | tee all_llama_short_1.log
-          INFERENCE_CPU_BRICK_BACKEND=llama ./build/Release/inference_generate.exe ./Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 8 1024 32 2>&1 | tee all_llama_long_1.log
-          python - <<'PY'
-          import pathlib, re
-          def ids(path):
-              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              matches = re.findall(r"^PROMPT_TOKEN_IDS=(\d+(?:,\d+)*)$", text, re.MULTILINE)
-              if not matches:
-                  raise SystemExit(f"{path} did not report prompt token IDs")
-              return matches[-1]
-          for ref, candidate in (
-              ("short_context_engine.log", "all_llama_short_1.log"),
-              ("long_context_engine.log", "all_llama_long_1.log"),
-          ):
-              if ids(ref) != ids(candidate):
-                  raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
-          print("ALL_LLAMA_PROMPT_TOKEN_IDS_MATCH=1")
-          PY
       - name: Benchmark selected hybrid CPU bricks against native-only
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         timeout-minutes: 20
@@ -333,7 +308,7 @@ jobs:
                   raise SystemExit(f"Prompt token IDs differ: {ref} vs {candidate}")
           print("MIXED_PROMPT_TOKEN_IDS_CHECKED=1")
           PY
-      - name: Score native, all-upstream, and hybrid model runs against protected build and llama.cpp
+      - name: Score native and selected hybrid runs against protected build and llama.cpp
         if: contains(github.event.head_commit.message, '[brick-replacement]') && contains(github.event.head_commit.message, '[fullmodel]') && runner.os == 'Windows'
         shell: bash
         run: |
