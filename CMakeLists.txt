@@ -502,7 +502,13 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
         message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
         if(INFERENCE_BUILD_RUNTIME)
             add_custom_target(inference_hybrid_vulkan_runtime
-                DEPENDS inference_generate inference_daemon inference_llama_cpp_matched_bench)
+                DEPENDS
+                    inference_generate
+                    inference_daemon
+                    inference_llama_cpp_matched_bench
+                    llama-cli
+                    llama-server
+                    llama-bench)
         endif()
     endif()
 endif()
