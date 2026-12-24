@@ -36,8 +36,10 @@ if ($env:OS -ne "Windows_NT" -or -not [Environment]::Is64BitOperatingSystem) {
 
 $cmake = Get-Command cmake -ErrorAction SilentlyContinue
 $python = Get-Command python -ErrorAction SilentlyContinue
+$git = Get-Command git -ErrorAction SilentlyContinue
 if (-not $cmake) { throw "CMake 3.24+ was not found." }
 if (-not $python) { throw "Python 3.10+ was not found." }
+if (-not $git) { throw "Git was not found; CMake FetchContent uses Git to retrieve the pinned D3D11 source." }
 
 $cmakeVersionText = (& cmake --version | Select-Object -First 1)
 if ($cmakeVersionText -notmatch 'cmake version ([0-9]+\.[0-9]+\.[0-9]+)') {
