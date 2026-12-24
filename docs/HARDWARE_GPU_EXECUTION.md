@@ -63,6 +63,20 @@ This is the first GPU candidate to qualify for end-to-end comparison. It is not 
 
 The policy is unit-tested and the Vulkan runtime is build-tested in CI. CI does not contain a Radeon 530 or UHD 620, so those checks validate device selection policy and compilation, not GPU throughput. No performance claim is made until matched model benchmarks report a repeatable improvement over the pinned llama.cpp CPU baseline.
 
+## One-run Windows benchmark
+
+The prepared script configures the local Vulkan build, builds the NEW_1 generator and full-graph Vulkan runner plus the focused regression tests, then measures NEW_1 and four matched llama.cpp profiles using the exact same prompt token IDs. It records a summary and packages all logs into a ZIP.
+
+Before launching it, re-enable the AMD Radeon adapter in Device Manager. The script pauses and requires an explicit READY confirmation.
+
+Run from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\\tools\\run_hardware_gpu_benchmark.ps1
+```
+
+Choose the GGUF file and enter a prompt when asked. The results are written under `build-hardware-gpu\\results-<timestamp>`, with a ZIP beside that folder. The comparison profiles are llama.cpp CPU, Radeon-only, Intel-only and dual-GPU. A GPU profile that cannot initialize is retained as a failed log rather than aborting the remaining profiles.
+
 ## Windows build
 
 With the Vulkan SDK and the AMD or Intel graphics driver installed, build the hardware-aware runtime:
