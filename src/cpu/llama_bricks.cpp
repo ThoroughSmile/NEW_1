@@ -68,6 +68,7 @@ constexpr std::array<const char*, static_cast<std::size_t>(CpuBrick::Count)> bri
     "INFERENCE_CPU_BRICK_ATTENTION_WEIGHTED_ACCUMULATE",
     "INFERENCE_CPU_BRICK_ATTENTION_DOT4",
     "INFERENCE_CPU_BRICK_ATTENTION_WEIGHTED_ACCUMULATE4",
+    "INFERENCE_CPU_BRICK_ATTENTION_PREFILL",
     "INFERENCE_CPU_BRICK_SAMPLING"
 };
 
@@ -937,6 +938,127 @@ void llama_bricks_attention_weighted_accumulate4_f32(
     for (std::size_t head = 0; head < 4U; ++head) {
         copy_vector(results[head], outputs[head], "grouped weighted-attention output");
     }
+}
+
+void llama_bricks_attention_prefill_f32(
+    std::span<const float> queries,
+    std::span<const float> keys,
+    std::span<const float> values,
+    std::size_t batch_size,
+    std::size_t kv_tokens,
+    std::size_t query_heads,
+    std::size_t key_value_heads,
+    std::size_t head_dimension,
+    float score_scale,
+    std::span<float> output) {
+    if (batch_size == 0 || kv_tokens < batch_size
+        || query_heads == 0 || key_value_heads == 0 || head_dimension == 0
+        || query_heads % key_value_heads != 0
+        || !std::isfinite(score_scale) || score_scale <= 0.0F) {
+        throw std::invalid_argument("Fused attention prefill dimensions or scale are invalid.");
+    }
+    const auto query_row = checked_multiply(query_heads, head_dimension, "attention query");
+    const auto query_elements = checked_multiply(batch_size, query_row, "attention query");
+    const auto key_row = checked_multiply(key_value_heads, head_dimension, "attention KV");
+    const auto kv_elements = checked_multiply(kv_tokens, key_row, "attention KV");
+    if (queries.size() != query_elements || keys.size() != kv_elements
+        || values.size() != kv_elements || output.size() != query_elements) {
+        throw std::invalid_argument("Fused attention prefill spans do not match their dimensions.");
+    }
+    const auto int64_max = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+    if (head_dimension > int64_max || query_heads > int64_max || key_value_heads > int64_max
+        || batch_size > int64_max || kv_tokens > int64_max
+        || query_elements > int64_max || kv_elements > int64_max) {
+        throw std::invalid_argument("Fused attention prefill dimensions exceed GGML int64 limits.");
+    }
+
+    // Match llama.cpp's flash-attention padding. Masked padding is always -inf.
+    constexpr std::size_t kv_alignment = 256U;
+    if (kv_tokens > std::numeric_limits<std::size_t>::max() - (kv_alignment - 1U)) {
+        throw std::invalid_argument("Fused attention KV padding overflows size_t.");
+    }
+    const auto padded_kv_tokens =
+        ((kv_tokens + kv_alignment - 1U) / kv_alignment) * kv_alignment;
+    if (padded_kv_tokens > int64_max) {
+        throw std::invalid_argument("Fused attention padded KV length exceeds GGML int64 limits.");
+    }
+    const auto padded_kv_elements = checked_multiply(
+        padded_kv_tokens, key_row, "padded attention KV");
+    const auto mask_elements = checked_multiply(
+        padded_kv_tokens, batch_size, "attention mask");
+    auto graph_elements = checked_add(query_elements, query_elements, "attention graph");
+    graph_elements = checked_add(
+        graph_elements,
+        checked_multiply(padded_kv_elements, 2U, "attention graph KV"),
+        "attention graph");
+    graph_elements = checked_add(graph_elements, mask_elements, "attention graph");
+
+    ContextOwner context(graph_memory(graph_elements));
+    auto* q_raw = ggml_new_tensor_3d(
+        context.get(), GGML_TYPE_F32,
+        static_cast<std::int64_t>(head_dimension),
+        static_cast<std::int64_t>(query_heads),
+        static_cast<std::int64_t>(batch_size));
+    auto* k_raw = ggml_new_tensor_3d(
+        context.get(), GGML_TYPE_F16,
+        static_cast<std::int64_t>(head_dimension),
+        static_cast<std::int64_t>(key_value_heads),
+        static_cast<std::int64_t>(padded_kv_tokens));
+    auto* v_raw = ggml_new_tensor_3d(
+        context.get(), GGML_TYPE_F16,
+        static_cast<std::int64_t>(head_dimension),
+        static_cast<std::int64_t>(key_value_heads),
+        static_cast<std::int64_t>(padded_kv_tokens));
+    auto* mask = ggml_new_tensor_2d(
+        context.get(), GGML_TYPE_F16,
+        static_cast<std::int64_t>(padded_kv_tokens),
+        static_cast<std::int64_t>(batch_size));
+    if (q_raw == nullptr || q_raw->data == nullptr
+        || k_raw == nullptr || k_raw->data == nullptr
+        || v_raw == nullptr || v_raw->data == nullptr
+        || mask == nullptr || mask->data == nullptr) {
+        throw std::bad_alloc();
+    }
+
+    // Source spans are laid out [token][head][dimension]. These raw tensor
+    // shapes preserve that storage; the views below produce the exact
+    // [dimension][token][head] inputs expected by GGML flash attention.
+    std::memcpy(q_raw->data, queries.data(), queries.size_bytes());
+    std::memset(k_raw->data, 0, ggml_nbytes(k_raw));
+    std::memset(v_raw->data, 0, ggml_nbytes(v_raw));
+    ggml_cpu_fp32_to_fp16(
+        keys.data(), static_cast<ggml_fp16_t*>(k_raw->data),
+        static_cast<std::int64_t>(kv_elements));
+    ggml_cpu_fp32_to_fp16(
+        values.data(), static_cast<ggml_fp16_t*>(v_raw->data),
+        static_cast<std::int64_t>(kv_elements));
+
+    auto* q = ggml_permute(context.get(), q_raw, 0, 2, 1, 3);
+    auto* k = ggml_permute(context.get(), k_raw, 0, 2, 1, 3);
+    auto* v = ggml_permute(context.get(), v_raw, 0, 2, 1, 3);
+
+    auto* mask_values = static_cast<ggml_fp16_t*>(mask->data);
+    const auto allowed = ggml_fp32_to_fp16(0.0F);
+    const auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+    std::fill_n(mask_values, mask_elements, blocked);
+    const auto first_query_position = kv_tokens - batch_size;
+    for (std::size_t query = 0; query < batch_size; ++query) {
+        const auto allowed_keys = first_query_position + query + 1U;
+        std::fill_n(
+            mask_values + query * padded_kv_tokens,
+            allowed_keys,
+            allowed);
+    }
+
+    auto* result = ggml_flash_attn_ext(
+        context.get(), q, k, v, mask, score_scale, 0.0F, 0.0F);
+    if (result == nullptr || result->data == nullptr) {
+        throw std::runtime_error("GGML failed to construct the fused attention prefill operation.");
+    }
+    ggml_prec_set_acc(result, GGML_PREC_F32);
+    ggml_tensor* outputs[] = {result};
+    execute_graph(context.get(), outputs, 1);
+    copy_vector(result, output, "fused attention prefill output");
 }
 
 void llama_bricks_rms_norm(
