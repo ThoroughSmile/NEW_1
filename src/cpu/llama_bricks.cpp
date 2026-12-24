@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -108,6 +109,33 @@ GgmlTypeOverrides linear_type_overrides =
     initial_type_overrides("INFERENCE_CPU_BRICK_LINEAR");
 GgmlTypeOverrides linear_concat_type_overrides =
     initial_type_overrides("INFERENCE_CPU_BRICK_LINEAR_CONCAT");
+
+constexpr std::array<std::size_t, 3> linear_batch_thresholds{1U, 32U, 128U};
+using GgmlTypeBatchOverrides =
+    std::array<GgmlTypeOverrides, linear_batch_thresholds.size()>;
+
+GgmlTypeBatchOverrides initial_type_batch_overrides(const char* prefix) noexcept {
+    GgmlTypeBatchOverrides values{};
+    for (auto& threshold_values : values) threshold_values.fill(CpuBrickBackend::Inherit);
+    for (std::size_t threshold_index = 0;
+         threshold_index < linear_batch_thresholds.size(); ++threshold_index) {
+        for (std::size_t type = 0; type < max_ggml_type_overrides; ++type) {
+            char variable[128]{};
+            const int written = std::snprintf(
+                variable, sizeof(variable), "%s_TYPE_%zu_BATCH_GE_%zu",
+                prefix, type, linear_batch_thresholds[threshold_index]);
+            if (written > 0 && static_cast<std::size_t>(written) < sizeof(variable)) {
+                values[threshold_index][type] = parse_backend_setting(std::getenv(variable));
+            }
+        }
+    }
+    return values;
+}
+
+GgmlTypeBatchOverrides linear_type_batch_overrides =
+    initial_type_batch_overrides("INFERENCE_CPU_BRICK_LINEAR");
+GgmlTypeBatchOverrides linear_concat_type_batch_overrides =
+    initial_type_batch_overrides("INFERENCE_CPU_BRICK_LINEAR_CONCAT");
 
 struct BackendOwner {
     ggml_backend_t backend{ggml_backend_cpu_init()};
@@ -447,6 +475,44 @@ CpuBrickBackend cpu_brick_backend(CpuBrick brick, std::uint32_t ggml_type) noexc
         }
     }
     return cpu_brick_backend(brick);
+}
+
+void set_cpu_brick_backend(
+    CpuBrick brick,
+    std::uint32_t ggml_type,
+    std::size_t minimum_batch_size,
+    CpuBrickBackend backend_value) noexcept {
+    if (ggml_type >= max_ggml_type_overrides) return;
+    auto* overrides = brick == CpuBrick::Linear ? &linear_type_batch_overrides
+        : brick == CpuBrick::LinearConcat ? &linear_concat_type_batch_overrides
+        : nullptr;
+    if (overrides == nullptr) return;
+    const auto threshold = std::find(
+        linear_batch_thresholds.begin(), linear_batch_thresholds.end(), minimum_batch_size);
+    if (threshold == linear_batch_thresholds.end()) return;
+    const auto threshold_index = static_cast<std::size_t>(
+        std::distance(linear_batch_thresholds.begin(), threshold));
+    (*overrides)[threshold_index][ggml_type] = backend_value;
+}
+
+CpuBrickBackend cpu_brick_backend(
+    CpuBrick brick,
+    std::uint32_t ggml_type,
+    std::size_t batch_size) noexcept {
+    if (ggml_type < max_ggml_type_overrides && batch_size > 0U) {
+        const auto type = static_cast<std::size_t>(ggml_type);
+        const auto* overrides = brick == CpuBrick::Linear ? &linear_type_batch_overrides
+            : brick == CpuBrick::LinearConcat ? &linear_concat_type_batch_overrides
+            : nullptr;
+        if (overrides != nullptr) {
+            for (std::size_t index = linear_batch_thresholds.size(); index > 0U; --index) {
+                if (batch_size < linear_batch_thresholds[index - 1U]) continue;
+                const auto backend_value = (*overrides)[index - 1U][type];
+                if (backend_value != CpuBrickBackend::Inherit) return backend_value;
+            }
+        }
+    }
+    return cpu_brick_backend(brick, ggml_type);
 }
 
 bool llama_bricks_supports_dequantize(std::uint32_t ggml_type) noexcept {

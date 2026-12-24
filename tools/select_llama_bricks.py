@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select only replacements that beat native at every measured batch size."""
+"""Select safe llama.cpp replacements from per-operation measurements."""
 
 from __future__ import annotations
 
@@ -29,13 +29,9 @@ RULES: tuple[tuple[str, str], ...] = (
 )
 
 EXPECTED_BATCHES = {"1", "32", "128"}
-BATCHED_TYPE_PREFIXES = (
-    "INFERENCE_CPU_BRICK_LINEAR_TYPE_",
-    "INFERENCE_CPU_BRICK_LINEAR_CONCAT_TYPE_",
-)
 
 
-def classify(name: str) -> str | None:
+def classify(name: str) -> tuple[str, bool] | None:
     for operation, stem in (
         ("dequantize", "INFERENCE_CPU_BRICK_DEQUANTIZE"),
         ("linear_concat", "INFERENCE_CPU_BRICK_LINEAR_CONCAT"),
@@ -45,10 +41,10 @@ def classify(name: str) -> str | None:
         if name.startswith(marker):
             type_id = name[len(marker):].split(".", 1)[0]
             if type_id.isdecimal():
-                return f"{stem}_TYPE_{type_id}"
+                return f"{stem}_TYPE_{type_id}", operation != "dequantize"
     for prefix, variable in RULES:
         if name.startswith(prefix):
-            return variable
+            return variable, False
     return None
 
 
@@ -74,16 +70,18 @@ def main() -> int:
             continue
         name = match.group(1)
         decision = "REPLACE" if "DECISION=REPLACE_WITH_LLAMA_CPP" in line else (
-            "BLOCKED" if "DECISION=BLOCKED" in line or "STATUS=NUMERICAL_MISMATCH" in line
+            "BLOCKED" if "DECISION=BLOCKED" in line
+            or "STATUS=NUMERICAL_MISMATCH" in line
+            or "STATUS=TIMING_BELOW_RESOLUTION" in line
             else "KEEP"
         )
-        variable = classify(name)
-        if variable is None:
+        classification = classify(name)
+        if classification is None:
             if decision == "REPLACE":
                 blocked.append(f"{name}: no per-brick selector mapping")
             continue
-
-        if variable.startswith(BATCHED_TYPE_PREFIXES):
+        variable, batched = classification
+        if batched:
             batch_match = re.search(r"\.batch_(\d+)(?:\.|$)", name)
             if batch_match is None:
                 blocked.append(f"{name}: missing batch-size measurement")
@@ -92,7 +90,6 @@ def main() -> int:
                 (batch_match.group(1), decision, name)
             )
             continue
-
         if decision == "REPLACE":
             selected.setdefault(variable, set()).add(name)
             replacements.append((name, variable))
@@ -107,43 +104,41 @@ def main() -> int:
                 duplicate_batches.add(batch)
             by_batch[batch] = (decision, name)
         observed = set(by_batch)
-        all_replace = (
+        valid = (
             observed == EXPECTED_BATCHES
             and not duplicate_batches
-            and all(decision == "REPLACE" for decision, _ in by_batch.values())
+            and all(decision in {"KEEP", "REPLACE"} for decision, _ in by_batch.values())
         )
-        if all_replace:
-            selected[variable] = {name for _, name in by_batch.values()}
-            replacements.extend((name, variable) for _, name in by_batch.values())
-        else:
-            kept = sorted(
-                name for decision, name in by_batch.values() if decision != "REPLACE"
-            )
-            reason = (
-                "not all required batch sizes were measured"
-                if observed != EXPECTED_BATCHES
-                else "native wins or ties at at least one batch size"
-            )
+        if not valid:
+            reason = "incomplete or blocked batch measurements"
             if duplicate_batches:
-                reason += f"; duplicate batch rows: {','.join(sorted(duplicate_batches))}"
+                reason += f"; duplicate batches {','.join(sorted(duplicate_batches))}"
             blocked.append(f"{variable}: retained native ({reason})")
-            blocked.extend(f"  {name}" for name in kept)
+            continue
+        for batch in ("1", "32", "128"):
+            decision, name = by_batch[batch]
+            value = "llama" if decision == "REPLACE" else "native"
+            env_name = f"{variable}_BATCH_GE_{batch}"
+            selected[env_name] = {value}
+            if decision == "REPLACE":
+                replacements.append((name, env_name))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     lines = [
-        "# Auto-generated from function-level A/B results using the 90% rule.",
-        "# Type-wide linear replacement requires wins at batch sizes 1, 32, and 128.",
-        "# A win at only larger batches cannot override a native win in decode-sized batches.",
+        "# Generated per-GGML-type and per-batch from measured A/B results.",
+        "# Linear routing uses explicit native/llama overrides at >=1, >=32, and >=128.",
     ]
     for variable in sorted(selected):
-        lines.append(f"export {variable}=llama")
+        value = next(iter(selected[variable]))
+        lines.append(f"export {variable}={value}")
     args.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print(f"BRICK_ROWS_MEASURED={seen_rows}")
     print(f"BRICK_FAMILIES_REPLACED={len(selected)}")
     print(f"BRICK_REPLACEMENT_ROWS={len(replacements)}")
     for variable in sorted(selected):
-        print(f"SELECT {variable}=llama FROM={';'.join(sorted(selected[variable]))}")
+        value = next(iter(selected[variable]))
+        print(f"SELECT {variable}={value}")
     print(f"BRICK_ROWS_BLOCKED={len(blocked)}")
     for name in blocked:
         print(f"RETAIN_NATIVE {name}")

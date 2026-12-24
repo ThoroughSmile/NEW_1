@@ -43,15 +43,24 @@ enum class CpuBrick : std::size_t {
 };
 
 // The global selector is the fallback. Individual bricks can override it.
-// Configure overrides before inference workers start.
+// Configure overrides before inference workers start. Batch thresholds are 1, 32, and 128.
 void set_cpu_brick_backend(CpuBrickBackend backend) noexcept;
 void set_cpu_brick_backend(CpuBrick brick, CpuBrickBackend backend) noexcept;
 void set_cpu_brick_backend(
     CpuBrick brick, std::uint32_t ggml_type, CpuBrickBackend backend) noexcept;
+void set_cpu_brick_backend(
+    CpuBrick brick,
+    std::uint32_t ggml_type,
+    std::size_t minimum_batch_size,
+    CpuBrickBackend backend) noexcept;
 [[nodiscard]] CpuBrickBackend cpu_brick_backend() noexcept;
 [[nodiscard]] CpuBrickBackend cpu_brick_backend(CpuBrick brick) noexcept;
 [[nodiscard]] CpuBrickBackend cpu_brick_backend(
     CpuBrick brick, std::uint32_t ggml_type) noexcept;
+[[nodiscard]] CpuBrickBackend cpu_brick_backend(
+    CpuBrick brick,
+    std::uint32_t ggml_type,
+    std::size_t batch_size) noexcept;
 
 [[nodiscard]] bool llama_bricks_supports_dequantize(std::uint32_t ggml_type) noexcept;
 [[nodiscard]] std::optional<std::size_t> llama_bricks_storage_size_bytes(

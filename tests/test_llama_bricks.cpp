@@ -133,6 +133,37 @@ void test_independent_brick_override() {
         inference::CpuBrick::Linear, 12U, inference::CpuBrickBackend::Inherit);
 
     inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 1U, inference::CpuBrickBackend::Native);
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 32U, inference::CpuBrickBackend::Native);
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 128U, inference::CpuBrickBackend::LlamaCppCpu);
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 13U, 1U)
+                == inference::CpuBrickBackend::Native,
+            "Q5_K keeps native for decode-sized batch");
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 13U, 32U)
+                == inference::CpuBrickBackend::Native,
+            "Q5_K keeps native below its large-batch crossover");
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 13U, 127U)
+                == inference::CpuBrickBackend::Native,
+            "Q5_K native threshold holds until batch 128");
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 13U, 128U)
+                == inference::CpuBrickBackend::LlamaCppCpu,
+            "Q5_K switches to llama.cpp at its measured winning batch");
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 13U, 512U)
+                == inference::CpuBrickBackend::LlamaCppCpu,
+            "Q5_K large-batch selection applies above threshold");
+    require(inference::cpu_brick_backend(inference::CpuBrick::Linear, 12U, 128U)
+                == inference::CpuBrickBackend::Native,
+            "Q4_K keeps its independent batch routing");
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 1U, inference::CpuBrickBackend::Inherit);
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 32U, inference::CpuBrickBackend::Inherit);
+    inference::set_cpu_brick_backend(
+        inference::CpuBrick::Linear, 13U, 128U, inference::CpuBrickBackend::Inherit);
+
+    inference::set_cpu_brick_backend(
         inference::CpuBrick::Dequantize, 11U, inference::CpuBrickBackend::Inherit);
     require(
         !inference::supports_ggml_dequantization(11U),

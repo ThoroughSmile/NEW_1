@@ -83,6 +83,42 @@ TimedResult time_operation(
 }
 
 
+TimedResult time_operation_batched(
+    inference::CpuBrickBackend backend,
+    std::size_t output_size,
+    const std::function<void(std::span<float>)>& prepare,
+    const std::function<void(std::span<float>)>& operation,
+    std::size_t repetitions,
+    std::size_t inner_operations) {
+    TimedResult result;
+    if (inner_operations == 0U) {
+        result.error = "Batched timing requires at least one inner operation.";
+        return result;
+    }
+    try {
+        inference::set_cpu_brick_backend(backend);
+        result.output.resize(output_size);
+        prepare(result.output);
+        operation(result.output);
+        std::vector<double> samples;
+        samples.reserve(repetitions);
+        for (std::size_t repetition = 0; repetition < repetitions; ++repetition) {
+            prepare(result.output);
+            const auto start = Clock::now();
+            operation(result.output);
+            const auto finish = Clock::now();
+            const auto elapsed = std::chrono::duration<double, std::milli>(
+                finish - start).count();
+            samples.push_back(elapsed / static_cast<double>(inner_operations));
+        }
+        result.median_ms = median(std::move(samples));
+        result.ok = true;
+    } catch (const std::exception& error) {
+        result.error = error.what();
+    }
+    return result;
+}
+
 TimedStateResult time_gdn_step(
     inference::CpuBrickBackend backend,
     std::size_t heads,
@@ -227,7 +263,9 @@ void report_state_pair(
         std::cout << " NATIVE_VS_LLAMA_CPP=" << native_vs_llama
                   << " OUTPUT_MAX_REL_ERROR=" << output_error
                   << " STATE_MAX_REL_ERROR=" << state_error;
-        if (output_error > correctness_limit || state_error > correctness_limit) {
+        if (native.median_ms <= 0.00005 || upstream.median_ms <= 0.00005) {
+            std::cout << " STATUS=TIMING_BELOW_RESOLUTION DECISION=BLOCKED";
+        } else if (output_error > correctness_limit || state_error > correctness_limit) {
             std::cout << " STATUS=NUMERICAL_MISMATCH DECISION=BLOCKED";
         } else if (native_vs_llama < 90.0) {
             std::cout << " STATUS=BELOW_90_PERCENT DECISION=REPLACE_WITH_LLAMA_CPP";
@@ -268,7 +306,9 @@ void report_pair(
             : 0.0;
         std::cout << " NATIVE_VS_LLAMA_CPP=" << native_vs_llama
                   << " MAX_REL_ERROR=" << error;
-        if (error > correctness_limit) {
+        if (native.median_ms <= 0.00005 || upstream.median_ms <= 0.00005) {
+            std::cout << " STATUS=TIMING_BELOW_RESOLUTION DECISION=BLOCKED";
+        } else if (error > correctness_limit) {
             std::cout << " STATUS=NUMERICAL_MISMATCH DECISION=BLOCKED";
         } else if (native_vs_llama < 90.0) {
             std::cout << " STATUS=BELOW_90_PERCENT DECISION=REPLACE_WITH_LLAMA_CPP";
@@ -415,6 +455,7 @@ void benchmark_sampling(std::span<const float> logits) {
 
 void benchmark_attention_bricks() {
     constexpr std::size_t dimension = 256U;
+    constexpr std::size_t inner_operations = 128U;
     const auto key = make_values(dimension, 0.08F, 0.3F);
     std::array<std::vector<float>, 4> queries;
     for (std::size_t head = 0; head < 4U; ++head) {
@@ -424,30 +465,72 @@ void benchmark_attention_bricks() {
         queries[0], queries[1], queries[2], queries[3]
     };
     const std::array<float, 4> probabilities{0.07F, 0.13F, 0.29F, 0.51F};
+    const auto clear = [](std::span<float> out) {
+        std::fill(out.begin(), out.end(), 0.0F);
+    };
 
-    bench_operator("attention_dot.head_256", 1U, [&](std::span<float> out) {
-        out[0] = inference::qwen35_attention_dot_f32(queries[0], key);
-    });
-    bench_operator("attention_dot4.head_256", 4U, [&](std::span<float> out) {
-        std::array<float, 4> scores{};
-        inference::qwen35_attention_dot4_f32(query_spans, key, scores);
-        std::copy(scores.begin(), scores.end(), out.begin());
-    });
+    const auto dot_batch = [&](std::span<float> out) {
+        for (std::size_t i = 0; i < inner_operations; ++i) {
+            out[i] = inference::qwen35_attention_dot_f32(queries[0], key);
+        }
+    };
+    const auto dot_native = time_operation_batched(
+        inference::CpuBrickBackend::Native, inner_operations, clear, dot_batch, 7U, inner_operations);
+    const auto dot_upstream = time_operation_batched(
+        inference::CpuBrickBackend::LlamaCppCpu, inner_operations, clear, dot_batch, 7U, inner_operations);
+    report_pair("attention_dot.head_256", dot_native, dot_upstream, 3.0e-4F);
+
+    const auto dot4_batch = [&](std::span<float> out) {
+        for (std::size_t i = 0; i < inner_operations; ++i) {
+            std::array<float, 4> scores{};
+            inference::qwen35_attention_dot4_f32(query_spans, key, scores);
+            std::copy(scores.begin(), scores.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(i * 4U));
+        }
+    };
+    const auto dot4_native = time_operation_batched(
+        inference::CpuBrickBackend::Native, inner_operations * 4U, clear, dot4_batch, 7U, inner_operations);
+    const auto dot4_upstream = time_operation_batched(
+        inference::CpuBrickBackend::LlamaCppCpu, inner_operations * 4U, clear, dot4_batch, 7U, inner_operations);
+    report_pair("attention_dot4.head_256", dot4_native, dot4_upstream, 3.0e-4F);
 
     const auto value = make_values(dimension, 0.17F, 0.8F);
-    bench_operator("attention_weighted_accumulate.head_256", dimension, [&](std::span<float> out) {
-        inference::qwen35_attention_weighted_accumulate_f32(out, value, 0.17F);
-    });
-    bench_operator("attention_weighted_accumulate4.head_256", dimension * 4U, [&](std::span<float> out) {
-        std::array<std::span<float>, 4> outputs{
-            out.subspan(0U * dimension, dimension),
-            out.subspan(1U * dimension, dimension),
-            out.subspan(2U * dimension, dimension),
-            out.subspan(3U * dimension, dimension)
-        };
-        inference::qwen35_attention_weighted_accumulate4_f32(
-            outputs, value, probabilities);
-    });
+    const auto weighted_batch = [&](std::span<float> out) {
+        for (std::size_t i = 0; i < inner_operations; ++i) {
+            inference::qwen35_attention_weighted_accumulate_f32(
+                out.subspan(i * dimension, dimension), value, 0.17F);
+        }
+    };
+    const auto weighted_native = time_operation_batched(
+        inference::CpuBrickBackend::Native, dimension * inner_operations,
+        clear, weighted_batch, 7U, inner_operations);
+    const auto weighted_upstream = time_operation_batched(
+        inference::CpuBrickBackend::LlamaCppCpu, dimension * inner_operations,
+        clear, weighted_batch, 7U, inner_operations);
+    report_pair("attention_weighted_accumulate.head_256",
+                weighted_native, weighted_upstream, 2.0e-5F);
+
+    const auto weighted4_batch = [&](std::span<float> out) {
+        for (std::size_t i = 0; i < inner_operations; ++i) {
+            const auto offset = i * dimension * 4U;
+            std::array<std::span<float>, 4> outputs{
+                out.subspan(offset, dimension),
+                out.subspan(offset + dimension, dimension),
+                out.subspan(offset + 2U * dimension, dimension),
+                out.subspan(offset + 3U * dimension, dimension)
+            };
+            inference::qwen35_attention_weighted_accumulate4_f32(
+                outputs, value, probabilities);
+        }
+    };
+    const auto weighted4_native = time_operation_batched(
+        inference::CpuBrickBackend::Native, dimension * 4U * inner_operations,
+        clear, weighted4_batch, 7U, inner_operations);
+    const auto weighted4_upstream = time_operation_batched(
+        inference::CpuBrickBackend::LlamaCppCpu, dimension * 4U * inner_operations,
+        clear, weighted4_batch, 7U, inner_operations);
+    report_pair("attention_weighted_accumulate4.head_256",
+                weighted4_native, weighted4_upstream, 2.0e-5F);
 }
 
 void benchmark_f32_matmul() {
@@ -686,20 +769,20 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
         }
     }
 
-    const inference::GGUFTensorInfo* concat_first = nullptr;
-    const inference::GGUFTensorInfo* concat_second = nullptr;
-    for (std::size_t first_index = 0;
-         first_index < descriptors.size() && concat_second == nullptr;
-         ++first_index) {
+    std::map<std::uint32_t, std::pair<
+        const inference::GGUFTensorInfo*, const inference::GGUFTensorInfo*>> concat_pairs;
+    for (std::size_t first_index = 0; first_index < descriptors.size(); ++first_index) {
         const auto& first = descriptors[first_index];
-        if (first.dimensions.size() != 2 || first.dimensions[0] == 0U
+        if (concat_pairs.contains(first.ggml_type)
+            || first.dimensions.size() != 2 || first.dimensions[0] == 0U
             || first.dimensions[0] > 8192U || first.dimensions[1] == 0U
             || first.name.find("token_embd") != std::string::npos
             || !inference::llama_bricks_supports_linear(first.ggml_type)) {
             continue;
         }
         for (std::size_t second_index = first_index + 1U;
-             second_index < descriptors.size(); ++second_index) {
+             second_index < descriptors.size();
+             ++second_index) {
             const auto& second = descriptors[second_index];
             if (second.dimensions.size() != 2
                 || second.dimensions[0] != first.dimensions[0]
@@ -709,40 +792,46 @@ void benchmark_weight_bricks(inference::Qwen35Model& model) {
                 || !inference::llama_bricks_supports_linear(second.ggml_type)) {
                 continue;
             }
-            concat_first = &first;
-            concat_second = &second;
+            concat_pairs.emplace(first.ggml_type, std::make_pair(&first, &second));
             break;
         }
     }
-    if (concat_first != nullptr && concat_second != nullptr) {
+    if (concat_pairs.empty()) {
+        std::cout << "BRICK name=linear_concat STATUS=NO_COMPATIBLE_WEIGHT_PAIR DECISION=BLOCKED\n";
+    }
+    for (const auto& [type, pair] : concat_pairs) {
+        const auto* concat_first = pair.first;
+        const auto* concat_second = pair.second;
         const auto input_features = static_cast<std::size_t>(concat_first->dimensions[0]);
         const auto first_rows = static_cast<std::size_t>(concat_first->dimensions[1]);
         const auto second_rows = static_cast<std::size_t>(concat_second->dimensions[1]);
-        if (first_rows <= std::numeric_limits<std::size_t>::max() - second_rows) {
-            for (const std::size_t batch : {1U, 32U, 128U}) {
-                const auto total_rows = first_rows + second_rows;
-                if (input_features > std::numeric_limits<std::size_t>::max() / batch
-                    || total_rows > std::numeric_limits<std::size_t>::max() / batch) {
-                    continue;
-                }
-                const auto input = make_values(input_features * batch, 0.027F, 0.8F);
-                const auto output_count = total_rows * batch;
-                const auto operation = [&](std::span<float> out) {
-                    model.weights().linear_concat(
-                        concat_first->name, concat_second->name, input, batch, out);
-                };
-                const auto native = time_operation(
-                    inference::CpuBrickBackend::Native, output_count, operation, 5U);
-                const auto upstream = time_operation(
-                    inference::CpuBrickBackend::LlamaCppCpu, output_count, operation, 5U);
-                report_pair(
-                    "linear_concat.type_" + std::to_string(concat_first->ggml_type) + ".batch_" + std::to_string(batch) + "."
-                        + concat_first->name + "+" + concat_second->name,
-                    native, upstream, 5.0e-3F);
-            }
+        if (first_rows > std::numeric_limits<std::size_t>::max() - second_rows) {
+            std::cout << "BRICK name=linear_concat.type_" << type
+                      << " STATUS=SIZE_OVERFLOW DECISION=BLOCKED\n";
+            continue;
         }
-    } else {
-        std::cout << "BRICK name=linear_concat STATUS=NO_COMPATIBLE_WEIGHT_PAIR DECISION=BLOCKED\n";
+        for (const std::size_t batch : {1U, 32U, 128U}) {
+            const auto total_rows = first_rows + second_rows;
+            if (input_features > std::numeric_limits<std::size_t>::max() / batch
+                || total_rows > std::numeric_limits<std::size_t>::max() / batch) {
+                continue;
+            }
+            const auto input = make_values(input_features * batch, 0.027F, 0.8F);
+            const auto output_count = total_rows * batch;
+            const auto operation = [&](std::span<float> out) {
+                model.weights().linear_concat(
+                    concat_first->name, concat_second->name, input, batch, out);
+            };
+            const auto native = time_operation(
+                inference::CpuBrickBackend::Native, output_count, operation, 5U);
+            const auto upstream = time_operation(
+                inference::CpuBrickBackend::LlamaCppCpu, output_count, operation, 5U);
+            report_pair(
+                "linear_concat.type_" + std::to_string(type)
+                    + ".batch_" + std::to_string(batch) + "."
+                    + concat_first->name + "+" + concat_second->name,
+                native, upstream, 5.0e-3F);
+        }
     }
 }
 
