@@ -503,6 +503,31 @@ void Qwen35WeightStore::linear(
 
         const auto payload = model_.tensor_payload(*descriptor);
 
+        // The tied Q6_K vocabulary projection is the largest measured
+        // decode projection. Cache a lossless four-row layout once, then use
+        // one AVX2 kernel to calculate four logits per weight pass.
+        if (descriptor->ggml_type == 14U && batch_size == 1U
+            && weight_name == "token_embd.weight" && output_features % 4U == 0U) {
+#if INFERENCE_HAS_AVX2_KERNEL
+            static const CpuCapabilities capabilities = detect_cpu_capabilities();
+            if (capabilities.avx2 == FeatureSupport::Supported
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
+                auto cached = q6k_r4_cache_.find(weight_name);
+                if (cached == q6k_r4_cache_.end()) {
+                    std::vector<std::byte> repacked(payload.size());
+                    ggml_q6_k_repack_rows_r4_avx2(
+                        payload, output_features, input_features, repacked);
+                    cached = q6k_r4_cache_.emplace(
+                        std::string(weight_name), std::move(repacked)).first;
+                }
+                ggml_q6_k_matvec_r4_f32_avx2(
+                    cached->second, output_features, input_features, input, output);
+                return;
+            }
+#endif
+        }
+
         if (descriptor->ggml_type == 8) {
 #if INFERENCE_HAS_AVX2_KERNEL
             static const CpuCapabilities capabilities = detect_cpu_capabilities();
