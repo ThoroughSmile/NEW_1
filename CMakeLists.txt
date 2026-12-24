@@ -14,7 +14,7 @@ option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK 
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build the pinned upstream llama.cpp CPU runtime" OFF)
-option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for the Intel iGPU hybrid projection path" OFF)
+option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for AMD Radeon / Intel GPU execution" OFF)
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -152,6 +152,7 @@ add_library(inference_core
     src/vulkan/vulkan_backend.cpp
     src/vulkan/vulkan_matmul.cpp
     src/vulkan/ggml_vulkan_linear.cpp
+    src/vulkan/device_policy.cpp
     ${INFERENCE_CPU_SOURCES}
 )
 add_library(inference::core ALIAS inference_core)
@@ -364,6 +365,16 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_qwen35_executor_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_qwen35_executor_tests COMMAND inference_qwen35_executor_tests)
+
+    add_executable(inference_vulkan_device_policy_tests tests/test_vulkan_device_policy.cpp)
+    target_link_libraries(inference_vulkan_device_policy_tests PRIVATE inference::core)
+    target_compile_features(inference_vulkan_device_policy_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(inference_vulkan_device_policy_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(inference_vulkan_device_policy_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME inference_vulkan_device_policy_tests COMMAND inference_vulkan_device_policy_tests)
 endif()
 
 if(INFERENCE_BUILD_RUNTIME)
