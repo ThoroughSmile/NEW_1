@@ -312,7 +312,6 @@ void Qwen35WeightStore::linear_concat(
             return;
         }
 
-        const std::size_t first_output_count = first_rows * batch_size;
         const std::span<float> first_output = output.first(first_output_count);
         const std::span<float> second_output = output.subspan(
             first_output_count, second_rows * batch_size);
