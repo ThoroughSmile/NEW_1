@@ -130,6 +130,20 @@ float update_state_column_and_dot(
     return result;
 }
 
+
+// Adapted from Danmoreng/qwen35-cpu commit
+// 940cb16c11ac15ccf7eda855ae82a24d7cdacf67, src/cpu/delta_net_avx2.cpp
+// (MIT; THIRD_PARTY_LICENSES/qwen35-cpu-MIT.txt). NEW_1 stores recurrent
+// state as [head][key-column][value-row], so eight value rows are contiguous
+// for each key column and need no source-engine state-tile transpose.
+inline __m256 sum_eight_chains_avx2(const __m256 sums[8]) noexcept {
+    const __m256 a = _mm256_add_ps(sums[0], sums[4]);
+    const __m256 b = _mm256_add_ps(sums[1], sums[5]);
+    const __m256 c = _mm256_add_ps(sums[2], sums[6]);
+    const __m256 d = _mm256_add_ps(sums[3], sums[7]);
+    return _mm256_add_ps(_mm256_add_ps(a, c), _mm256_add_ps(b, d));
+}
+
 } // namespace
 
 void qwen35_gated_delta_step_f32_avx2_unchecked(
@@ -197,6 +211,96 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     std::size_t batch_size,
     Qwen35GatedDeltaState& state,
     std::span<float> output) {
+    // Eight value rows are updated together for the common 128-wide Qwen3.5
+    // linear-attention state. This shares Q/K broadcasts across the row tile,
+    // keeps state vectors contiguous, and fuses the update with Q projection.
+    if (state.dimension == 128U && batch_size >= 32U) {
+        constexpr std::size_t dimension = 128U;
+        constexpr float output_scale = 0.08838834764831845F; // 1 / sqrt(128)
+        const std::size_t heads = state.heads;
+        const std::size_t matrix_size = dimension * dimension;
+        auto& pool = CpuThreadPool::instance();
+        pool.parallel_for(heads, 1U, [&](std::size_t begin, std::size_t end) {
+            alignas(32) float q_head[dimension];
+            alignas(32) float k_head[dimension];
+            alignas(32) float v_head[dimension];
+            alignas(32) float output_lanes[8];
+            const __m256 scale_vector = _mm256_set1_ps(output_scale);
+            for (std::size_t head = begin; head < end; ++head) {
+                float* matrix = state.values.data() + head * matrix_size;
+                for (std::size_t token = 0; token < batch_size; ++token) {
+                    for (std::size_t feature = 0; feature < dimension; ++feature) {
+                        const std::size_t source =
+                            (head * dimension + feature) * batch_size + token;
+                        q_head[feature] = q[source];
+                        k_head[feature] = k[source];
+                        v_head[feature] = v[source];
+                    }
+
+                    const float decay = decays[head * batch_size + token];
+                    const float beta_value = beta[head * batch_size + token];
+                    const __m256 decay_vector = _mm256_set1_ps(decay);
+                    const __m256 beta_vector = _mm256_set1_ps(beta_value);
+
+                    for (std::size_t value_row = 0; value_row < dimension; value_row += 8U) {
+                        __m256 key_sums[8];
+                        __m256 query_sums[8];
+                        for (std::size_t chain = 0; chain < 8U; ++chain) {
+                            key_sums[chain] = _mm256_setzero_ps();
+                            query_sums[chain] = _mm256_setzero_ps();
+                        }
+
+                        // Predict all eight value rows, keeping eight
+                        // independent chains to hide FMA dependency latency.
+                        for (std::size_t column = 0; column < dimension; column += 8U) {
+                            for (std::size_t chain = 0; chain < 8U; ++chain) {
+                                const std::size_t key_column = column + chain;
+                                const __m256 state_values = _mm256_loadu_ps(
+                                    matrix + key_column * dimension + value_row);
+                                const __m256 decayed = _mm256_mul_ps(state_values, decay_vector);
+                                key_sums[chain] = _mm256_fmadd_ps(
+                                    decayed, _mm256_set1_ps(k_head[key_column]),
+                                    key_sums[chain]);
+                            }
+                        }
+
+                        const __m256 targets = _mm256_loadu_ps(v_head + value_row);
+                        const __m256 deltas = _mm256_mul_ps(
+                            _mm256_sub_ps(targets, sum_eight_chains_avx2(key_sums)),
+                            beta_vector);
+
+                        // Update each state element once and consume the
+                        // updated value in its query dot product immediately.
+                        for (std::size_t column = 0; column < dimension; column += 8U) {
+                            for (std::size_t chain = 0; chain < 8U; ++chain) {
+                                const std::size_t key_column = column + chain;
+                                float* state_values =
+                                    matrix + key_column * dimension + value_row;
+                                const __m256 original = _mm256_loadu_ps(state_values);
+                                const __m256 decayed = _mm256_mul_ps(original, decay_vector);
+                                const __m256 updated = _mm256_fmadd_ps(
+                                    deltas, _mm256_set1_ps(k_head[key_column]), decayed);
+                                _mm256_storeu_ps(state_values, updated);
+                                query_sums[chain] = _mm256_fmadd_ps(
+                                    updated, _mm256_set1_ps(q_head[key_column]),
+                                    query_sums[chain]);
+                            }
+                        }
+
+                        _mm256_store_ps(
+                            output_lanes,
+                            _mm256_mul_ps(sum_eight_chains_avx2(query_sums), scale_vector));
+                        for (std::size_t lane = 0; lane < 8U; ++lane) {
+                            output[(head * dimension + value_row + lane) * batch_size + token] =
+                                output_lanes[lane];
+                        }
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     const std::size_t heads = state.heads;
     const std::size_t dimension = state.dimension;
     const std::size_t matrix_size = dimension * dimension;
