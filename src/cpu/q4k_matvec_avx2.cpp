@@ -2599,7 +2599,8 @@ void q4k_r4_accumulate_batch(
                 + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
             for (std::size_t row = 0; row < 4U; ++row) {
                 minimum_totals[token][row] +=
-                    static_cast<float>(group_minimum[row])
+                    panel.dmin[row] * activation.scale
+                    * static_cast<float>(group_minimum[row])
                     * static_cast<float>(activation_sum);
             }
 
