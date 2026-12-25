@@ -1052,6 +1052,184 @@ void q6k_rows_r4_q8k(
     }
 }
 
+
+void q6k_rows_r4_q8k_batched(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const QuantizedQ8KBlock> activations,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end) {
+    constexpr std::size_t block_elements = 256U;
+    constexpr std::size_t source_block_bytes = 210U;
+    const std::size_t blocks_per_row = columns / block_elements;
+    const std::size_t source_row_bytes = blocks_per_row * source_block_bytes;
+    const std::size_t r4_group_bytes = source_row_bytes * 4U;
+    const std::size_t groups = rows / 4U;
+    if (group_begin > group_end || group_end > groups
+        || activations.size() != batch_size * blocks_per_row
+        || batch_size == 0U || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q6_K_R4 batched execution dimensions are invalid.");
+    }
+
+    const __m256i low_nibble = _mm256_set1_epi8(0x0f);
+    const __m256i scale_nibble = _mm256_set1_epi8(0x30);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    alignas(32) static constexpr std::uint8_t shuffle_bytes[32] = {
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+    };
+    const __m256i scale_shuffle =
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(shuffle_bytes));
+
+    for (std::size_t group = group_begin; group < group_end; ++group) {
+        std::vector<std::array<float, 8>> accumulators(batch_size);
+        for (auto& accumulator : accumulators) accumulator.fill(0.0F);
+        const std::size_t group_offset = group * r4_group_bytes;
+
+        for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+            const auto block = repacked.subspan(
+                group_offset + block_index * q6k_r4_block_bytes,
+                q6k_r4_block_bytes);
+            const __m128i half_scales = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(block.data() + q6k_r4_d_offset));
+            const __m128 row_scales = _mm_cvtph_ps(half_scales);
+            const __m256 row_scales8 = _mm256_set_m128(row_scales, row_scales);
+
+            const auto* packed_scales =
+                reinterpret_cast<const std::uint8_t*>(block.data() + q6k_r4_scales_offset);
+            const __m256i t1 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 0U))),
+                scale_shuffle);
+            const __m256i t2 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 16U))),
+                scale_shuffle);
+            const __m256i t3 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 32U))),
+                scale_shuffle);
+            const __m256i t4 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 48U))),
+                scale_shuffle);
+            const __m256i s1 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t3, 0),
+                _mm256_extracti128_si256(t1, 0));
+            const __m256i s2 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t3, 1),
+                _mm256_extracti128_si256(t1, 1));
+            const __m256i s3 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t4, 0),
+                _mm256_extracti128_si256(t2, 0));
+            const __m256i s4 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t4, 1),
+                _mm256_extracti128_si256(t2, 1));
+
+            // Apply the Q6_K -32 zero-point correction once for each token,
+            // reusing the four-row scale vectors for the entire prompt batch.
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const auto& activation = activations[token * blocks_per_row + block_index];
+                if (activation.scale == 0.0F) continue;
+                const __m256i activation_sums = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(activation.sums.data()));
+                __m256i offset_sum = _mm256_setzero_si256();
+                offset_sum = _mm256_add_epi32(
+                    offset_sum, _mm256_madd_epi16(
+                        s1, _mm256_shuffle_epi32(activation_sums, 0x00)));
+                offset_sum = _mm256_add_epi32(
+                    offset_sum, _mm256_madd_epi16(
+                        s2, _mm256_shuffle_epi32(activation_sums, 0x55)));
+                offset_sum = _mm256_add_epi32(
+                    offset_sum, _mm256_madd_epi16(
+                        s3, _mm256_shuffle_epi32(activation_sums, 0xaa)));
+                offset_sum = _mm256_add_epi32(
+                    offset_sum, _mm256_madd_epi16(
+                        s4, _mm256_shuffle_epi32(activation_sums, 0xff)));
+                const __m256 negative_offset = _mm256_mul_ps(
+                    row_scales8, _mm256_set1_ps(-32.0F * activation.scale));
+                __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
+                accumulator = _mm256_fmadd_ps(
+                    negative_offset, _mm256_cvtepi32_ps(offset_sum), accumulator);
+                _mm256_storeu_ps(accumulators[token].data(), accumulator);
+            }
+
+            const auto* ql = reinterpret_cast<const __m256i*>(
+                block.data() + q6k_r4_ql_offset);
+            const auto* qh = reinterpret_cast<const __m256i*>(
+                block.data() + q6k_r4_qh_offset);
+            const auto* scale_words = reinterpret_cast<const std::uint8_t*>(
+                block.data() + q6k_r4_scales_offset);
+
+            // Unpack each 32-value Q6_K group once, then reuse that weight
+            // panel across every token in this prefill batch.
+            for (std::size_t group32 = 0; group32 < 8U; ++group32) {
+                const __m256i low1 = _mm256_loadu_si256(ql + group32 * 2U);
+                const __m256i low2 = _mm256_loadu_si256(ql + group32 * 2U + 1U);
+                const __m256i high = _mm256_loadu_si256(qh + group32);
+                const __m256i qx0 = _mm256_or_si256(
+                    _mm256_and_si256(low1, low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 4)));
+                const __m256i qx1 = _mm256_or_si256(
+                    _mm256_and_si256(low2, low_nibble),
+                    _mm256_and_si256(scale_nibble, high));
+                const __m256i qx2 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low1, 4), low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 2)));
+                const __m256i qx3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low2, 4), low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_srli_epi16(high, 2)));
+                const __m128i scale_bytes = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(scale_words + 8U * group32));
+                const __m256i scale_i32 = _mm256_cvtepi8_epi32(scale_bytes);
+
+                for (std::size_t token = 0; token < batch_size; ++token) {
+                    const auto& activation = activations[token * blocks_per_row + block_index];
+                    if (activation.scale == 0.0F) continue;
+                    const __m256i q8 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(
+                            activation.values.data() + group32 * 32U));
+                    const __m256i p01 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
+                        _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
+                    const __m256i p23 = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
+                        _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
+                    const __m256i dot_sum = _mm256_add_epi32(
+                        _mm256_madd_epi16(one16, p01),
+                        _mm256_madd_epi16(one16, p23));
+                    const __m256 scales = _mm256_mul_ps(
+                        row_scales8,
+                        _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(scale_i32),
+                            _mm256_set1_ps(activation.scale)));
+                    __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
+                    accumulator = _mm256_fmadd_ps(
+                        scales, _mm256_cvtepi32_ps(dot_sum), accumulator);
+                    _mm256_storeu_ps(accumulators[token].data(), accumulator);
+                }
+            }
+        }
+
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const __m128 four_row_result = _mm_add_ps(
+                _mm256_castps256_ps128(
+                    _mm256_loadu_ps(accumulators[token].data())),
+                _mm256_extractf128_ps(
+                    _mm256_loadu_ps(accumulators[token].data()), 1));
+            _mm_storeu_ps(
+                output.data() + (group * 4U) * batch_size + token * 1U,
+                _mm_setr_ps(
+                    _mm_cvtss_f32(four_row_result),
+                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(1,1,1,1))),
+                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(2,2,2,2))),
+                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(3,3,3,3))));
+        }
+    }
+}
 } // namespace
 
 void ggml_q6_k_repack_rows_interleaved4_avx2(
