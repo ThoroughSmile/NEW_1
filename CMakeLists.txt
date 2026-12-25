@@ -101,6 +101,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
             src/cpu/qk_tiled_matmul_avx2.cpp
             src/cpu/q8_0_matvec_avx2.cpp
             src/cpu/qwen35_recurrent_avx2.cpp
+            src/cpu/qwen35_recurrent_wy_avx2.cpp
             src/cpu/operators_f32_avx2_fma.cpp
             src/cpu/qwen35_attention_avx2.cpp
             src/cpu/qwen35_attention_tiled_avx2.cpp)
@@ -114,7 +115,8 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 src/cpu/q6k_matvec_avx2.cpp
                 src/cpu/qk_tiled_matmul_avx2.cpp
                 src/cpu/q8_0_matvec_avx2.cpp
-                src/cpu/qwen35_recurrent_avx2.cpp
+                src/cpu/qwen35_recurrent_wy_avx2.cpp
+src/cpu/qwen35_recurrent_avx2.cpp
                 src/cpu/operators_f32_avx2_fma.cpp
                 src/cpu/qwen35_attention_avx2.cpp
                 src/cpu/qwen35_attention_tiled_avx2.cpp
@@ -131,6 +133,7 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
                 PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
             set_source_files_properties(
                 src/cpu/qwen35_recurrent_avx2.cpp
+                src/cpu/qwen35_recurrent_wy_avx2.cpp
                 src/cpu/operators_f32_avx2_fma.cpp
                 src/cpu/qwen35_attention_avx2.cpp
                 src/cpu/qwen35_attention_tiled_avx2.cpp

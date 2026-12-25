@@ -342,6 +342,100 @@ void test_ssm_conv_silu_prefill_matches_separate_activation() {
         near(inplace_state.values[i], raw_state.values[i], 1.0e-7F, "in-place fused convolution-SiLU preserves raw history");
 }
 
+void test_gdn_chunkwise_wy_prefill_matches_sequential() {
+    constexpr std::size_t heads = 4, dimension = 128;
+    for (const std::size_t batch : {32U, 64U, 95U, 128U}) {
+        const std::size_t vector_size = heads * dimension;
+        const std::size_t count = vector_size * batch;
+        inference::Qwen35GatedDeltaState actual(heads, dimension);
+        inference::Qwen35GatedDeltaState expected(heads, dimension);
+        for (std::size_t i = 0; i < actual.values.size(); ++i) {
+            actual.values[i] = static_cast<float>(static_cast<int>((i * 7U) % 59U) - 29) * 0.00031F;
+        }
+        expected.values = actual.values;
+        std::vector<float> q(count), k(count), v(count), output(count), reference(count);
+        std::vector<float> gate(heads * batch), beta(heads * batch);
+        for (std::size_t feature = 0; feature < vector_size; ++feature) {
+            for (std::size_t token = 0; token < batch; ++token) {
+                const auto i = feature * batch + token;
+                q[i] = static_cast<float>(static_cast<int>((feature * 11U + token * 3U) % 67U) - 33) * 0.0011F;
+                k[i] = static_cast<float>(static_cast<int>((feature * 5U + token * 13U) % 53U) - 26) * 0.0012F;
+                v[i] = static_cast<float>(static_cast<int>((feature * 17U + token * 7U) % 71U) - 35) * 0.0010F;
+            }
+        }
+        for (std::size_t h = 0; h < heads; ++h) {
+            for (std::size_t token = 0; token < batch; ++token) {
+                gate[h * batch + token] =
+                    -0.0015F - static_cast<float>((h * 3U + token) % 11U) * 0.0006F;
+                beta[h * batch + token] =
+                    0.12F + static_cast<float>((h * 7U + token * 5U) % 61U) * 0.012F;
+            }
+        }
+        inference::qwen35_gated_delta_prefill_f32(
+            q, k, v, gate, beta, batch, actual, output);
+        std::vector<float> q_token(vector_size), k_token(vector_size), v_token(vector_size);
+        std::vector<float> g_token(heads), b_token(heads), token_output(vector_size);
+        for (std::size_t token = 0; token < batch; ++token) {
+            for (std::size_t feature = 0; feature < vector_size; ++feature) {
+                q_token[feature] = q[feature * batch + token];
+                k_token[feature] = k[feature * batch + token];
+                v_token[feature] = v[feature * batch + token];
+            }
+            for (std::size_t h = 0; h < heads; ++h) {
+                g_token[h] = gate[h * batch + token];
+                b_token[h] = beta[h * batch + token];
+            }
+            inference::qwen35_gated_delta_step_f32(
+                q_token, k_token, v_token, g_token, b_token, expected, token_output);
+            for (std::size_t feature = 0; feature < vector_size; ++feature)
+                reference[feature * batch + token] = token_output[feature];
+        }
+        for (std::size_t i = 0; i < count; ++i)
+            near(output[i], reference[i], 1.5e-4F,
+                 "chunkwise-WY GDN output matches sequential recurrence");
+        for (std::size_t i = 0; i < actual.values.size(); ++i)
+            near(actual.values[i], expected.values[i], 1.5e-4F,
+                 "chunkwise-WY GDN final state matches sequential recurrence");
+    }
+}
+
+void test_gdn_chunkwise_wy_underflow_falls_back() {
+    constexpr std::size_t heads = 2, dimension = 128, batch = 32;
+    const std::size_t vector_size = heads * dimension, count = vector_size * batch;
+    inference::Qwen35GatedDeltaState actual(heads, dimension), expected(heads, dimension);
+    for (std::size_t i = 0; i < actual.values.size(); ++i)
+        actual.values[i] = static_cast<float>(static_cast<int>((i * 3U) % 43U) - 21) * 0.0004F;
+    expected.values = actual.values;
+    std::vector<float> q(count, 0.001F), k(count, -0.002F), v(count, 0.003F);
+    std::vector<float> gate(heads * batch, -30.0F), beta(heads * batch, 0.35F);
+    std::vector<float> actual_out(count), expected_out(count);
+    inference::qwen35_gated_delta_prefill_f32(
+        q, k, v, gate, beta, batch, actual, actual_out);
+    std::vector<float> q_token(vector_size), k_token(vector_size), v_token(vector_size);
+    std::vector<float> g_token(heads), b_token(heads), token_out(vector_size);
+    for (std::size_t token = 0; token < batch; ++token) {
+        for (std::size_t f = 0; f < vector_size; ++f) {
+            q_token[f] = q[f * batch + token];
+            k_token[f] = k[f * batch + token];
+            v_token[f] = v[f * batch + token];
+        }
+        for (std::size_t h = 0; h < heads; ++h) {
+            g_token[h] = gate[h * batch + token];
+            b_token[h] = beta[h * batch + token];
+        }
+        inference::qwen35_gated_delta_step_f32(
+            q_token, k_token, v_token, g_token, b_token, expected, token_out);
+        for (std::size_t f = 0; f < vector_size; ++f)
+            expected_out[f * batch + token] = token_out[f];
+    }
+    for (std::size_t i = 0; i < count; ++i)
+        near(actual_out[i], expected_out[i], 1.0e-5F,
+             "underflowing WY chunk uses sequential fallback");
+    for (std::size_t i = 0; i < actual.values.size(); ++i)
+        near(actual.values[i], expected.values[i], 1.0e-5F,
+             "underflowing WY fallback preserves recurrent state");
+}
+
 void test_gdn_single_head_update_and_decay() {
     inference::Qwen35GatedDeltaState state(1, 2);
     const std::array<float, 2> q{1.0F, 0.0F}, k{1.0F, 0.0F}, v{2.0F, 3.0F};
@@ -453,4 +547,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_gdn_chunkwise_wy_prefill_matches_sequential();test_gdn_chunkwise_wy_underflow_falls_back();test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
