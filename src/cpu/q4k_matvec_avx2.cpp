@@ -2485,4 +2485,335 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     }
 }
 
+
+namespace {
+
+constexpr std::size_t kQ4KR4BlockBytes = 576U;
+constexpr std::size_t kQ4KSourceBlockBytes = 144U;
+constexpr std::size_t kQ4KR4ScaleHOffset = 16U;
+constexpr std::size_t kQ4KR4ScaleLOffset = 32U;
+constexpr std::size_t kQ4KR4QuantsOffset = 64U;
+
+struct Q4KR4Scales {
+    std::array<std::array<std::uint8_t, 8>, 4> scale{};
+    std::array<std::array<std::uint8_t, 8>, 4> minimum{};
+};
+
+Q4KR4Scales q4k_r4_unpack_scales(std::span<const std::byte> panel) noexcept {
+    Q4KR4Scales result;
+    const auto* low = reinterpret_cast<const std::uint8_t*>(
+        panel.data() + kQ4KR4ScaleLOffset);
+    const auto* high = reinterpret_cast<const std::uint8_t*>(
+        panel.data() + kQ4KR4ScaleHOffset);
+    for (std::size_t group = 0; group < 8U; ++group) {
+        for (std::size_t row = 0; row < 4U; ++row) {
+            const std::size_t index = group * 4U + row;
+            const std::uint8_t packed = high[index / 16U];
+            const unsigned shift = static_cast<unsigned>((index % 16U) * 4U);
+            const std::uint8_t upper = static_cast<std::uint8_t>(
+                (packed >> shift) & 0x0fU);
+            const std::uint8_t low_value = low[index];
+            result.scale[row][group] = static_cast<std::uint8_t>(
+                (low_value & 0x0fU) | ((upper & 0x03U) << 4U));
+            result.minimum[row][group] = static_cast<std::uint8_t>(
+                (low_value >> 4U) | (((upper >> 2U) & 0x03U) << 4U));
+        }
+    }
+    return result;
+}
+
+void q4k_r4_process_groups(
+    std::span<const std::byte> panel,
+    const Q4KR4Scales& unpacked,
+    const QuantizedQ8KActivationBlock& activation,
+    __m256& accumulator,
+    std::array<float, 4>& minimum_correction) noexcept {
+    const __m128i nibble_mask128 = _mm_set1_epi8(0x0f);
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+    const __m256i bits1_mask = _mm256_set1_epi8(0x0f);
+    const auto* quants = reinterpret_cast<const __m256i*>(
+        panel.data() + kQ4KR4QuantsOffset);
+
+    const __m128i d_half = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(panel.data()));
+    const __m128i dmin_half = _mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(panel.data() + 8U));
+    const __m128 d_rows = _mm_cvtph_ps(d_half);
+    const __m128 dmin_rows = _mm_cvtph_ps(dmin_half);
+    const __m256 d4 = _mm256_set_m128(d_rows, d_rows);
+
+    for (std::size_t group = 0; group < 8U; ++group) {
+        // Q4_K's minimum correction is one minimum scale times the sum of
+        // two adjacent Q8_K 16-value sub-block sums.
+        for (std::size_t row = 0; row < 4U; ++row) {
+            const int activation_sum =
+                static_cast<int>(activation.subblock_sums[group * 2U])
+                + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
+            minimum_correction[row] +=
+                static_cast<float>(unpacked.minimum[row][group])
+                * static_cast<float>(activation_sum);
+        }
+
+        const __m256i bits1 = _mm256_loadu_si256(quants + group * 2U);
+        const __m256i bits2 = _mm256_loadu_si256(quants + group * 2U + 1U);
+        const __m256i qx0 = _mm256_and_si256(bits1, bits1_mask);
+        const __m256i qx1 = _mm256_and_si256(bits2, bits1_mask);
+        const __m256i qx2 = _mm256_and_si256(_mm256_srli_epi16(bits1, 4), bits1_mask);
+        const __m256i qx3 = _mm256_and_si256(_mm256_srli_epi16(bits2, 4), bits1_mask);
+
+        // Repeat the four row scales as two adjacent int16 lanes per row.
+        // PMADDWD then produces one int32 partial sum for each output row.
+        const std::uint32_t scale_word =
+            static_cast<std::uint32_t>(unpacked.scale[0][group])
+            | (static_cast<std::uint32_t>(unpacked.scale[1][group]) << 8U)
+            | (static_cast<std::uint32_t>(unpacked.scale[2][group]) << 16U)
+            | (static_cast<std::uint32_t>(unpacked.scale[3][group]) << 24U);
+        const __m128i repeated_scales = _mm_set1_epi32(static_cast<int>(scale_word));
+        const __m128i paired_scales = _mm_cvtepu8_epi16(
+            _mm_unpacklo_epi8(repeated_scales, repeated_scales));
+        const __m256i scales_d = _mm256_broadcastsi128_si256(paired_scales);
+
+        const __m256i q8 = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(activation.values.data() + group * 32U));
+        const __m256i p01 = _mm256_add_epi16(
+            _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
+            _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
+        const __m256i p23 = _mm256_add_epi16(
+            _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
+            _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
+        const __m256i dot_pairs = _mm256_add_epi16(p01, p23);
+        const __m256i scaled_dots = _mm256_madd_epi16(scales_d, dot_pairs);
+        const __m256 contribution = _mm256_mul_ps(
+            d4, _mm256_set1_ps(activation.scale));
+        accumulator = _mm256_fmadd_ps(
+            contribution, _mm256_cvtepi32_ps(scaled_dots), accumulator);
+
+        (void)nibble_mask128;
+        (void)nibble_mask;
+    }
+}
+
+void q4k_r4_rows(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const QuantizedQ8KActivationBlock> activations,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end) {
+    const std::size_t blocks_per_row = columns / 256U;
+    const std::size_t source_row_bytes = blocks_per_row * kQ4KSourceBlockBytes;
+    const std::size_t panel_group_bytes = source_row_bytes * 4U;
+    const std::size_t row_groups = rows / 4U;
+    if (group_begin > group_end || group_end > row_groups
+        || activations.size() != batch_size * blocks_per_row
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q4_K_R4 execution dimensions are invalid.");
+    }
+
+    for (std::size_t row_group = group_begin; row_group < group_end; ++row_group) {
+        const std::size_t panel_group_offset = row_group * panel_group_bytes;
+        std::vector<std::array<float, 8>> accumulators(batch_size);
+        std::vector<std::array<float, 4>> minimum_totals(batch_size);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            accumulators[token].fill(0.0F);
+            minimum_totals[token].fill(0.0F);
+        }
+
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const auto panel = repacked.subspan(
+                panel_group_offset + block * kQ4KR4BlockBytes,
+                kQ4KR4BlockBytes);
+            const auto unpacked = q4k_r4_unpack_scales(panel);
+            const __m128i dmin_half = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(panel.data() + 8U));
+            alignas(16) float dmin_rows[4];
+            _mm_store_ps(dmin_rows, _mm_cvtph_ps(dmin_half));
+
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const auto& activation = activations[token * blocks_per_row + block];
+                __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
+                std::array<float, 4> min_correction{};
+                q4k_r4_process_groups(
+                    panel, unpacked, activation, accumulator, min_correction);
+                _mm256_storeu_ps(accumulators[token].data(), accumulator);
+                for (std::size_t row = 0; row < 4U; ++row) {
+                    minimum_totals[token][row] +=
+                        dmin_rows[row] * activation.scale * min_correction[row];
+                }
+            }
+        }
+
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const __m256 accumulated = _mm256_loadu_ps(accumulators[token].data());
+            alignas(16) float row_values[4];
+            _mm_store_ps(row_values, _mm_add_ps(
+                _mm256_castps256_ps128(accumulated),
+                _mm256_extractf128_ps(accumulated, 1)));
+            for (std::size_t row = 0; row < 4U; ++row) {
+                output[(row_group * 4U + row) * batch_size + token] =
+                    row_values[row] - minimum_totals[token][row];
+            }
+        }
+    }
+}
+
+} // namespace
+
+void ggml_q4_k_repack_rows_interleaved4_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> repacked) {
+    if (rows == 0U || rows % 4U != 0U
+        || columns == 0U || columns % 256U != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q4_K_R4 repack dimensions are invalid.");
+    }
+    const std::size_t blocks_per_row = columns / 256U;
+    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / kQ4KSourceBlockBytes
+        || rows > std::numeric_limits<std::size_t>::max()
+            / (blocks_per_row * kQ4KSourceBlockBytes)) {
+        throw std::invalid_argument("Q4_K_R4 repack size overflows size_t.");
+    }
+    const std::size_t row_bytes = blocks_per_row * kQ4KSourceBlockBytes;
+    const std::size_t required = rows * row_bytes;
+    if (encoded.size() != required || repacked.size() != required) {
+        throw std::invalid_argument("Q4_K_R4 repack spans do not match tensor dimensions.");
+    }
+
+    for (std::size_t group = 0; group < rows / 4U; ++group) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            auto panel = repacked.subspan(
+                group * panel_group_bytes + block * kQ4KR4BlockBytes,
+                kQ4KR4BlockBytes);
+            auto* out = reinterpret_cast<std::uint8_t*>(panel.data());
+            for (std::size_t row_in_group = 0; row_in_group < 4U; ++row_in_group) {
+                const std::size_t row = group * 4U + row_in_group;
+                const auto source = encoded.subspan(
+                    row * row_bytes + block * kQ4KSourceBlockBytes,
+                    kQ4KSourceBlockBytes);
+                const std::uint16_t d = q4_u16(source, 0U);
+                const std::uint16_t dmin = q4_u16(source, 2U);
+                out[row_in_group * 2U + 0U] = static_cast<std::uint8_t>(d & 0xffU);
+                out[row_in_group * 2U + 1U] = static_cast<std::uint8_t>(d >> 8U);
+                out[8U + row_in_group * 2U + 0U] =
+                    static_cast<std::uint8_t>(dmin & 0xffU);
+                out[8U + row_in_group * 2U + 1U] =
+                    static_cast<std::uint8_t>(dmin >> 8U);
+
+                const auto scales = source.subspan(4U, 12U);
+                std::array<std::uint8_t, 256> unpacked_quants{};
+                const auto* packed = reinterpret_cast<const std::uint8_t*>(
+                    source.data() + 16U);
+                for (std::size_t group64 = 0; group64 < 4U; ++group64) {
+                    for (std::size_t i = 0; i < 32U; ++i) {
+                        unpacked_quants[group64 * 64U + i] =
+                            static_cast<std::uint8_t>(packed[group64 * 32U + i] & 0x0fU);
+                        unpacked_quants[group64 * 64U + i + 32U] =
+                            static_cast<std::uint8_t>(packed[group64 * 32U + i] >> 4U);
+                    }
+                }
+
+                for (int subblock = 0; subblock < 8; ++subblock) {
+                    std::uint8_t scale = 0U, minimum = 0U;
+                    q4_get_scale_min(subblock, scales, scale, minimum);
+                    const std::size_t index =
+                        static_cast<std::size_t>(subblock) * 4U + row_in_group;
+                    out[kQ4KR4ScaleLOffset + index] =
+                        static_cast<std::uint8_t>((scale & 0x0fU) | ((minimum & 0x0fU) << 4U));
+                    const std::uint8_t upper = static_cast<std::uint8_t>(
+                        (scale >> 4U) | ((minimum >> 4U) << 2U));
+                    out[kQ4KR4ScaleHOffset + index / 16U] |=
+                        static_cast<std::uint8_t>(upper << ((index % 16U) * 4U));
+                }
+
+                for (std::size_t ib = 0; ib < 8U; ++ib) {
+                    for (std::size_t i = 0; i < 4U; ++i) {
+                        out[kQ4KR4QuantsOffset + 64U * ib + 4U * row_in_group + i + 0U] =
+                            static_cast<std::uint8_t>(
+                                unpacked_quants[32U * ib + i + 0U]
+                                | (unpacked_quants[32U * ib + i + 8U] << 4U));
+                        out[kQ4KR4QuantsOffset + 64U * ib + 4U * row_in_group + i + 16U] =
+                            static_cast<std::uint8_t>(
+                                unpacked_quants[32U * ib + i + 16U]
+                                | (unpacked_quants[32U * ib + i + 24U] << 4U));
+                        out[kQ4KR4QuantsOffset + 64U * ib + 4U * row_in_group + i + 32U] =
+                            static_cast<std::uint8_t>(
+                                unpacked_quants[32U * ib + i + 4U]
+                                | (unpacked_quants[32U * ib + i + 12U] << 4U));
+                        out[kQ4KR4QuantsOffset + 64U * ib + 4U * row_in_group + i + 48U] =
+                            static_cast<std::uint8_t>(
+                                unpacked_quants[32U * ib + i + 20U]
+                                | (unpacked_quants[32U * ib + i + 28U] << 4U));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_q4_k_matmul_interleaved4_f32_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (rows == 0U || rows % 4U != 0U
+        || columns == 0U || columns % 256U != 0U
+        || batch_size == 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q4_K_R4 batched matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(12U, rows * columns);
+    if (!required || repacked.size() != *required) {
+        throw std::invalid_argument("Q4_K_R4 batched matrix payload size is invalid.");
+    }
+    const std::size_t blocks_per_row = columns / 256U;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+        throw std::invalid_argument("Q4_K_R4 activation count overflows size_t.");
+    }
+    std::vector<QuantizedQ8KActivationBlock> activations(batch_size * blocks_per_row);
+    alignas(32) std::array<float, 256> activation_column{};
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                const float value =
+                    input[(block * 256U + feature) * batch_size + token];
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument("Q4_K_R4 batched input contains a non-finite activation.");
+                }
+                activation_column[feature] = value;
+            }
+            activations[token * blocks_per_row + block] =
+                quantize_q8k_activation_block(activation_column);
+        }
+    }
+
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t groups = rows / 4U;
+    const std::size_t operations = rows * columns * batch_size;
+    const auto run_groups = [&](std::size_t begin, std::size_t end) {
+        q4k_r4_rows(
+            repacked, rows, columns, activations,
+            batch_size, output, begin, end);
+    };
+    if (pool.concurrency() > 1U && operations >= 750'000U
+        && groups >= pool.concurrency() * 2U) {
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (groups + pool.concurrency() * 4U - 1U)
+                / (pool.concurrency() * 4U));
+        pool.parallel_for(groups, grain, run_groups);
+    } else {
+        run_groups(0U, groups);
+    }
+}
+
+
 } // namespace inference
