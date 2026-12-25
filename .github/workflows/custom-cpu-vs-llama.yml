@@ -37,6 +37,16 @@ jobs:
           path: llama-cpp-baseline
           key: custom-cpu-vs-llama-windows-d5805a310531ead22814f7be4c148252bb0bcb4b-avx2-v2
 
+      - name: Align llama.cpp submodule with the verified reference revision
+        shell: pwsh
+        run: |
+          git -C third_party/llama.cpp fetch --depth 1 origin d5805a310531ead22814f7be4c148252bb0bcb4b
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch the pinned llama.cpp revision." }
+          git -C third_party/llama.cpp checkout --detach d5805a310531ead22814f7be4c148252bb0bcb4b
+          if ($LASTEXITCODE -ne 0) { throw "Could not select the pinned llama.cpp revision." }
+          $Actual = (git -C third_party/llama.cpp rev-parse HEAD).Trim()
+          if ($Actual -ne "d5805a310531ead22814f7be4c148252bb0bcb4b") { throw "Wrong llama.cpp revision: $Actual" }
+
       - name: Apply validated native CPU optimization patch
         shell: bash
         run: |
