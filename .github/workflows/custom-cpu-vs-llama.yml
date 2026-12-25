@@ -46,10 +46,10 @@ jobs:
       - name: Build and run Gated DeltaNet CPU parity test
         shell: pwsh
         run: |
-          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests
-          if ($LASTEXITCODE -ne 0) { throw "Recurrent parity test build failed." }
-          ctest --test-dir build -C Release --output-on-failure -R "^inference_qwen35_recurrent_tests$"
-          if ($LASTEXITCODE -ne 0) { throw "Recurrent parity test failed." }
+          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests inference_qwen35_attention_tests
+          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU parity test build failed." }
+          ctest --test-dir build -C Release --output-on-failure -R "^inference_qwen35_(recurrent|attention)_tests$"
+          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU parity tests failed." }
       - name: Download and verify the matched Qwen3.5 model
         shell: bash
         run: |

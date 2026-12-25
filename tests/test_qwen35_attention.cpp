@@ -42,7 +42,7 @@ void test_tiled_attention_matches_scalar_causal_reference(){
  std::vector<float> q(batch*qh*d),k(context*kvh*d),v(context*kvh*d),actual(q.size()),expected(q.size());
  for(std::size_t i=0;i<q.size();++i)q[i]=static_cast<float>(static_cast<int>((i*17U+3U)%67U)-33)*0.0017F;
  for(std::size_t i=0;i<k.size();++i){k[i]=static_cast<float>(static_cast<int>((i*11U+5U)%71U)-35)*0.0013F;v[i]=static_cast<float>(static_cast<int>((i*23U+7U)%83U)-41)*0.0011F;}
- if(!inference::qwen35_attention_prefill_grouped_avx2(q,k,v,context,initial,batch,actual))return;
+ require(inference::qwen35_attention_prefill_grouped_avx2(q,k,v,context,initial,batch,actual),"AVX2 tiled attention test path must execute on the x64 test runner");
  std::vector<float> scores(context);
  for(std::size_t t=0;t<batch;++t)for(std::size_t h=0;h<qh;++h){
   const std::size_t kv=h/4,valid=initial+t+1;const float* query=q.data()+(t*qh+h)*d;
