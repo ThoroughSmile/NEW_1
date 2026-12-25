@@ -17,19 +17,6 @@ namespace {
 constexpr std::size_t kMetadataBytes = 1024U * 1024U;
 constexpr std::size_t kGraphNodeCapacity = 32U;
 
-struct ContextGuard {
-    ggml_context* context{nullptr};
-    ~ContextGuard() {
-        if (context) ggml_free(context);
-    }
-};
-
-bool supported_quant_type(std::uint32_t type) noexcept {
-    return type == GGML_TYPE_Q8_0
-        || type == GGML_TYPE_Q4_K
-        || type == GGML_TYPE_Q5_K
-        || type == GGML_TYPE_Q6_K;
-}
 
 bool valid_shape(
     std::uint32_t type,
@@ -49,25 +36,28 @@ bool valid_shape(
         && payload.size() == row_bytes * rows;
 }
 
-ggml_context* create_metadata_context(ContextGuard& guard) {
-    ggml_init_params params{};
-    params.mem_size = kMetadataBytes;
-    params.mem_buffer = nullptr;
-    params.no_alloc = true;
-    guard.context = ggml_init(params);
-    return guard.context;
-}
-
 struct UpstreamCpuExecutor {
     ggml_threadpool* threadpool{nullptr};
+    ggml_context* context{nullptr};
     std::mutex dispatch_mutex;
+    std::vector<std::uint8_t> work;
+    std::vector<float> input_scratch;
+    std::vector<float> result_scratch;
+    std::vector<float> first_result_scratch;
+    std::vector<float> second_result_scratch;
 
     UpstreamCpuExecutor() {
         auto params = ggml_threadpool_params_default(4);
         threadpool = ggml_threadpool_new(&params);
+        ggml_init_params metadata{};
+        metadata.mem_size = kMetadataBytes;
+        metadata.mem_buffer = nullptr;
+        metadata.no_alloc = true;
+        context = ggml_init(metadata);
     }
 
     ~UpstreamCpuExecutor() {
+        if (context) ggml_free(context);
         if (threadpool) ggml_threadpool_free(threadpool);
     }
 };
@@ -77,29 +67,23 @@ UpstreamCpuExecutor& upstream_cpu_executor() {
     return executor;
 }
 
-bool compute_graph(ggml_cgraph* graph, std::size_t threads) {
-    if (!graph || threads != 4U) return false;
-    auto& executor = upstream_cpu_executor();
-    if (!executor.threadpool) return false;
+bool compute_graph(UpstreamCpuExecutor& executor, ggml_cgraph* graph) {
+    if (!graph || !executor.threadpool) return false;
 
-    // ggml's CPU backend normally creates a disposable worker pool when no
-    // threadpool is supplied. Reuse one persistent four-thread pool instead.
-    std::lock_guard lock(executor.dispatch_mutex);
-    auto plan = ggml_graph_plan(
-        graph, static_cast<int>(threads), executor.threadpool);
-    std::vector<std::uint8_t> work(plan.work_size);
-    plan.work_data = work.empty() ? nullptr : work.data();
+    auto plan = ggml_graph_plan(graph, 4, executor.threadpool);
+    if (executor.work.size() < plan.work_size) {
+        executor.work.resize(plan.work_size);
+    }
+    plan.work_data = executor.work.empty() ? nullptr : executor.work.data();
     return ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS;
 }
 
 void report_upstream_kernel_use() noexcept {
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!reported.test_and_set(std::memory_order_relaxed)) {
-        std::fputs("NEW1_GGML_CPU_MATMUL=active\\n", stderr);
+        std::fputs("NEW1_GGML_CPU_MATMUL=active\n", stderr);
     }
 }
-
-} // namespace
 
 bool ggml_cpu_matmul(
     std::span<const std::byte> weights,
@@ -121,9 +105,11 @@ bool ggml_cpu_matmul(
     }
 
     try {
-        ContextGuard guard;
-        auto* ctx = create_metadata_context(guard);
-        if (!ctx) return false;
+        auto& executor = upstream_cpu_executor();
+        if (!executor.context || !executor.threadpool) return false;
+        std::lock_guard lock(executor.dispatch_mutex);
+        ggml_reset(executor.context);
+        auto* ctx = executor.context;
 
         auto* weight = ggml_new_tensor_2d(
             ctx, static_cast<enum ggml_type>(ggml_type),
@@ -141,7 +127,8 @@ bool ggml_cpu_matmul(
 
         // NEW_1 stores activations feature-major/token-inner, while ggml's
         // [K, N] tensors store each token's K features contiguously.
-        std::vector<float> ggml_input(input.size());
+        auto& ggml_input = executor.input_scratch;
+        ggml_input.resize(input.size());
         for (std::size_t token = 0; token < batch_size; ++token) {
             for (std::size_t feature = 0; feature < input_features; ++feature) {
                 ggml_input[token * input_features + feature] =
@@ -152,14 +139,15 @@ bool ggml_cpu_matmul(
 
         auto* projected = ggml_mul_mat(ctx, weight, activation);
         if (!projected) return false;
-        std::vector<float> result(output.size());
+        auto& result = executor.result_scratch;
+        result.resize(output.size());
         projected->data = result.data();
 
         auto* graph = ggml_new_graph_custom(ctx, kGraphNodeCapacity, false);
         if (!graph) return false;
         ggml_build_forward_expand(graph, projected);
 
-        if (!compute_graph(graph, threads)) return false;
+        if (threads != 4U || !compute_graph(executor, graph)) return false;
 
         // ggml output is token-major/row-inner; transpose back to NEW_1's
         // feature-major/token-inner activation layout.
@@ -204,9 +192,11 @@ bool ggml_cpu_matmul_concat(
     }
 
     try {
-        ContextGuard guard;
-        auto* ctx = create_metadata_context(guard);
-        if (!ctx) return false;
+        auto& executor = upstream_cpu_executor();
+        if (!executor.context || !executor.threadpool || threads != 4U) return false;
+        std::lock_guard lock(executor.dispatch_mutex);
+        ggml_reset(executor.context);
+        auto* ctx = executor.context;
 
         auto* activation = ggml_new_tensor_2d(
             ctx, GGML_TYPE_F32,
@@ -222,7 +212,8 @@ bool ggml_cpu_matmul_concat(
             static_cast<std::int64_t>(second_rows));
         if (!activation || !first_weight || !second_weight) return false;
 
-        std::vector<float> ggml_input(input.size());
+        auto& ggml_input = executor.input_scratch;
+        ggml_input.resize(input.size());
         for (std::size_t token = 0; token < batch_size; ++token) {
             for (std::size_t feature = 0; feature < input_features; ++feature) {
                 ggml_input[token * input_features + feature] =
@@ -237,8 +228,10 @@ bool ggml_cpu_matmul_concat(
         auto* second_projected = ggml_mul_mat(ctx, second_weight, activation);
         if (!first_projected || !second_projected) return false;
 
-        std::vector<float> first_result(first_output_count);
-        std::vector<float> second_result(output.size() - first_output_count);
+        auto& first_result = executor.first_result_scratch;
+        first_result.resize(first_output_count);
+        auto& second_result = executor.second_result_scratch;
+        second_result.resize(output.size() - first_output_count);
         first_projected->data = first_result.data();
         second_projected->data = second_result.data();
 
@@ -247,7 +240,7 @@ bool ggml_cpu_matmul_concat(
         ggml_build_forward_expand(graph, first_projected);
         ggml_build_forward_expand(graph, second_projected);
 
-        if (!compute_graph(graph, threads)) return false;
+        if (!compute_graph(executor, graph)) return false;
 
         for (std::size_t token = 0; token < batch_size; ++token) {
             for (std::size_t row = 0; row < first_rows; ++row) {
