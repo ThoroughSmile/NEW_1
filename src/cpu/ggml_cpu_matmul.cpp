@@ -92,9 +92,19 @@ bool ggml_cpu_matmul(
         if (!weight || !activation) return false;
 
         // GGUF tensor payloads are already aligned and stored in ggml's native
-        // block layout. Keep them zero-copy; the source model owns their bytes.
+        // block layout. Keep the quantized weights zero-copy.
         weight->data = const_cast<std::byte*>(weights.data());
-        activation->data = const_cast<float*>(input.data());
+
+        // NEW_1 stores activations feature-major/token-inner, while ggml's
+        // [K, N] tensors store each token's K features contiguously.
+        std::vector<float> ggml_input(input.size());
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t feature = 0; feature < input_features; ++feature) {
+                ggml_input[token * input_features + feature] =
+                    input[feature * batch_size + token];
+            }
+        }
+        activation->data = ggml_input.data();
 
         auto* projected = ggml_mul_mat(ctx, weight, activation);
         if (!projected) return false;
@@ -113,7 +123,14 @@ bool ggml_cpu_matmul(
             return false;
         }
 
-        std::copy(result.begin(), result.end(), output.begin());
+        // ggml output is token-major/row-inner; transpose back to NEW_1's
+        // feature-major/token-inner activation layout.
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t row = 0; row < output_features; ++row) {
+                output[row * batch_size + token] =
+                    result[token * output_features + row];
+            }
+        }
         return true;
     } catch (...) {
         return false;
@@ -166,7 +183,14 @@ bool ggml_cpu_matmul_concat(
             static_cast<std::int64_t>(second_rows));
         if (!activation || !first_weight || !second_weight) return false;
 
-        activation->data = const_cast<float*>(input.data());
+        std::vector<float> ggml_input(input.size());
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t feature = 0; feature < input_features; ++feature) {
+                ggml_input[token * input_features + feature] =
+                    input[feature * batch_size + token];
+            }
+        }
+        activation->data = ggml_input.data();
         first_weight->data = const_cast<std::byte*>(first_weights.data());
         second_weight->data = const_cast<std::byte*>(second_weights.data());
 
@@ -192,9 +216,16 @@ bool ggml_cpu_matmul_concat(
             return false;
         }
 
-        std::copy(first_result.begin(), first_result.end(), output.begin());
-        std::copy(second_result.begin(), second_result.end(),
-                  output.begin() + static_cast<std::ptrdiff_t>(first_output_count));
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t row = 0; row < first_rows; ++row) {
+                output[row * batch_size + token] =
+                    first_result[token * first_rows + row];
+            }
+            for (std::size_t row = 0; row < second_rows; ++row) {
+                output[first_output_count + row * batch_size + token] =
+                    second_result[token * second_rows + row];
+            }
+        }
         return true;
     } catch (...) {
         return false;
