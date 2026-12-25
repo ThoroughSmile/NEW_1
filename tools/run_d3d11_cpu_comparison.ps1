@@ -200,6 +200,13 @@ try {
     Write-Summary "D3D11 test class: $deviceClass"
     Write-Summary "D3D11 adapter filter: $deviceFilter"
 
+    if ($deviceClass -eq "Software WARP (not a physical GPU)") {
+        $PromptTokens = [Math]::Min($PromptTokens, 64)
+        $GenerationTokens = [Math]::Min($GenerationTokens, 16)
+        $Repetitions = 1
+        Write-Summary "WARP sample reduced: prompt=$PromptTokens, decode=$GenerationTokens, repetitions=$Repetitions (software-only smoke comparison)."
+    }
+
     $commonArgs = @(
         "-m", $modelPath,
         "-p", "$PromptTokens",
