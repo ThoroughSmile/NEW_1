@@ -38,8 +38,9 @@ jobs:
           key: custom-cpu-vs-llama-windows-d5805a310531ead22814f7be4c148252bb0bcb4b-avx2-v2
 
       - name: Apply validated native CPU optimization patch
-        shell: pwsh
+        shell: bash
         run: |
+          set -euo pipefail
           python - <<'PY'
           import base64, hashlib, lzma, pathlib, subprocess
           parts = [
@@ -62,7 +63,6 @@ jobs:
           subprocess.run(["git", "apply", str(path)], check=True)
           print(f"Applied native CPU optimization patch: {actual}; {len(patch)} bytes")
           PY
-          if ($LASTEXITCODE -ne 0) { throw "Native CPU optimization patch application failed." }
 
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
