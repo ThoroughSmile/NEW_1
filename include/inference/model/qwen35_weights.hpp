@@ -65,8 +65,12 @@ public:
         std::span<float> output);
 
     [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
+    [[nodiscard]] bool upstream_ggml_cpu_matmul_enabled() const noexcept;
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
         return q4k_interleaved8_cached_bytes_;
+    }
+    [[nodiscard]] std::uint64_t q6k_interleaved4_cached_bytes() const noexcept {
+        return q6k_interleaved4_cached_bytes_;
     }
     [[nodiscard]] std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>
         decoded_cache_by_ggml_type() const;
@@ -87,6 +91,9 @@ private:
     // Lazy packed rows for the AVX2 8x8 Q4_K single-token decode kernel.
     std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved8_cache_;
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
+    // Lazy IK-style four-row packed Q6_K matrices used by the AVX2 decode kernel.
+    std::map<std::string, std::vector<std::byte>, std::less<>> q6k_interleaved4_cache_;
+    std::uint64_t q6k_interleaved4_cached_bytes_{0};
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_interleaved8_pair_cache_;
