@@ -15,7 +15,9 @@
 
 #include <limits>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -575,7 +577,7 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_GGML_CPU_MATMUL
         // For batched prompt projections, use the mature ggml CPU GEMM path.
         // Keep NEW_1's measured AVX2 matvec kernels for single-token decode.
-        if (batch_size >= 8U && descriptor->ggml_type == 12U
+        if (batch_size >= 8U && batch_size < 64U && descriptor->ggml_type == 12U
             && ggml_cpu_matmul(
                 payload, descriptor->ggml_type,
                 input_features, output_features,
@@ -617,9 +619,14 @@ void Qwen35WeightStore::linear(
                 // tiled Q4_K path. The packed-row batched kernel remains available
                 // for smaller batches, where it avoids the expanded weight panel.
                 // Benchmark gate: test the upstream 8-token tiled minimum on individual Q4_K/Q6_K projections.
-                if (batch_size >= 8U) {
-                    // Retain the measured 2x8 paired-row tiled kernel for long
-                    // prefill batches; the packed-row route was slower end to end.
+                if (batch_size >= 64U) {
+                    // Long prompts use the native 2x8 paired-row tiled kernel:
+                    // previous end-to-end tests showed it outperforming the
+                    // generic repacked GEMM at these batch sizes.
+                    static std::atomic_flag reported_q4_tiled = ATOMIC_FLAG_INIT;
+                    if (!reported_q4_tiled.test_and_set(std::memory_order_relaxed)) {
+                        std::fputs("NEW1_NATIVE_Q4K_TILED=active\\n", stderr);
+                    }
                     ggml_q4_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
