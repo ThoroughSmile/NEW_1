@@ -750,6 +750,34 @@ void Qwen35WeightStore::linear(
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
                 if (batch_size >= 8U) {
+                    // Reuse the same four-row interleaved Q6_K cache for
+                    // prompt prefill. Each packed weight panel is decoded once
+                    // and shared across all tokens in the batch.
+                    constexpr std::uint64_t max_q6k_r4_cache_bytes =
+                        2ULL * 1024ULL * 1024ULL * 1024ULL;
+                    if (output_features % 4U == 0U) {
+                        auto cached = q6k_interleaved4_cache_.find(weight_name);
+                        if (cached == q6k_interleaved4_cache_.end()
+                            && q6k_interleaved4_cached_bytes_ <= max_q6k_r4_cache_bytes
+                            && payload.size() <= max_q6k_r4_cache_bytes
+                                - q6k_interleaved4_cached_bytes_) {
+                            std::vector<std::byte> repacked(payload.size());
+                            ggml_q6_k_repack_rows_interleaved4_avx2(
+                                payload, output_features, input_features, repacked);
+                            auto inserted = q6k_interleaved4_cache_.emplace(
+                                std::string(weight_name), std::move(repacked));
+                            cached = inserted.first;
+                            if (inserted.second) {
+                                q6k_interleaved4_cached_bytes_ += cached->second.size();
+                            }
+                        }
+                        if (cached != q6k_interleaved4_cache_.end()) {
+                            ggml_q6_k_matmul_interleaved4_f32_avx2(
+                                cached->second, output_features, input_features,
+                                input, batch_size, output);
+                            return;
+                        }
+                    }
                     ggml_q6_k_matmul_tiled_avx2(
                         payload, output_features, input_features, input, batch_size, output);
                     return;
