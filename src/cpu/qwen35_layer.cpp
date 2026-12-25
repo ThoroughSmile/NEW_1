@@ -460,9 +460,8 @@ void qwen35_recurrent_block_prefill_f32(
 
     // Causal convolution is independent across channels. Process the full
     // prompt in channel-parallel AVX2 tiles, then consume Q/K/V in token order.
-    qwen35_ssm_conv_prefill_f32(
+    qwen35_ssm_conv_prefill_silu_f32(
         qkv_all, convolution, batch_size, state.convolution, qkv_all);
-    silu_f32(qkv_all, qkv_all);
 
     for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t feature = 0; feature < qkv_size; ++feature) {

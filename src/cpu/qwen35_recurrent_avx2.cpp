@@ -12,6 +12,54 @@
 namespace inference {
 namespace {
 
+
+inline __m256 exp_approx_ps(__m256 x) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256 half = _mm256_set1_ps(0.5F);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341F);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375F);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4F);
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.3762626647949F));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949F));
+    __m256 fx = _mm256_fmadd_ps(x, log2e, half);
+    const __m256i exponent_integer = _mm256_cvttps_epi32(fx);
+    const __m256 rounded = _mm256_cvtepi32_ps(exponent_integer);
+    const __m256 adjust = _mm256_and_ps(_mm256_cmp_ps(rounded, fx, _CMP_GT_OQ), one);
+    fx = _mm256_sub_ps(rounded, adjust);
+    x = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    x = _mm256_fnmadd_ps(fx, ln2_lo, x);
+    const __m256 square = _mm256_mul_ps(x, x);
+    __m256 polynomial = _mm256_set1_ps(1.9875691500e-4F);
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(1.3981999507e-3F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(8.3334519073e-3F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(4.1665795894e-2F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(1.6666665459e-1F));
+    polynomial = _mm256_fmadd_ps(polynomial, x, _mm256_set1_ps(5.0000001201e-1F));
+    polynomial = _mm256_add_ps(_mm256_fmadd_ps(polynomial, square, x), one);
+    __m256i exponent = _mm256_add_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(127));
+    exponent = _mm256_slli_epi32(exponent, 23);
+    return _mm256_mul_ps(polynomial, _mm256_castsi256_ps(exponent));
+}
+inline __m256 sigmoid_approx_ps(__m256 x) noexcept {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256 two = _mm256_set1_ps(2.0F);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+    const __m256 absolute = _mm256_andnot_ps(sign_mask, x);
+    const __m256 exponential = exp_approx_ps(_mm256_sub_ps(zero, absolute));
+    const __m256 denominator = _mm256_add_ps(one, exponential);
+    __m256 inverse = _mm256_rcp_ps(denominator);
+    inverse = _mm256_mul_ps(inverse, _mm256_fnmadd_ps(denominator, inverse, two));
+    const __m256 negative_result = _mm256_mul_ps(exponential, inverse);
+    return _mm256_blendv_ps(negative_result, inverse, _mm256_cmp_ps(x, zero, _CMP_GE_OQ));
+}
+inline float silu_scalar(float x) noexcept {
+    const float exponential = std::exp(-std::fabs(x));
+    const float sigmoid = x >= 0.0F ? 1.0F / (1.0F + exponential)
+                                    : exponential / (1.0F + exponential);
+    return x * sigmoid;
+}
+
 float horizontal_sum(__m256 value) noexcept {
     const __m128 low = _mm256_castps256_ps128(value);
     const __m128 high = _mm256_extractf128_ps(value, 1);
@@ -412,7 +460,8 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
     std::span<const float> packed_kernel_weights,
     std::size_t batch_size,
     Qwen35ConvState& state,
-    std::span<float> output) {
+    std::span<float> output,
+    bool apply_silu) {
     constexpr std::size_t history_size = 3U;
     constexpr std::size_t token_tile = 8U;
     const std::size_t channels = state.channels;
@@ -459,6 +508,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     sum = _mm256_fmadd_ps(x1, w1, sum);
                     sum = _mm256_fmadd_ps(x2, w2, sum);
                     sum = _mm256_fmadd_ps(x3, w3, sum);
+                    if (apply_silu) sum = _mm256_mul_ps(sum, sigmoid_approx_ps(sum));
                     _mm256_storeu_ps(output.data() + offset + token, sum);
 
                     carry[0] = rolling[history_size + 5U];
@@ -475,7 +525,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     sum += carry[1] * weight1;
                     sum += carry[2] * weight2;
                     sum += current * weight3;
-                    output[offset + token] = sum;
+                    output[offset + token] = apply_silu ? silu_scalar(sum) : sum;
                     carry[0] = carry[1];
                     carry[1] = carry[2];
                     carry[2] = current;
@@ -495,7 +545,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     sum += tap1 * weight1;
                     sum += tap2 * weight2;
                     sum += input[offset + token] * weight3;
-                    output[offset + token] = sum;
+                    output[offset + token] = apply_silu ? silu_scalar(sum) : sum;
                 }
 
                 std::size_t token = history_size;
@@ -512,6 +562,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     sum = _mm256_fmadd_ps(x1, w1, sum);
                     sum = _mm256_fmadd_ps(x2, w2, sum);
                     sum = _mm256_fmadd_ps(x3, w3, sum);
+                    if (apply_silu) sum = _mm256_mul_ps(sum, sigmoid_approx_ps(sum));
                     _mm256_storeu_ps(output.data() + offset + token, sum);
                 }
                 for (; token < batch_size; ++token) {
@@ -520,7 +571,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     sum += input[offset + token - 2U] * weight1;
                     sum += input[offset + token - 1U] * weight2;
                     sum += input[offset + token] * weight3;
-                    output[offset + token] = sum;
+                    output[offset + token] = apply_silu ? silu_scalar(sum) : sum;
                 }
 
                 const std::size_t saved_count = std::min(batch_size, history_size);

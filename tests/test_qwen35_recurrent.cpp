@@ -304,6 +304,44 @@ void test_ssm_conv_batch_matches_token_steps() {
     }
 }
 
+void test_ssm_conv_silu_prefill_matches_separate_activation() {
+    constexpr std::size_t channels = 6144U, batch = 140U, kernel = 4U;
+    std::vector<float> weights(channels * kernel), input(channels * batch);
+    std::vector<float> raw_output(channels * batch), expected(channels * batch), actual(channels * batch);
+    std::vector<float> initial_history(channels * (kernel - 1U));
+    for (std::size_t channel = 0; channel < channels; ++channel) {
+        for (std::size_t tap = 0; tap < kernel; ++tap)
+            weights[channel * kernel + tap] =
+                static_cast<float>(static_cast<int>((channel * 3U + tap * 11U) % 37U) - 18) * 0.0027F;
+        for (std::size_t token = 0; token < batch; ++token)
+            input[channel * batch + token] =
+                static_cast<float>(static_cast<int>((channel * 13U + token * 7U) % 61U) - 30) * 0.0019F;
+    }
+    for (std::size_t i = 0; i < initial_history.size(); ++i)
+        initial_history[i] = static_cast<float>(static_cast<int>((i * 5U) % 41U) - 20) * 0.0021F;
+    inference::Qwen35ConvState raw_state(channels, kernel), fused_state(channels, kernel), inplace_state(channels, kernel);
+    raw_state.values = initial_history;
+    fused_state.values = initial_history;
+    inplace_state.values = initial_history;
+    inference::qwen35_ssm_conv_prefill_f32(input, weights, batch, raw_state, raw_output);
+    for (std::size_t i = 0; i < raw_output.size(); ++i) {
+        const float x = raw_output[i], e = std::exp(-std::fabs(x));
+        expected[i] = x * (x >= 0.0F ? 1.0F / (1.0F + e) : e / (1.0F + e));
+    }
+    inference::qwen35_ssm_conv_prefill_silu_f32(input, weights, batch, fused_state, actual);
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        near(actual[i], expected[i], 2.0e-6F, "fused convolution-SiLU matches separate activation");
+    for (std::size_t i = 0; i < raw_state.values.size(); ++i)
+        near(fused_state.values[i], raw_state.values[i], 1.0e-7F, "fused convolution-SiLU preserves raw history");
+    std::vector<float> inplace = input;
+    inference::qwen35_ssm_conv_prefill_silu_f32(
+        std::span<const float>(inplace), weights, batch, inplace_state, std::span<float>(inplace));
+    for (std::size_t i = 0; i < inplace.size(); ++i)
+        near(inplace[i], expected[i], 2.0e-6F, "in-place fused convolution-SiLU matches separate activation");
+    for (std::size_t i = 0; i < fused_state.values.size(); ++i)
+        near(inplace_state.values[i], raw_state.values[i], 1.0e-7F, "in-place fused convolution-SiLU preserves raw history");
+}
+
 void test_gdn_single_head_update_and_decay() {
     inference::Qwen35GatedDeltaState state(1, 2);
     const std::array<float, 2> q{1.0F, 0.0F}, k{1.0F, 0.0F}, v{2.0F, 3.0F};
@@ -415,4 +453,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

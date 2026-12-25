@@ -1,4 +1,5 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #ifndef INFERENCE_HAS_GGML_CPU_GDN
 #define INFERENCE_HAS_GGML_CPU_GDN 0
@@ -52,7 +53,8 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
     std::span<const float> kernel_weights,
     std::size_t batch_size,
     Qwen35ConvState& state,
-    std::span<float> output);
+    std::span<float> output,
+    bool apply_silu);
 #endif
 
 namespace {
@@ -368,12 +370,13 @@ void qwen35_ssm_conv_step_f32(
     std::copy(input.begin(), input.end(), state.values.begin() + static_cast<std::ptrdiff_t>(last_offset));
 }
 
-void qwen35_ssm_conv_prefill_f32(
+static void qwen35_ssm_conv_prefill_impl(
     std::span<const float> input,
     std::span<const float> kernel_weights,
     std::size_t batch_size,
     Qwen35ConvState& state,
-    std::span<float> output) {
+    std::span<float> output,
+    bool apply_silu) {
     if (state.channels == 0 || state.kernel_size < 2 || batch_size == 0
         || batch_size > std::numeric_limits<std::size_t>::max() / state.channels) {
         throw std::invalid_argument("SSM convolution prefill dimensions are invalid.");
@@ -407,7 +410,7 @@ void qwen35_ssm_conv_prefill_f32(
             state.kernel_weights_cached = true;
         }
         qwen35_ssm_conv_prefill_f32_avx2_unchecked(
-            input, state.packed_kernel_weights, batch_size, state, output);
+            input, state.packed_kernel_weights, batch_size, state, output, apply_silu);
         return;
     }
 #endif
@@ -418,10 +421,29 @@ void qwen35_ssm_conv_prefill_f32(
             input_token[channel] = input[channel * batch_size + token];
         }
         qwen35_ssm_conv_step_f32(input_token, kernel_weights, state, output_token);
+        if (apply_silu) silu_f32(output_token, output_token);
         for (std::size_t channel = 0; channel < state.channels; ++channel) {
             output[channel * batch_size + token] = output_token[channel];
         }
     }
 }
+void qwen35_ssm_conv_prefill_f32(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output) {
+    qwen35_ssm_conv_prefill_impl(input, kernel_weights, batch_size, state, output, false);
+}
+
+void qwen35_ssm_conv_prefill_silu_f32(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output) {
+    qwen35_ssm_conv_prefill_impl(input, kernel_weights, batch_size, state, output, true);
+}
+
 
 } // namespace inference
