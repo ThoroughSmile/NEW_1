@@ -71,6 +71,13 @@ void qwen35_attention_dot4_f32(
     const std::array<std::span<const float>, 4>& queries,
     std::span<const float> key,
     std::array<float, 4>& scores);
+// Tiled grouped-query online-softmax attention for Qwen3.5 prefill.
+bool qwen35_attention_prefill_grouped_avx2(
+    std::span<const float> queries, std::span<const float> keys,
+    std::span<const float> values, std::size_t max_context,
+    std::size_t initial_position, std::size_t batch_size,
+    std::span<float> output);
+
 void qwen35_attention_weighted_accumulate4_f32(
     const std::array<std::span<float>, 4>& outputs,
     std::span<const float> value,

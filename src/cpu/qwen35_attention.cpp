@@ -20,6 +20,9 @@ void qwen35_attention_dot4_f32_avx2(
 void qwen35_attention_weighted_accumulate4_f32_avx2(
     const std::array<std::span<float>, 4>&,
     std::span<const float>, const std::array<float, 4>&);
+bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
+    std::span<const float>, std::span<const float>, std::span<const float>,
+    std::size_t, std::size_t, std::span<float>);
 }
 #endif
 
@@ -308,6 +311,30 @@ void qwen35_attention_dot4_f32(
         }
         scores[head] = sum;
     }
+}
+
+bool qwen35_attention_prefill_grouped_avx2(
+    std::span<const float> queries, std::span<const float> keys,
+    std::span<const float> values, std::size_t max_context,
+    std::size_t initial_position, std::size_t batch_size,
+    std::span<float> output) {
+#if INFERENCE_HAS_AVX2_KERNEL
+    constexpr std::size_t qh=8U, kvh=2U, d=256U;
+    if (initial_position > max_context || batch_size > max_context-initial_position
+        || queries.size()!=batch_size*qh*d || keys.size()!=max_context*kvh*d
+        || values.size()!=keys.size() || output.size()!=queries.size()) {
+        throw std::invalid_argument("Tiled Qwen3.5 attention spans or dimensions are invalid.");
+    }
+    static const CpuCapabilities caps=detect_cpu_capabilities();
+    if (batch_size<16U || caps.avx2!=FeatureSupport::Supported
+        || caps.fma!=FeatureSupport::Supported) return false;
+    return qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
+        queries,keys,values,initial_position,batch_size,output);
+#else
+    (void)queries;(void)keys;(void)values;(void)max_context;
+    (void)initial_position;(void)batch_size;(void)output;
+    return false;
+#endif
 }
 
 void qwen35_attention_weighted_accumulate4_f32(
@@ -672,12 +699,15 @@ void qwen35_full_attention_block_prefill_f32(
         }
     };
 
-    if (batch_size >= pool.concurrency() * 2U && pool.concurrency() > 1U) {
+    const bool tiled_attention_done=qwen35_attention_prefill_grouped_avx2(
+        queries_batch,state.keys,state.values,state.max_context,
+        initial_position,batch_size,attended_batch);
+    if (!tiled_attention_done && batch_size >= pool.concurrency() * 2U && pool.concurrency() > 1U) {
         const std::size_t grain = std::max<std::size_t>(
             1U, (batch_size + pool.concurrency() * 4U - 1U)
                 / (pool.concurrency() * 4U));
         pool.parallel_for(batch_size, grain, attend_tokens);
-    } else {
+    } else if (!tiled_attention_done) {
         attend_tokens(0U, batch_size);
     }
 

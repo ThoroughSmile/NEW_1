@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -36,6 +37,23 @@ inference::GGUFLoadedModel make_weights(){
 }
 inference::Qwen35Config config(){inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;c.attention_head_count=8;c.attention_head_count_kv=2;c.attention_key_length=256;c.attention_value_length=256;c.rope_dimension_count=64;c.rope_frequency_base=1.0e7;c.recurrent_layers.assign(24,true);c.recurrent_layers[3]=false;return c;}
 
+void test_tiled_attention_matches_scalar_causal_reference(){
+ constexpr std::size_t batch=17,initial=3,context=initial+batch,qh=8,kvh=2,d=256;
+ std::vector<float> q(batch*qh*d),k(context*kvh*d),v(context*kvh*d),actual(q.size()),expected(q.size());
+ for(std::size_t i=0;i<q.size();++i)q[i]=static_cast<float>(static_cast<int>((i*17U+3U)%67U)-33)*0.0017F;
+ for(std::size_t i=0;i<k.size();++i){k[i]=static_cast<float>(static_cast<int>((i*11U+5U)%71U)-35)*0.0013F;v[i]=static_cast<float>(static_cast<int>((i*23U+7U)%83U)-41)*0.0011F;}
+ if(!inference::qwen35_attention_prefill_grouped_avx2(q,k,v,context,initial,batch,actual))return;
+ std::vector<float> scores(context);
+ for(std::size_t t=0;t<batch;++t)for(std::size_t h=0;h<qh;++h){
+  const std::size_t kv=h/4,valid=initial+t+1;const float* query=q.data()+(t*qh+h)*d;
+  float maximum=-std::numeric_limits<float>::infinity();
+  for(std::size_t p=0;p<valid;++p){const float* key=k.data()+(p*kvh+kv)*d;float score=0;for(std::size_t x=0;x<d;++x)score+=query[x]*key[x];scores[p]=score/16.0F;maximum=std::max(maximum,scores[p]);}
+  double denom=0;for(std::size_t p=0;p<valid;++p){scores[p]=std::exp(scores[p]-maximum);denom+=scores[p];}
+  float* dst=expected.data()+(t*qh+h)*d;
+  for(std::size_t x=0;x<d;++x){double sum=0;for(std::size_t p=0;p<valid;++p)sum+=static_cast<double>(scores[p])*v[(p*kvh+kv)*d+x];dst[x]=static_cast<float>(sum/denom);}
+ }
+ for(std::size_t i=0;i<actual.size();++i)require(std::abs(actual[i]-expected[i])<2.0e-5F,"tiled grouped attention matches scalar causal reference");
+}
 void test_attention_simd_primitives_accuracy_and_tails() {
     constexpr std::size_t count = 259;
     std::vector<float> query(count), key(count), value(count), output(count), expected(count);
@@ -165,4 +183,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_tiled_attention_matches_scalar_causal_reference();test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
