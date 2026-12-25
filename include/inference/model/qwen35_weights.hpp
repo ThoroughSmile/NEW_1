@@ -65,6 +65,7 @@ public:
         std::span<float> output);
 
     [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
+    [[nodiscard]] bool upstream_ggml_cpu_matmul_enabled() const noexcept;
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
         return q4k_interleaved8_cached_bytes_;
     }
