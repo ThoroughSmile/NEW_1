@@ -282,7 +282,9 @@ void Qwen35WeightStore::linear_concat(
 #endif
 
 #if INFERENCE_HAS_GGML_CPU_MATMUL
-    if (batch_size >= 1U
+    if (batch_size == 1U
+        && first->ggml_type != 14U
+        && second->ggml_type != 14U
         && ggml_cpu_matmul_concat(
             model_.tensor_payload(*first), first->ggml_type,
             first_rows,
@@ -580,9 +582,10 @@ void Qwen35WeightStore::linear(
 #endif
 
 #if INFERENCE_HAS_GGML_CPU_MATMUL
-        // Test the upstream ggml CPU projection path for every batch size,
-        // including single-token decode, against the native AVX2 matvec path.
-        if (batch_size >= 1U
+        // Test upstream GGML GEMV for single-token Q8_0/Q4_K/Q5_K decode.
+        // Keep Q6_K on its native R4 cache path and keep batched prefill native.
+        if (batch_size == 1U
+            && descriptor->ggml_type != 14U
             && ggml_cpu_matmul(
                 payload, descriptor->ggml_type,
                 input_features, output_features,
