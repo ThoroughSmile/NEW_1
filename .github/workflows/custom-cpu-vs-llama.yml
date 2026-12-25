@@ -9,6 +9,7 @@ on:
       - "include/**"
       - "src/cpu/**"
       - "src/model/**"
+      - "tests/**"
       - "tools/inference_generate.cpp"
 
 permissions:
