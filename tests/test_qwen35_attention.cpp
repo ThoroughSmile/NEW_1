@@ -54,6 +54,68 @@ void test_tiled_attention_matches_scalar_causal_reference(){
  }
  for(std::size_t i=0;i<actual.size();++i)require(std::abs(actual[i]-expected[i])<2.0e-5F,"tiled grouped attention matches scalar causal reference");
 }
+void test_tiled_attention_single_token_decode_matches_scalar_reference() {
+    constexpr std::size_t batch = 1U;
+    constexpr std::size_t initial = 1035U;
+    constexpr std::size_t context = initial + batch;
+    constexpr std::size_t query_heads = 8U;
+    constexpr std::size_t kv_heads = 2U;
+    constexpr std::size_t dimension = 256U;
+    std::vector<float> queries(batch * query_heads * dimension);
+    std::vector<float> keys(context * kv_heads * dimension);
+    std::vector<float> values(context * kv_heads * dimension);
+    std::vector<float> actual(queries.size()), expected(queries.size());
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        queries[i] = static_cast<float>(
+            static_cast<int>((i * 17U + 3U) % 67U) - 33) * 0.0017F;
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = static_cast<float>(
+            static_cast<int>((i * 11U + 5U) % 71U) - 35) * 0.0013F;
+        values[i] = static_cast<float>(
+            static_cast<int>((i * 23U + 7U) % 83U) - 41) * 0.0011F;
+    }
+    require(inference::qwen35_attention_prefill_grouped_avx2(
+                queries, keys, values, context, initial, batch, actual),
+            "AVX2 GQA attention must execute for one-token decode");
+
+    constexpr float scale = 1.0F / 16.0F;
+    for (std::size_t head = 0; head < query_heads; ++head) {
+        const std::size_t kv_head = head / 4U;
+        const float* query = queries.data() + head * dimension;
+        std::vector<float> scores(context);
+        float maximum = -std::numeric_limits<float>::infinity();
+        for (std::size_t position = 0; position < context; ++position) {
+            const float* key = keys.data() + (position * kv_heads + kv_head) * dimension;
+            float score = 0.0F;
+            for (std::size_t d = 0; d < dimension; ++d) {
+                score += query[d] * key[d];
+            }
+            scores[position] = score * scale;
+            maximum = std::max(maximum, scores[position]);
+        }
+        double denominator = 0.0;
+        for (float& score : scores) {
+            score = std::exp(score - maximum);
+            denominator += score;
+        }
+        float* output = expected.data() + head * dimension;
+        for (std::size_t d = 0; d < dimension; ++d) {
+            double sum = 0.0;
+            for (std::size_t position = 0; position < context; ++position) {
+                const float* value = values.data()
+                    + (position * kv_heads + kv_head) * dimension;
+                sum += static_cast<double>(scores[position]) * value[d];
+            }
+            output[d] = static_cast<float>(sum / denominator);
+        }
+    }
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        require(std::abs(actual[i] - expected[i]) < 2.0e-5F,
+                "single-token tiled GQA attention matches scalar long-context reference");
+    }
+}
+
 void test_attention_simd_primitives_accuracy_and_tails() {
     constexpr std::size_t count = 259;
     std::vector<float> query(count), key(count), value(count), output(count), expected(count);
@@ -183,4 +245,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_tiled_attention_matches_scalar_causal_reference();test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_tiled_attention_single_token_decode_matches_scalar_reference();test_tiled_attention_matches_scalar_causal_reference();test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
