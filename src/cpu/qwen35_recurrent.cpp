@@ -1,9 +1,9 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
-#ifndef INFERENCE_HAS_GGML_CPU_MATMUL
-#define INFERENCE_HAS_GGML_CPU_MATMUL 0
+#ifndef INFERENCE_HAS_GGML_CPU_GDN
+#define INFERENCE_HAS_GGML_CPU_GDN 0
 #endif
-#if INFERENCE_HAS_GGML_CPU_MATMUL
+#if INFERENCE_HAS_GGML_CPU_GDN
 #include "inference/cpu/ggml_cpu_matmul.hpp"
 #endif
 
@@ -216,7 +216,7 @@ void qwen35_gated_delta_prefill_f32(
         }
     }
 
-#if INFERENCE_HAS_GGML_CPU_MATMUL
+#if INFERENCE_HAS_GGML_CPU_GDN
     // Use ggml's optimized, head-parallel Gated DeltaNet CPU op for full prompt
     // batches. Single-token decode keeps NEW_1's direct AVX2 recurrent kernel.
     if (batch_size >= 8U
