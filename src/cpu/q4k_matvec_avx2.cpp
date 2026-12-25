@@ -2608,10 +2608,11 @@ void q4k_r4_rows(
         throw std::invalid_argument("Q4_K_R4 execution dimensions are invalid.");
     }
 
+    // Reuse per-worker token scratch across all four-row weight groups.
+    std::vector<std::array<float, 8>> accumulators(batch_size);
+    std::vector<std::array<float, 4>> minimum_totals(batch_size);
     for (std::size_t row_group = group_begin; row_group < group_end; ++row_group) {
         const std::size_t panel_group_offset = row_group * panel_group_bytes;
-        std::vector<std::array<float, 8>> accumulators(batch_size);
-        std::vector<std::array<float, 4>> minimum_totals(batch_size);
         for (std::size_t token = 0; token < batch_size; ++token) {
             accumulators[token].fill(0.0F);
             minimum_totals[token].fill(0.0F);
