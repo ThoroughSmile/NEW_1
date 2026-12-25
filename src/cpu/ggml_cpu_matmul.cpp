@@ -17,6 +17,13 @@ namespace {
 constexpr std::size_t kMetadataBytes = 1024U * 1024U;
 constexpr std::size_t kGraphNodeCapacity = 32U;
 
+bool supported_quant_type(std::uint32_t type) noexcept {
+    return type == GGML_TYPE_Q8_0
+        || type == GGML_TYPE_Q4_K
+        || type == GGML_TYPE_Q5_K
+        || type == GGML_TYPE_Q6_K;
+}
+
 
 bool valid_shape(
     std::uint32_t type,
