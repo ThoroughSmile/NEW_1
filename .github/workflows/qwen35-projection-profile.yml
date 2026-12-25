@@ -137,8 +137,9 @@ jobs:
       - name: Print Qwen layer operator breakdown
         shell: pwsh
         run: |
-          Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ' | ForEach-Object { Write-Output $_.Line }
-          if ($LASTEXITCODE -ne 0) { throw "Layer profile extraction failed." }
+          $matches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ')
+          if ($matches.Count -eq 0) { throw "No Qwen layer operator profile records were emitted." }
+          $matches | ForEach-Object { Write-Output $_.Line }
 
       - name: Upload profile log
         uses: actions/upload-artifact@v4
