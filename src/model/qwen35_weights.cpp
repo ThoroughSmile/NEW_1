@@ -591,6 +591,20 @@ void Qwen35WeightStore::linear(
                 input, batch_size, output, 4)) {
             return;
         }
+
+        // Long-prompt Q6_K projections use ggml's AVX2 Q6_K x Q8_K path.
+        // Keep NEW_1's cached Q6_K R4 AVX2 matvec for batch_size == 1.
+        if (batch_size >= 64U && descriptor->ggml_type == 14U
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            static std::atomic_flag reported_q6_prefill = ATOMIC_FLAG_INIT;
+            if (!reported_q6_prefill.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q6K_PREFILL=active\\n", stderr);
+            }
+            return;
+        }
 #endif
 
         if (descriptor->ggml_type == 8) {
