@@ -89,7 +89,8 @@ try {
     $releaseZipName = "llama-d3d11-$releaseVersion-win-x64.zip"
     $releaseZipUrl = "https://github.com/koza-coder/llama.cpp-directx11/releases/download/$releaseVersion/$releaseZipName"
     $expectedReleaseSha256 = "798ee7a68e68489bcc95e26fcfb351e0e78e6318504e13d110f11381d0e28228"
-    $work = Join-Path $OutputDirectory "work"
+    $workRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+    $work = Join-Path $workRoot ("NEW1-D3D11-vs-CPU-" + $PID)
     $download = Join-Path $work $releaseZipName
     $runtimeDirectory = Join-Path $work "runtime"
     New-Item -ItemType Directory -Force -Path $work, $runtimeDirectory | Out-Null
@@ -117,9 +118,9 @@ try {
 
     $modelDirectory = Join-Path $work "model"
     New-Item -ItemType Directory -Force -Path $modelDirectory | Out-Null
-    $modelName = "Qwen3.5-0.8B-Q4_K_M.gguf"
+    $modelName = "Qwen3.5-0.8B.Q4_K_M.gguf"
     $modelPath = Join-Path $modelDirectory $modelName
-    $modelUrl = "https://huggingface.co/Majipa/Qwen3.5-0.8B-GGUF/resolve/main/$modelName?download=true"
+    $modelUrl = "https://huggingface.co/mradermacher/Qwen3.5-0.8B-GGUF/resolve/main/$modelName?download=true"
     Write-Host "Downloading the Qwen3.5 0.8B Q4_K_M test model..."
     & curl.exe -fL --retry 3 --retry-delay 2 --connect-timeout 30 -o $modelPath $modelUrl
     if ($LASTEXITCODE -ne 0) { throw "Could not download the Qwen3.5 GGUF test model." }
