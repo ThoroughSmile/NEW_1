@@ -18,6 +18,21 @@ bool ggml_cpu_matmul(
     std::span<float> output,
     std::size_t threads);
 
+// Execute the Qwen3.5 recurrent prompt operation through ggml's optimized
+// CPU Gated DeltaNet kernel. State and activations use NEW_1's native layout.
+bool ggml_cpu_gated_delta_prefill(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> gate,
+    std::span<const float> beta,
+    std::size_t heads,
+    std::size_t head_dimension,
+    std::size_t batch_size,
+    std::span<float> state,
+    std::span<float> output,
+    std::size_t threads);
+
 // Execute two projections from one activation in a single ggml graph.
 bool ggml_cpu_matmul_concat(
     std::span<const std::byte> first_weights,

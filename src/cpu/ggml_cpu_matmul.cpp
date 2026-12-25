@@ -52,6 +52,12 @@ struct UpstreamCpuExecutor {
     std::vector<float> result_scratch;
     std::vector<float> first_result_scratch;
     std::vector<float> second_result_scratch;
+    std::vector<float> q_scratch;
+    std::vector<float> k_scratch;
+    std::vector<float> v_scratch;
+    std::vector<float> gate_scratch;
+    std::vector<float> beta_scratch;
+    std::vector<float> gdn_result_scratch;
 
     UpstreamCpuExecutor() {
         auto params = ggml_threadpool_params_default(4);
@@ -93,6 +99,161 @@ void report_upstream_kernel_use() noexcept {
 }
 
 } // namespace
+
+bool ggml_cpu_gated_delta_prefill(
+    std::span<const float> q,
+    std::span<const float> k,
+    std::span<const float> v,
+    std::span<const float> gate,
+    std::span<const float> beta,
+    std::size_t heads,
+    std::size_t head_dimension,
+    std::size_t batch_size,
+    std::span<float> state,
+    std::span<float> output,
+    std::size_t threads) {
+    if (heads == 0 || head_dimension == 0 || batch_size == 0
+        || threads != 4U
+        || heads > std::numeric_limits<std::size_t>::max() / head_dimension) {
+        return false;
+    }
+
+    const std::size_t head_vector = heads * head_dimension;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / head_vector
+        || head_vector > std::numeric_limits<std::size_t>::max() / head_dimension) {
+        return false;
+    }
+    const std::size_t activation_count = head_vector * batch_size;
+    const std::size_t state_count = head_vector * head_dimension;
+    if (q.size() != activation_count || k.size() != activation_count
+        || v.size() != activation_count || output.size() != activation_count
+        || gate.size() != heads * batch_size || beta.size() != heads * batch_size
+        || state.size() != state_count) {
+        return false;
+    }
+
+    try {
+        auto& executor = upstream_cpu_executor();
+        if (!executor.context || !executor.threadpool) return false;
+        std::lock_guard lock(executor.dispatch_mutex);
+        ggml_reset(executor.context);
+        auto* ctx = executor.context;
+
+        auto* q_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32,
+            static_cast<std::int64_t>(head_dimension),
+            static_cast<std::int64_t>(heads),
+            static_cast<std::int64_t>(batch_size), 1);
+        auto* k_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32,
+            static_cast<std::int64_t>(head_dimension),
+            static_cast<std::int64_t>(heads),
+            static_cast<std::int64_t>(batch_size), 1);
+        auto* v_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32,
+            static_cast<std::int64_t>(head_dimension),
+            static_cast<std::int64_t>(heads),
+            static_cast<std::int64_t>(batch_size), 1);
+        auto* gate_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32, 1,
+            static_cast<std::int64_t>(heads),
+            static_cast<std::int64_t>(batch_size), 1);
+        auto* beta_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32, 1,
+            static_cast<std::int64_t>(heads),
+            static_cast<std::int64_t>(batch_size), 1);
+        auto* state_tensor = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32,
+            static_cast<std::int64_t>(head_dimension),
+            static_cast<std::int64_t>(head_dimension),
+            static_cast<std::int64_t>(heads), 1);
+        if (!q_tensor || !k_tensor || !v_tensor || !gate_tensor
+            || !beta_tensor || !state_tensor) {
+            return false;
+        }
+
+        auto& q_packed = executor.q_scratch;
+        auto& k_packed = executor.k_scratch;
+        auto& v_packed = executor.v_scratch;
+        const auto packed_size = activation_count;
+        q_packed.resize(packed_size);
+        k_packed.resize(packed_size);
+        v_packed.resize(packed_size);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t head = 0; head < heads; ++head) {
+                for (std::size_t feature = 0; feature < head_dimension; ++feature) {
+                    const auto source = (head * head_dimension + feature) * batch_size + token;
+                    const auto target = (token * heads + head) * head_dimension + feature;
+                    q_packed[target] = q[source];
+                    k_packed[target] = k[source];
+                    v_packed[target] = v[source];
+                }
+            }
+        }
+
+        auto& gate_packed = executor.gate_scratch;
+        auto& beta_packed = executor.beta_scratch;
+        gate_packed.resize(gate.size());
+        beta_packed.resize(beta.size());
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t head = 0; head < heads; ++head) {
+                const auto source = head * batch_size + token;
+                const auto target = token * heads + head;
+                gate_packed[target] = gate[source];
+                beta_packed[target] = beta[source];
+            }
+        }
+
+        q_tensor->data = q_packed.data();
+        k_tensor->data = k_packed.data();
+        v_tensor->data = v_packed.data();
+        gate_tensor->data = gate_packed.data();
+        beta_tensor->data = beta_packed.data();
+        state_tensor->data = state.data();
+
+        auto* recurrent = ggml_gated_delta_net_ext(
+            ctx, q_tensor, k_tensor, v_tensor,
+            gate_tensor, beta_tensor, state_tensor,
+            nullptr, nullptr, nullptr, nullptr, false);
+        if (!recurrent) return false;
+
+        const std::size_t score_count = activation_count;
+        if (state_count > std::numeric_limits<std::size_t>::max() - score_count) {
+            return false;
+        }
+        auto& result = executor.gdn_result_scratch;
+        result.resize(score_count + state_count);
+        recurrent->data = result.data();
+
+        auto* graph = ggml_new_graph_custom(ctx, kGraphNodeCapacity, false);
+        if (!graph) return false;
+        ggml_build_forward_expand(graph, recurrent);
+        if (!compute_graph(executor, graph)) return false;
+
+        // ggml emits scores as [token][head][feature]; NEW_1 stores
+        // [head][feature][token]. The trailing result region is final state
+        // in the same [head][value-column][key-row] order as state.values.
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t head = 0; head < heads; ++head) {
+                for (std::size_t feature = 0; feature < head_dimension; ++feature) {
+                    const auto source = (token * heads + head) * head_dimension + feature;
+                    const auto target = (head * head_dimension + feature) * batch_size + token;
+                    output[target] = result[source];
+                }
+            }
+        }
+        std::copy_n(
+            result.begin() + static_cast<std::ptrdiff_t>(score_count),
+            state_count, state.begin());
+        static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_GGML_GDN_PREFILL=active\n", stderr);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 bool ggml_cpu_matmul(
     std::span<const std::byte> weights,

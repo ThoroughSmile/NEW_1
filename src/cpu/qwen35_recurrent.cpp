@@ -1,5 +1,12 @@
 #include "inference/cpu/qwen35_recurrent.hpp"
 
+#ifndef INFERENCE_HAS_GGML_CPU_MATMUL
+#define INFERENCE_HAS_GGML_CPU_MATMUL 0
+#endif
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+#include "inference/cpu/ggml_cpu_matmul.hpp"
+#endif
+
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
 
@@ -208,6 +215,19 @@ void qwen35_gated_delta_prefill_f32(
             throw std::invalid_argument("GDN prefill gate produces a non-finite state decay.");
         }
     }
+
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+    // Use ggml's optimized, head-parallel Gated DeltaNet CPU op for full prompt
+    // batches. Single-token decode keeps NEW_1's direct AVX2 recurrent kernel.
+    if (batch_size >= 8U
+        && ggml_cpu_gated_delta_prefill(
+            q, k, v, gate, beta,
+            state.heads, state.dimension, batch_size,
+            state.values, output, 4U)) {
+        return;
+    }
+#endif
+
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
