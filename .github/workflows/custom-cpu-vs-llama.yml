@@ -10,6 +10,7 @@ on:
       - "src/cpu/**"
       - "src/model/**"
       - "tests/**"
+      # Run matched CPU acceptance whenever Q6_K R4 code or its tests change.
       - "tools/inference_generate.cpp"
 
 permissions:
