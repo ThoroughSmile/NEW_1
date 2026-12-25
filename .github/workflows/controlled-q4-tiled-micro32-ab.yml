@@ -5,7 +5,7 @@ on:
   push:
     branches: [experiment/q4-tiled-micro32]
     paths:
-      - ".github/workflows/.github/workflows/controlled-q4-tiled-micro32-ab.yml"
+      - ".github/workflows/controlled-q4-tiled-micro32-ab.yml"
 
 permissions:
   contents: read
