@@ -44,6 +44,14 @@ Qwen35WeightStore::Qwen35WeightStore(
 #endif
 }
 
+bool Qwen35WeightStore::upstream_ggml_cpu_matmul_enabled() const noexcept {
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+    return true;
+#else
+    return false;
+#endif
+}
+
 Qwen35WeightStore::~Qwen35WeightStore() = default;
 
 bool Qwen35WeightStore::has_tensor(std::string_view name) const noexcept {
