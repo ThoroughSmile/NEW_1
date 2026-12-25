@@ -1,4 +1,4 @@
-name: Controlled Q4_K R4 CPU A/B
+name: Controlled Q4_K R4 group-major CPU A/B
 
 on:
   workflow_dispatch:
