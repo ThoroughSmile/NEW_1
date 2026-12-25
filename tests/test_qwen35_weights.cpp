@@ -711,6 +711,75 @@ void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
             "Q6_K R4 decode keeps original quantized model weights compressed");
 }
 
+void test_q6k_r4_batched_prefill_matches_dequantized_reference_and_reuses_cache() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t batch_size = 13U;
+    constexpr std::size_t row_bytes = (columns / 256U) * 210U;
+    const auto model = make_q6k_r4_model();
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const int pattern =
+                static_cast<int>((feature * 19U + token * 11U + 3U) % 73U) - 36;
+            input[feature * batch_size + token] = static_cast<float>(pattern) / 43.0F;
+        }
+    }
+
+    std::vector<float> output(rows * batch_size);
+    weights.linear("test.q6.r4.weight", input, batch_size, output);
+    const auto* descriptor = model.find_tensor("test.q6.r4.weight");
+    require(descriptor != nullptr, "Q6_K R4 batch fixture tensor is present");
+    const auto payload = model.tensor_payload(*descriptor);
+
+    const auto capabilities = inference::detect_cpu_capabilities();
+    const bool has_r4_isa =
+        capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported;
+    if (has_r4_isa) {
+        require(weights.q6k_interleaved4_cached_bytes() == payload.size(),
+                "Q6_K R4 batched path reuses one same-size interleaved cache");
+    } else {
+        require(weights.q6k_interleaved4_cached_bytes() == 0U,
+                "Q6_K R4 cache remains unused without AVX2/FMA/F16C");
+    }
+
+    std::vector<float> decoded(256U);
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t block = 0; block < columns / 256U; ++block) {
+                const auto block_payload = payload.subspan(
+                    row * row_bytes + block * 210U, 210U);
+                inference::dequantize_ggml_to_f32(14U, block_payload, decoded);
+                for (std::size_t feature = 0; feature < 256U; ++feature) {
+                    const float product = decoded[feature]
+                        * input[(block * 256U + feature) * batch_size + token];
+                    expected += product;
+                    absolute_dot_bound += std::abs(product);
+                }
+            }
+            const float allowed_error = 0.012F * absolute_dot_bound + 0.01F;
+            require(
+                std::abs(output[row * batch_size + token] - expected) <= allowed_error,
+                "Q6_K R4 batched four-row AVX2 prefill matches dequantized reference");
+        }
+    }
+
+    std::vector<float> repeated(rows * batch_size);
+    weights.linear("test.q6.r4.weight", input, batch_size, repeated);
+    require(repeated == output,
+            "Q6_K R4 batched prefill reuses packed weights and returns identical output");
+    require(weights.q6k_interleaved4_cached_bytes()
+                == (has_r4_isa ? payload.size() : 0U),
+            "Q6_K R4 batched prompt does not repack weights on every call");
+    require(weights.cached_tensor_count() == 0U && weights.decoded_bytes() == 0U,
+            "Q6_K R4 batched prefill keeps original weights quantized");
+}
+
 void test_q6k_batched_q8_activation_projection_matches_reference() {
     constexpr std::size_t columns = 4096U;
     constexpr std::size_t rows = 1024U;
@@ -1788,6 +1857,7 @@ int main() {
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
         test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache();
+        test_q6k_r4_batched_prefill_matches_dequantized_reference_and_reuses_cache();
         test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
         test_q4k_parallel_q8_activation_integer_dot_matches_reference();
