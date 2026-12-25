@@ -137,9 +137,11 @@ jobs:
       - name: Print Qwen layer operator breakdown
         shell: pwsh
         run: |
-          $matches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ')
-          if ($matches.Count -eq 0) { throw "No Qwen layer operator profile records were emitted." }
-          $matches | ForEach-Object { Write-Output $_.Line }
+          $layerMatches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ')
+          $ffnMatches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_FFN_PROFILE ')
+          if ($layerMatches.Count -eq 0 -or $ffnMatches.Count -eq 0) { throw "Qwen layer or FFN timing records were not emitted." }
+          $layerMatches | ForEach-Object { Write-Output $_.Line }
+          $ffnMatches | ForEach-Object { Write-Output $_.Line }
 
       - name: Upload profile log
         uses: actions/upload-artifact@v4

@@ -82,7 +82,16 @@ void run_feed_forward(
 }
 
 void run_feed_forward_batch(
-    Qwen35WeightStore& weights,
+    Qwen35WeightStore& weights,#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using FfnProfileClock = std::chrono::steady_clock;
+    const auto ffn_total_started = FfnProfileClock::now();
+    auto ffn_phase_started = ffn_total_started;
+    double ffn_norm_ms = 0.0;
+    double ffn_gate_up_ms = 0.0;
+    double ffn_swiglu_ms = 0.0;
+    double ffn_down_ms = 0.0;
+#endif
+
     std::size_t layer_index,
     const Qwen35Config& config,
     std::span<const float> residual,
@@ -114,19 +123,49 @@ void run_feed_forward_batch(
             normalized[feature * batch_size + token] = normalized_column[feature];
         }
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    ffn_norm_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_phase_started).count();
+    ffn_phase_started = FfnProfileClock::now();
+#endif
 
     std::vector<float> gate_up(2U * ffn * batch_size);
     const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
     const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
     std::vector<float> activated(ffn * batch_size);
     weights.linear_concat(gate_name, up_name, normalized, batch_size, gate_up);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    ffn_gate_up_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_phase_started).count();
+    ffn_phase_started = FfnProfileClock::now();
+#endif
     swiglu_f32(gate, up, activated);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_phase_started).count();
+    ffn_phase_started = FfnProfileClock::now();
+#endif
 
     std::vector<float> down(embedding * batch_size);
     weights.linear(down_name, activated, batch_size, down);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    ffn_down_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_phase_started).count();
+    ffn_phase_started = FfnProfileClock::now();
+#endif
     for (std::size_t i = 0; i < output.size(); ++i) {
         output[i] = residual[i] + down[i];
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const double ffn_residual_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_phase_started).count();
+    const double ffn_total_ms = std::chrono::duration<double, std::milli>(
+        FfnProfileClock::now() - ffn_total_started).count();
+    std::fprintf(stderr,
+        "QWEN_FFN_PROFILE layer=%zu batch=%zu norm_ms=%.3f gate_up_ms=%.3f swiglu_ms=%.3f down_ms=%.3f residual_ms=%.3f total_ms=%.3f\n",
+        layer_index, batch_size, ffn_norm_ms, ffn_gate_up_ms,
+        ffn_swiglu_ms, ffn_down_ms, ffn_residual_ms, ffn_total_ms);
+#endif
 }
 
 } // namespace
