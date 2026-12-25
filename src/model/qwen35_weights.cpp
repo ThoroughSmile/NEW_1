@@ -393,6 +393,29 @@ void Qwen35WeightStore::linear_concat(
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
 
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+    // Large Q4_K gate/up pairs are the dominant prompt-prefill projection.
+    // Benchmark ggml's fused graph path: one activation transpose and two
+    // upstream Q4_K matmuls, with NEW_1's native tiled pair retained as fallback.
+    if (batch_size >= 64U
+        && first->ggml_type == 12U
+        && second->ggml_type == 12U) {
+        const auto first_payload = model_.tensor_payload(*first);
+        const auto second_payload = model_.tensor_payload(*second);
+        if (ggml_cpu_matmul_concat(
+                first_payload, first->ggml_type, first_rows,
+                second_payload, second->ggml_type, second_rows,
+                input_features, input, batch_size, output,
+                first_output_count, 4U)) {
+            static std::atomic_flag reported_ggml_q4_pair = ATOMIC_FLAG_INIT;
+            if (!reported_ggml_q4_pair.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q4K_FUSED_PAIR=active\\n", stderr);
+            }
+            return;
+        }
+    }
+#endif
+
     if (batch_size >= 64U) {
         constexpr std::uint64_t max_tiled_pair_cache_bytes =
             2ULL * 1024ULL * 1024ULL * 1024ULL;
