@@ -1,0 +1,40 @@
+name: D3D11 vs llama.cpp CPU test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/d3d11-vs-cpu.yml"
+      - "tools/run_d3d11_cpu_comparison.ps1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d3d11-vs-cpu-main
+  cancel-in-progress: true
+
+jobs:
+  windows-comparison:
+    name: Qwen3.5 D3D11 vs CPU
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout NEW_1 test runner
+        uses: actions/checkout@v4
+
+      - name: Run matched Qwen3.5 comparison
+        shell: pwsh
+        run: |
+          & .\tools\run_d3d11_cpu_comparison.ps1 -Repetitions 3 -PromptTokens 256 -GenerationTokens 64
+          if ($LASTEXITCODE -ne 0) { throw "D3D11 comparison failed with exit code $LASTEXITCODE." }
+
+      - name: Upload benchmark logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEW1-D3D11-vs-CPU-${{ github.run_id }}
+          path: test-results/d3d11-vs-cpu/
+          if-no-files-found: warn
+          retention-days: 30
