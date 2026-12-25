@@ -4,8 +4,11 @@
 #include <ggml.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 namespace inference {
@@ -53,6 +56,47 @@ ggml_context* create_metadata_context(ContextGuard& guard) {
     params.no_alloc = true;
     guard.context = ggml_init(params);
     return guard.context;
+}
+
+struct UpstreamCpuExecutor {
+    ggml_threadpool* threadpool{nullptr};
+    std::mutex dispatch_mutex;
+
+    UpstreamCpuExecutor() {
+        auto params = ggml_threadpool_params_default(4);
+        threadpool = ggml_threadpool_new(&params);
+    }
+
+    ~UpstreamCpuExecutor() {
+        if (threadpool) ggml_threadpool_free(threadpool);
+    }
+};
+
+UpstreamCpuExecutor& upstream_cpu_executor() {
+    static UpstreamCpuExecutor executor;
+    return executor;
+}
+
+bool compute_graph(ggml_cgraph* graph, std::size_t threads) {
+    if (!graph || threads != 4U) return false;
+    auto& executor = upstream_cpu_executor();
+    if (!executor.threadpool) return false;
+
+    // ggml's CPU backend normally creates a disposable worker pool when no
+    // threadpool is supplied. Reuse one persistent four-thread pool instead.
+    std::lock_guard lock(executor.dispatch_mutex);
+    auto plan = ggml_graph_plan(
+        graph, static_cast<int>(threads), executor.threadpool);
+    std::vector<std::uint8_t> work(plan.work_size);
+    plan.work_data = work.empty() ? nullptr : work.data();
+    return ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS;
+}
+
+void report_upstream_kernel_use() noexcept {
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set(std::memory_order_relaxed)) {
+        std::fputs("NEW1_GGML_CPU_MATMUL=active\\n", stderr);
+    }
 }
 
 } // namespace
@@ -115,13 +159,7 @@ bool ggml_cpu_matmul(
         if (!graph) return false;
         ggml_build_forward_expand(graph, projected);
 
-        auto plan = ggml_graph_plan(
-            graph, static_cast<int>(threads), nullptr);
-        std::vector<std::uint8_t> work(plan.work_size);
-        plan.work_data = work.empty() ? nullptr : work.data();
-        if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) {
-            return false;
-        }
+        if (!compute_graph(graph, threads)) return false;
 
         // ggml output is token-major/row-inner; transpose back to NEW_1's
         // feature-major/token-inner activation layout.
@@ -131,6 +169,7 @@ bool ggml_cpu_matmul(
                     result[token * output_features + row];
             }
         }
+        report_upstream_kernel_use();
         return true;
     } catch (...) {
         return false;
@@ -226,6 +265,7 @@ bool ggml_cpu_matmul_concat(
                     second_result[token * second_rows + row];
             }
         }
+        report_upstream_kernel_use();
         return true;
     } catch (...) {
         return false;
