@@ -30,7 +30,7 @@ jobs:
           submodules: recursive
       - name: Apply the isolated GGML CPU integration patch
         shell: bash
-        run: git apply .github/ci-test/NEW_1-performance-integration-and-parity.patch
+        run: git apply --3way .github/ci-test/NEW_1-performance-integration-and-parity.patch
 
       - name: Set up Python
         uses: actions/setup-python@v5
