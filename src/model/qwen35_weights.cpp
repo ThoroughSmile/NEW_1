@@ -937,14 +937,15 @@ void Qwen35WeightStore::embedding_rows(
     });
 
     constexpr std::size_t tile = 32U;
-    for (std::size_t token_base = 0; token_base < batch_size; token_base += tile) {
-        const auto token_end = std::min(batch_size, token_base + tile);
-        for (std::size_t feature_base = 0; feature_base < features; feature_base += tile) {
-            const auto feature_end = std::min(features, feature_base + tile);
-            for (std::size_t token = token_base; token < token_end; ++token) {
-                const auto* source = token_major.data() + token * features;
-                for (std::size_t feature = feature_base; feature < feature_end; ++feature) {
-                    output[feature * batch_size + token] = source[feature];
+    for (std::size_t feature_base = 0; feature_base < features; feature_base += tile) {
+        const auto feature_end = std::min(features, feature_base + tile);
+        for (std::size_t token_base = 0; token_base < batch_size; token_base += tile) {
+            const auto token_end = std::min(batch_size, token_base + tile);
+            for (std::size_t feature = feature_base; feature < feature_end; ++feature) {
+                float* destination = output.data() + feature * batch_size + token_base;
+                for (std::size_t token = token_base; token < token_end; ++token) {
+                    destination[token - token_base] =
+                        token_major[token * features + feature];
                 }
             }
         }
