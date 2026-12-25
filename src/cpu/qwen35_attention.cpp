@@ -397,17 +397,6 @@ void qwen35_full_attention_block_step_f32(
     constexpr std::size_t kv_size = kv_heads * head_dimension;
     constexpr std::size_t embedding = 1024;
 
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-    using ProfileClock = std::chrono::steady_clock;
-    const auto profile_total_started = ProfileClock::now();
-    auto profile_phase_started = profile_total_started;
-    double profile_norm_ms = 0.0;
-    double profile_projection_ms = 0.0;
-    double profile_prepare_ms = 0.0;
-    double profile_attention_ms = 0.0;
-    double profile_output_projection_ms = 0.0;
-#endif
-
     if (hidden.size() != embedding || output.size() != embedding) {
         throw std::invalid_argument("Qwen3.5 attention block hidden/output must match embedding_length.");
     }
@@ -541,6 +530,17 @@ void qwen35_full_attention_block_prefill_f32(
     constexpr std::size_t kv_size = kv_heads * head_dimension;
     constexpr std::size_t qkv_size = query_and_gate_size + 2U * kv_size;
     constexpr std::size_t embedding = 1024;
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_total_started = ProfileClock::now();
+    auto profile_phase_started = profile_total_started;
+    double profile_norm_ms = 0.0;
+    double profile_projection_ms = 0.0;
+    double profile_prepare_ms = 0.0;
+    double profile_attention_ms = 0.0;
+    double profile_output_projection_ms = 0.0;
+#endif
 
     if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
         || qkv_size > std::numeric_limits<std::size_t>::max() / batch_size

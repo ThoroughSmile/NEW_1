@@ -192,11 +192,6 @@ void qwen35_recurrent_block_step_f32(
         return tensor_name(layer_index, base, suffix);
     };
     const auto attn_norm_name = name("attn_norm", "weight");
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-    profile_norm_ms = std::chrono::duration<double, std::milli>(
-        ProfileClock::now() - profile_phase_started).count();
-    profile_phase_started = ProfileClock::now();
-#endif
     const auto fused_projection_name = name("attn_qkv_gate", "weight");
     const auto qkv_projection_name = name("attn_qkv", "weight");
     const auto z_projection_name = name("attn_gate", "weight");
@@ -363,6 +358,11 @@ void qwen35_recurrent_block_prefill_f32(
         }
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_norm_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     const auto fused_projection_name = name("attn_qkv_gate", "weight");
     const auto qkv_projection_name = name("attn_qkv", "weight");
     const auto z_projection_name = name("attn_gate", "weight");
