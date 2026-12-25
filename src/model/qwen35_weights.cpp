@@ -573,7 +573,7 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_GGML_CPU_MATMUL
         // For batched prompt projections, use the mature ggml CPU GEMM path.
         // Keep NEW_1's measured AVX2 matvec kernels for single-token decode.
-        if (batch_size > 0U
+        if (batch_size >= 8U
             && ggml_cpu_matmul(
                 payload, descriptor->ggml_type,
                 input_features, output_features,
