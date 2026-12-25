@@ -541,6 +541,121 @@ static void tiled_run_q4k_microtile_2x8_packed_avx2(
 // Four-row/eight-token Q6_K microkernel. The activation vector is loaded
 // once per token/subblock and reused by two paired-row accumulators, cutting
 // activation loads in half relative to the 2x8 implementation.
+// Four output rows share each eight-token activation panel.
+static void tiled_run_q4k_microtile_4x8_packed_avx2(
+    std::span<const std::byte> encoded, std::size_t row_bytes,
+    std::size_t row_begin, std::size_t actual_rows, std::size_t block_index,
+    const tiled_tile_src0& src0, const tiled_tile_src1& src1,
+    int i0, int j0, float* buf, int buf_stride) {
+    alignas(32) std::int32_t dots[4][8];
+    const __m256i mask = _mm256_set1_epi8(0x0f);
+    for (int ro=0; ro<TILED_MICRO; ro+=4) {
+        const int row[4]={i0+ro,i0+ro+1,i0+ro+2,i0+ro+3};
+        const std::size_t safe[4]={
+            std::min<std::size_t>(row[0],actual_rows-1U),
+            std::min<std::size_t>(row[1],actual_rows-1U),
+            std::min<std::size_t>(row[2],actual_rows-1U),
+            std::min<std::size_t>(row[3],actual_rows-1U)};
+        const std::uint8_t* packed[4];
+        const std::int32_t* scales[4];
+        const std::int32_t* mins[4];
+        float d[4],dmin[4];
+        for(int r=0;r<4;++r) {
+            packed[r]=reinterpret_cast<const std::uint8_t*>(
+                encoded.data()+(row_begin+safe[r])*row_bytes+block_index*144U+16U);
+            scales[r]=src0.scales+row[r]*8;
+            mins[r]=src0.mins+row[r]*8;
+            d[r]=src0.d[row[r]];
+            dmin[r]=src0.dmin[row[r]];
+        }
+        for(int g=0;g<TILED_MICRO;g+=8) {
+            const int tb=j0+g;
+            __m256i acc01[8],acc23[8];
+            __m256i minacc[4]={
+                _mm256_setzero_si256(),_mm256_setzero_si256(),
+                _mm256_setzero_si256(),_mm256_setzero_si256()};
+            for(int t=0;t<8;++t){acc01[t]=_mm256_setzero_si256();acc23[t]=_mm256_setzero_si256();}
+            auto accum=[&](int sb,__m256i lo01,__m256i hi01,__m256i lo23,__m256i hi23){
+                const __m256i sc01=_mm256_set_m128i(
+                    _mm_set1_epi16((std::int16_t)scales[1][sb]),
+                    _mm_set1_epi16((std::int16_t)scales[0][sb]));
+                const __m256i sc23=_mm256_set_m128i(
+                    _mm_set1_epi16((std::int16_t)scales[3][sb]),
+                    _mm_set1_epi16((std::int16_t)scales[2][sb]));
+                const __m256i sums=_mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(src1.bsums+sb*TILED_TILE_ROWS+tb));
+                for(int r=0;r<4;++r)
+                    minacc[r]=_mm256_add_epi32(minacc[r],
+                        _mm256_mullo_epi32(sums,_mm256_set1_epi32(mins[r][sb])));
+                for(int t=0;t<8;++t) {
+                    const std::int8_t* ap=src1.q+(tb+t)*TILED_TILE_K+sb*32;
+                    const __m128i al=_mm_load_si128(reinterpret_cast<const __m128i*>(ap));
+                    const __m128i ah=_mm_load_si128(reinterpret_cast<const __m128i*>(ap+16));
+                    const __m256i dl=_mm256_broadcastsi128_si256(al);
+                    const __m256i dh=_mm256_broadcastsi128_si256(ah);
+                    const __m256i p01=_mm256_add_epi32(
+                        _mm256_madd_epi16(sc01,_mm256_maddubs_epi16(lo01,dl)),
+                        _mm256_madd_epi16(sc01,_mm256_maddubs_epi16(hi01,dh)));
+                    const __m256i p23=_mm256_add_epi32(
+                        _mm256_madd_epi16(sc23,_mm256_maddubs_epi16(lo23,dl)),
+                        _mm256_madd_epi16(sc23,_mm256_maddubs_epi16(hi23,dh)));
+                    acc01[t]=_mm256_add_epi32(acc01[t],p01);
+                    acc23[t]=_mm256_add_epi32(acc23[t],p23);
+                }
+            };
+            for(int pg=0;pg<4;++pg) {
+                const std::size_t off=(std::size_t)pg*32U;
+                const __m256i lo01=_mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[1]+off)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[0]+off)));
+                const __m256i hi01=_mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[1]+off+16U)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[0]+off+16U)));
+                const __m256i lo23=_mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[3]+off)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[2]+off)));
+                const __m256i hi23=_mm256_set_m128i(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[3]+off+16U)),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[2]+off+16U)));
+                accum(pg*2,_mm256_and_si256(lo01,mask),_mm256_and_si256(hi01,mask),
+                    _mm256_and_si256(lo23,mask),_mm256_and_si256(hi23,mask));
+                accum(pg*2+1,
+                    _mm256_and_si256(_mm256_srli_epi32(lo01,4),mask),
+                    _mm256_and_si256(_mm256_srli_epi32(hi01,4),mask),
+                    _mm256_and_si256(_mm256_srli_epi32(lo23,4),mask),
+                    _mm256_and_si256(_mm256_srli_epi32(hi23,4),mask));
+            }
+            for(int t=0;t<8;t+=2) {
+                const __m256i p01=_mm256_hadd_epi32(acc01[t],acc01[t+1]);
+                const __m256i r01=_mm256_hadd_epi32(p01,p01);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dots[0]+t),_mm256_castsi256_si128(r01));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dots[1]+t),_mm256_extracti128_si256(r01,1));
+                const __m256i p23=_mm256_hadd_epi32(acc23[t],acc23[t+1]);
+                const __m256i r23=_mm256_hadd_epi32(p23,p23);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dots[2]+t),_mm256_castsi256_si128(r23));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dots[3]+t),_mm256_extracti128_si256(r23,1));
+            }
+            const __m256 ascale=_mm256_load_ps(src1.d+tb);
+            for(int r=0;r<4;++r) {
+                const __m256 dot=_mm256_cvtepi32_ps(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(dots[r])));
+                const __m256 minv=_mm256_cvtepi32_ps(minacc[r]);
+                __m256 value=_mm256_mul_ps(_mm256_set1_ps(d[r]),dot);
+#if defined(__FMA__)
+                value=_mm256_fnmadd_ps(_mm256_set1_ps(dmin[r]),minv,value);
+                value=_mm256_fmadd_ps(value,ascale,
+                    _mm256_loadu_ps(buf+row[r]*buf_stride+tb));
+#else
+                value=_mm256_add_ps(_mm256_mul_ps(
+                    _mm256_sub_ps(value,_mm256_mul_ps(_mm256_set1_ps(dmin[r]),minv)),
+                    ascale),_mm256_loadu_ps(buf+row[r]*buf_stride+tb));
+#endif
+                _mm256_storeu_ps(buf+row[r]*buf_stride+tb,value);
+            }
+        }
+    }
+}
+
 static void tiled_run_q6k_microtile_4x8_avx2(
     const tiled_tile_src0& src0,
     const tiled_tile_src1& src1,
@@ -1201,7 +1316,7 @@ void tiled_matmul_prepared_impl(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             } else {
-                                tiled_run_q4k_microtile_2x8_packed_avx2(
+                                tiled_run_q4k_microtile_4x8_packed_avx2(
                                     encoded, row_bytes, row_begin, actual_rows,
                                     block_index, weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
