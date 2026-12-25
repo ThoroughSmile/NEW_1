@@ -999,8 +999,6 @@ void q6k_rows_r4_q8k(
                 block.data() + q6k_r4_ql_offset);
             const auto* qh = reinterpret_cast<const __m256i*>(
                 block.data() + q6k_r4_qh_offset);
-            const __m256i lbits1 = _mm256_loadu_si256(ql + 2U * 0U);
-            (void)lbits1;
             const auto* scale_words = reinterpret_cast<const std::uint8_t*>(
                 block.data() + q6k_r4_scales_offset);
 
@@ -1035,7 +1033,7 @@ void q6k_rows_r4_q8k(
                     _mm256_madd_epi16(one16, p23));
 
                 const __m128i scale_bytes = _mm_loadl_epi64(
-                    reinterpret_cast<const __m128i*>(scale_words + 2U * group32));
+                    reinterpret_cast<const __m128i*>(scale_words + 8U * group32));
                 const __m256i scale_i32 = _mm256_cvtepi8_epi32(scale_bytes);
                 const __m256 scales = _mm256_mul_ps(
                     row_scales8,
