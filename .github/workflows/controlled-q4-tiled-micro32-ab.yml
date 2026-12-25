@@ -1,0 +1,207 @@
+name: Controlled tiled microtile 32 CPU A/B
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/q4-tiled-micro32]
+    paths:
+      - ".github/workflows/.github/workflows/controlled-q4-tiled-micro32-ab.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  same-worker-ab:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Q4 tiled micro32 candidate and pinned ggml source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Fetch and checkout main baseline in a worktree
+        shell: pwsh
+        run: |
+          git fetch --no-tags origin main
+          if ($LASTEXITCODE -ne 0) { throw "Fetching main failed." }
+          git worktree add --detach ..\NEW_1-main FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Creating main worktree failed." }
+          git -C ..\NEW_1-main submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw "Initializing main submodules failed." }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore pinned llama.cpp build cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+
+      - name: Build main and Q4 tiled micro32 candidate on the same worker
+        shell: pwsh
+        run: |
+          $common = @(
+            "-A", "x64",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_BUILD_TESTS=OFF",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF",
+            "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON",
+            "-DINFERENCE_USE_GGML_CPU_MATMUL=OFF",
+            "-DINFERENCE_USE_GGML_CPU_GDN=OFF",
+            "-DINFERENCE_LLAMA_CPP_NATIVE=OFF",
+            "-DINFERENCE_LLAMA_CPP_CPU_REPACK=ON",
+            "-DGGML_AVX2=ON",
+            "-DGGML_FMA=ON",
+            "-DGGML_F16C=ON",
+            "-DGGML_AVX512=OFF",
+            "-DGGML_AVX512_VNNI=OFF",
+            "-DGGML_AVX512_VBMI=OFF",
+            "-DGGML_AVX_VNNI=OFF",
+            "-DGGML_OPENMP=ON"
+          )
+          cmake -S ..\NEW_1-main -B ..\NEW_1-main\build-main @common
+          if ($LASTEXITCODE -ne 0) { throw "Main baseline configure failed." }
+          cmake --build ..\NEW_1-main\build-main --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Main baseline build failed." }
+
+          cmake -S . -B build-candidate @common
+          if ($LASTEXITCODE -ne 0) { throw "Q4 tiled micro32 candidate configure failed." }
+          cmake --build build-candidate --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Q4 tiled micro32 candidate build failed." }
+
+      - name: Download and verify the matched Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$MODEL" \
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/$MODEL"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          p = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          h = hashlib.sha256()
+          with p.open("rb") as f:
+              for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                  h.update(chunk)
+          actual = h.hexdigest()
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_BYTES={p.stat().st_size}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+
+      - name: Benchmark main, Q4 tiled micro32 candidate and llama.cpp with identical tokens
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          MAIN_EXE="../NEW_1-main/build-main/Release/inference_generate.exe"
+          CANDIDATE_EXE="./build-candidate/Release/inference_generate.exe"
+          for pair in "short:128" "long:1024"; do
+            label="${pair%%:*}"
+            repetitions="${pair##*:}"
+            "$MAIN_EXE" "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_main.log"
+            "$CANDIDATE_EXE" "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_candidate.log"
+            python - "$label" <<'PY'
+          import pathlib, re, sys
+          label = sys.argv[1]
+          logs = {}
+          for variant in ("main", "candidate"):
+              p = pathlib.Path(f"{label}_{variant}.log")
+              logs[variant] = p.read_text(encoding="utf-8", errors="replace")
+          def token_ids(text):
+              matches = re.findall(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", text, flags=re.MULTILINE)
+              if not matches:
+                  raise SystemExit(f"{label}: missing prompt token IDs")
+              return matches[-1]
+          if token_ids(logs["main"]) != token_ids(logs["candidate"]):
+              raise SystemExit(f"{label}: main and candidate token IDs differ")
+          pathlib.Path(f"{label}_token_ids.txt").write_text(token_ids(logs["main"]) + "\n", encoding="utf-8")
+          print(f"{label.upper()}_TOKEN_IDS_MATCH=1")
+          PY
+            LLAMA_ARGS=()
+            if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+              LLAMA_ARGS+=(--reuse-existing)
+            fi
+            python tools/benchmark_llama_cpp.py \
+              --model "$MODEL" \
+              --work-dir llama-cpp-baseline \
+              --token-ids-file "${label}_token_ids.txt" \
+              --threads 4 \
+              --generation-tokens 32 \
+              --repetitions 5 \
+              "${LLAMA_ARGS[@]}" 2>&1 | tee "${label}_llama_cpp.log"
+          done
+
+      - name: Compare main and Q4 tiled micro32 candidate against the same llama.cpp runs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import math, pathlib, re
+          def metric(path, name):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE)
+              if not values:
+                  raise SystemExit(f"{path}: missing {name}")
+              return float(values[-1])
+          rows = []
+          for label in ("short", "long"):
+              llama = f"{label}_llama_cpp.log"
+              tokens = int(metric(llama, "LLAMA_CPP_MATCHED_PROMPT_TOKENS"))
+              llama_prefill = metric(llama, "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+              llama_decode = metric(llama, "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+              refs = {}
+              for variant in ("main", "candidate"):
+                  log = f"{label}_{variant}.log"
+                  prompt = int(metric(log, "PROMPT_TOKENS"))
+                  steps = int(metric(log, "DECODE_FORWARD_STEPS"))
+                  workers = int(metric(log, "CPU_WORKER_POOL_SIZE"))
+                  if prompt != tokens or steps != 32 or workers != 4:
+                      raise SystemExit(f"{label}/{variant}: workload mismatch")
+                  refs[variant] = (
+                      (prompt * 1000.0 / metric(log, "PREFILL_MS")) / llama_prefill,
+                      metric(log, "MODEL_DECODE_TOKENS_PER_SECOND") / llama_decode,
+                  )
+              rows.append((label, tokens, refs["main"], refs["candidate"]))
+          print("| Prompt | Tokens | Main prefill/llama | Candidate prefill/llama | Candidate vs main | Main decode/llama | Candidate decode/llama | Candidate vs main |")
+          print("|---|---:|---:|---:|---:|---:|---:|---:|")
+          for label, tokens, main, candidate in rows:
+              print(f"| {label} | {tokens} | {main[0]*100:.1f}% | {candidate[0]*100:.1f}% | {candidate[0]/main[0]*100:.1f}% | {main[1]*100:.1f}% | {candidate[1]*100:.1f}% | {candidate[1]/main[1]*100:.1f}% |")
+          main_scores = [v for _,_,m,c in rows for v in m]
+          candidate_scores = [v for _,_,m,c in rows for v in c]
+          main_gm = math.prod(main_scores) ** (1/len(main_scores))
+          candidate_gm = math.prod(candidate_scores) ** (1/len(candidate_scores))
+          print(f"MAIN_GEOMEAN_VS_LLAMA={main_gm*100:.2f}%")
+          print(f"CANDIDATE_GEOMEAN_VS_LLAMA={candidate_gm*100:.2f}%")
+          print(f"CANDIDATE_VS_MAIN={candidate_gm/main_gm*100:.2f}%")
+          ratios = [candidate_value/main_value for _,_,main_pair,candidate_pair in rows for main_value,candidate_value in zip(main_pair,candidate_pair)]
+          print(f"MIN_PHASE_CANDIDATE_VS_MAIN={min(ratios)*100:.2f}%")
+          if candidate_gm < main_gm or min(ratios) < 1.0:
+              raise SystemExit("Q4 tiled micro32 candidate regressed against main on the same worker.")
+          PY
+
+      - name: Upload controlled A/B logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEW1-controlled-Q4-tiled-micro32-AB
+          path: |
+            short_main.log
+            short_candidate.log
+            long_main.log
+            long_candidate.log
+            short_llama_cpp.log
+            long_llama_cpp.log
+            short_token_ids.txt
+            long_token_ids.txt
+          if-no-files-found: error
+          retention-days: 14

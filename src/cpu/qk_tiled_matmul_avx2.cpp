@@ -27,7 +27,7 @@ namespace {
 
 #define TILED_TILE_K 256
 #define TILED_TILE_ROWS 256
-#define TILED_MICRO 16
+#define TILED_MICRO 32
 #define TILED_WEIGHT_ROWS TILED_MICRO
 
 // Weight/output row panels span one 16-row microkernel task. Activation
