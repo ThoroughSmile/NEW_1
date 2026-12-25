@@ -1791,8 +1791,8 @@ void test_batched_quantized_embedding_gather_matches_rows() {
     require(weights.decoded_bytes() == 0U && weights.cached_tensor_count() == 0U,
             "batched quantized embedding gather keeps the vocabulary compressed");
 
-    std::vector<float> sentinel(batch.size(), 91.0F);
     const std::array<std::uint32_t, 2> invalid_ids{1U, 9U};
+    std::vector<float> sentinel(features * invalid_ids.size(), 91.0F);
     bool rejected = false;
     try {
         weights.embedding_rows(invalid_ids, sentinel);
