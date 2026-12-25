@@ -247,13 +247,7 @@ bool ggml_cpu_matmul_concat(
         ggml_build_forward_expand(graph, first_projected);
         ggml_build_forward_expand(graph, second_projected);
 
-        auto plan = ggml_graph_plan(
-            graph, static_cast<int>(threads), nullptr);
-        std::vector<std::uint8_t> work(plan.work_size);
-        plan.work_data = work.empty() ? nullptr : work.data();
-        if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) {
-            return false;
-        }
+        if (!compute_graph(graph, threads)) return false;
 
         for (std::size_t token = 0; token < batch_size; ++token) {
             for (std::size_t row = 0; row < first_rows; ++row) {
