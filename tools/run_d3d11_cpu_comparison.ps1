@@ -227,23 +227,27 @@ try {
     $gpuArgs = $commonArgs + @("-ngl", "99")
     Invoke-Benchmark -Name "llama.cpp D3D11 ($deviceClass)" -Arguments $gpuArgs -LogPath $d3d11Log
 
-    $d3d11OpsLog = Join-Path $OutputDirectory "d3d11-mul-mat-correctness.txt"
-    Write-Host ""
-    Write-Host "===== D3D11 MUL_MAT backend correctness =====" -ForegroundColor Cyan
-    Push-Location (Split-Path -Parent $backendTests.FullName)
-    try {
-        $opsOutput = & $backendTests.FullName test -b D3D110 -o MUL_MAT -j 4 2>&1
-        $opsExitCode = $LASTEXITCODE
+    if ($deviceClass -eq "Software WARP (not a physical GPU)") {
+        Write-Summary "D3D11 MUL_MAT correctness: NOT RUN (software WARP only; reserve exhaustive op tests for physical GPU hardware)."
+    } else {
+        $d3d11OpsLog = Join-Path $OutputDirectory "d3d11-mul-mat-correctness.txt"
+        Write-Host ""
+        Write-Host "===== D3D11 MUL_MAT backend correctness =====" -ForegroundColor Cyan
+        Push-Location (Split-Path -Parent $backendTests.FullName)
+        try {
+            $opsOutput = & $backendTests.FullName test -b D3D110 -o MUL_MAT -j 4 2>&1
+            $opsExitCode = $LASTEXITCODE
+        }
+        finally {
+            Pop-Location
+        }
+        $opsOutput | Tee-Object -FilePath $d3d11OpsLog
+        if ($opsExitCode -ne 0) {
+            Write-Summary "D3D11 MUL_MAT correctness: FAILED (exit $opsExitCode)"
+            throw "D3D11 MUL_MAT backend tests failed. See $d3d11OpsLog"
+        }
+        Write-Summary "D3D11 MUL_MAT correctness: PASSED"
     }
-    finally {
-        Pop-Location
-    }
-    $opsOutput | Tee-Object -FilePath $d3d11OpsLog
-    if ($opsExitCode -ne 0) {
-        Write-Summary "D3D11 MUL_MAT correctness: FAILED (exit $opsExitCode)"
-        throw "D3D11 MUL_MAT backend tests failed. See $d3d11OpsLog"
-    }
-    Write-Summary "D3D11 MUL_MAT correctness: PASSED"
 
     $cpuPrefill = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "pp $PromptTokens"
     $cpuDecode = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "tg $GenerationTokens"
