@@ -2508,8 +2508,8 @@ Q4KR4Scales q4k_r4_unpack_scales(std::span<const std::byte> panel) noexcept {
     for (std::size_t group = 0; group < 8U; ++group) {
         for (std::size_t row = 0; row < 4U; ++row) {
             const std::size_t index = group * 4U + row;
-            const std::uint8_t packed = high[index / 16U];
-            const unsigned shift = static_cast<unsigned>((index % 16U) * 4U);
+            const std::uint8_t packed = high[index % 16U];
+            const unsigned shift = static_cast<unsigned>((index / 16U) * 4U);
             const std::uint8_t upper = static_cast<std::uint8_t>(
                 (packed >> shift) & 0x0fU);
             const std::uint8_t low_value = low[index];
@@ -2722,8 +2722,8 @@ void ggml_q4_k_repack_rows_interleaved4_avx2(
                         static_cast<std::uint8_t>((scale & 0x0fU) | ((minimum & 0x0fU) << 4U));
                     const std::uint8_t upper = static_cast<std::uint8_t>(
                         (scale >> 4U) | ((minimum >> 4U) << 2U));
-                    out[kQ4KR4ScaleHOffset + index / 16U] |=
-                        static_cast<std::uint8_t>(upper << ((index % 16U) * 4U));
+                    out[kQ4KR4ScaleHOffset + index % 16U] |=
+                        static_cast<std::uint8_t>(upper << ((index / 16U) * 4U));
                 }
 
                 for (std::size_t ib = 0; ib < 8U; ++ib) {
