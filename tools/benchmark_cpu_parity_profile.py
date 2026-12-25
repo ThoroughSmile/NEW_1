@@ -96,10 +96,8 @@ def main() -> int:
                 str(args.decode_steps), str(prompt_repetitions), str(args.decode_steps),
             ])
             # Prove the opt-in paths ran, not only that they compiled.
-            if "NEW1_GGML_CPU_MATMUL=active" not in custom_output:
-                raise RuntimeError("Upstream GGML CPU matrix multiplication was never used.")
-            if "NEW1_GGML_CPU_Q4_REPACK=active" not in custom_output:
-                raise RuntimeError("Upstream AVX2 Q4_K weight repacking was never used.")
+            if "NEW1_NATIVE_Q4K_TILED=active" not in custom_output:
+                raise RuntimeError("NEW_1's native AVX2 Q4_K long-batch kernel was never used.")
             # Preserve profiling output in the CI log and parity report artifact.
             for line in custom_output.splitlines():
                 if line.startswith(("KERNEL_PROFILE_", "QWEN_LAYER_PROFILE", "QWEN_FFN_PROFILE", "NEW1_GGML_")):
