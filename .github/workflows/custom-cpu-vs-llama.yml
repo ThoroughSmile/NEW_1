@@ -34,12 +34,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore pinned llama.cpp build cache
-        uses: actions/cache@v4
-        with:
-          path: llama-cpp-baseline
-          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
-
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
         run: |
@@ -100,17 +94,3 @@ jobs:
           name: new1-ggml-cpu-parity-report
           path: CPU_PARITY_REPORT.txt
           if-no-files-found: warn
-
-      - name: Upload raw comparison logs
-        uses: actions/upload-artifact@v4
-        with:
-          name: NEW1-custom-CPU-vs-llama-CPU
-          path: |
-            short_custom.log
-            short_llama_cpp.log
-            long_custom.log
-            long_llama_cpp.log
-            short_token_ids.txt
-            long_token_ids.txt
-          if-no-files-found: error
-          retention-days: 14
