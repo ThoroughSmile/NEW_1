@@ -2522,45 +2522,39 @@ Q4KR4Scales q4k_r4_unpack_scales(std::span<const std::byte> panel) noexcept {
     return result;
 }
 
-void q4k_r4_process_groups(
-    std::span<const std::byte> panel,
-    const Q4KR4Scales& unpacked,
-    const QuantizedQ8KActivationBlock& activation,
-    __m256& accumulator,
-    std::array<float, 4>& minimum_correction) noexcept {
-    const __m256i bits1_mask = _mm256_set1_epi8(0x0f);
-    const auto* quants = reinterpret_cast<const __m256i*>(
-        panel.data() + kQ4KR4QuantsOffset);
+struct Q4KR4PreparedPanel {
+    __m256 d4{};
+    std::array<float, 4> dmin{};
+    std::array<std::array<__m256i, 4>, 8> quants{};
+    std::array<__m256i, 8> scaled_scales{};
+    std::array<std::array<std::uint8_t, 4>, 8> minimum{};
+};
 
+Q4KR4PreparedPanel q4k_r4_prepare_panel(std::span<const std::byte> panel) noexcept {
+    Q4KR4PreparedPanel prepared;
+    const auto unpacked = q4k_r4_unpack_scales(panel);
     const __m128i d_half = _mm_loadl_epi64(
         reinterpret_cast<const __m128i*>(panel.data()));
     const __m128i dmin_half = _mm_loadl_epi64(
         reinterpret_cast<const __m128i*>(panel.data() + 8U));
     const __m128 d_rows = _mm_cvtph_ps(d_half);
     const __m128 dmin_rows = _mm_cvtph_ps(dmin_half);
-    const __m256 d4 = _mm256_set_m128(d_rows, d_rows);
+    prepared.d4 = _mm256_set_m128(d_rows, d_rows);
+    _mm_storeu_ps(prepared.dmin.data(), dmin_rows);
 
+    const __m256i low_nibble_mask = _mm256_set1_epi8(0x0f);
+    const auto* quants = reinterpret_cast<const __m256i*>(
+        panel.data() + kQ4KR4QuantsOffset);
     for (std::size_t group = 0; group < 8U; ++group) {
-        // Q4_K's minimum correction is one minimum scale times the sum of
-        // two adjacent Q8_K 16-value sub-block sums.
-        for (std::size_t row = 0; row < 4U; ++row) {
-            const int activation_sum =
-                static_cast<int>(activation.subblock_sums[group * 2U])
-                + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
-            minimum_correction[row] +=
-                static_cast<float>(unpacked.minimum[row][group])
-                * static_cast<float>(activation_sum);
-        }
-
         const __m256i bits1 = _mm256_loadu_si256(quants + group * 2U);
         const __m256i bits2 = _mm256_loadu_si256(quants + group * 2U + 1U);
-        const __m256i qx0 = _mm256_and_si256(bits1, bits1_mask);
-        const __m256i qx1 = _mm256_and_si256(bits2, bits1_mask);
-        const __m256i qx2 = _mm256_and_si256(_mm256_srli_epi16(bits1, 4), bits1_mask);
-        const __m256i qx3 = _mm256_and_si256(_mm256_srli_epi16(bits2, 4), bits1_mask);
+        prepared.quants[group][0] = _mm256_and_si256(bits1, low_nibble_mask);
+        prepared.quants[group][1] = _mm256_and_si256(bits2, low_nibble_mask);
+        prepared.quants[group][2] = _mm256_and_si256(
+            _mm256_srli_epi16(bits1, 4), low_nibble_mask);
+        prepared.quants[group][3] = _mm256_and_si256(
+            _mm256_srli_epi16(bits2, 4), low_nibble_mask);
 
-        // Repeat the four row scales as two adjacent int16 lanes per row.
-        // PMADDWD then produces one int32 partial sum for each output row.
         const std::uint32_t scale_word =
             static_cast<std::uint32_t>(unpacked.scale[0][group])
             | (static_cast<std::uint32_t>(unpacked.scale[1][group]) << 8U)
@@ -2569,23 +2563,50 @@ void q4k_r4_process_groups(
         const __m128i repeated_scales = _mm_set1_epi32(static_cast<int>(scale_word));
         const __m128i paired_scales = _mm_cvtepu8_epi16(
             _mm_unpacklo_epi8(repeated_scales, repeated_scales));
-        const __m256i scales_d = _mm256_broadcastsi128_si256(paired_scales);
+        prepared.scaled_scales[group] =
+            _mm256_broadcastsi128_si256(paired_scales);
+        for (std::size_t row = 0; row < 4U; ++row) {
+            prepared.minimum[group][row] = unpacked.minimum[row][group];
+        }
+    }
+    return prepared;
+}
+
+void q4k_r4_accumulate_token(
+    const Q4KR4PreparedPanel& panel,
+    const QuantizedQ8KActivationBlock& activation,
+    __m256& accumulator,
+    std::array<float, 4>& minimum_correction) noexcept {
+    for (std::size_t group = 0; group < 8U; ++group) {
+        const int activation_sum =
+            static_cast<int>(activation.subblock_sums[group * 2U])
+            + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
+        for (std::size_t row = 0; row < 4U; ++row) {
+            minimum_correction[row] +=
+                static_cast<float>(panel.minimum[group][row])
+                * static_cast<float>(activation_sum);
+        }
 
         const __m256i q8 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(activation.values.data() + group * 32U));
+            reinterpret_cast<const __m256i*>(
+                activation.values.data() + group * 32U));
         const __m256i p01 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
-            _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
+            _mm256_maddubs_epi16(
+                panel.quants[group][0], _mm256_shuffle_epi32(q8, 0x00)),
+            _mm256_maddubs_epi16(
+                panel.quants[group][1], _mm256_shuffle_epi32(q8, 0x55)));
         const __m256i p23 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
-            _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
+            _mm256_maddubs_epi16(
+                panel.quants[group][2], _mm256_shuffle_epi32(q8, 0xaa)),
+            _mm256_maddubs_epi16(
+                panel.quants[group][3], _mm256_shuffle_epi32(q8, 0xff)));
         const __m256i dot_pairs = _mm256_add_epi16(p01, p23);
-        const __m256i scaled_dots = _mm256_madd_epi16(scales_d, dot_pairs);
+        const __m256i scaled_dots = _mm256_madd_epi16(
+            panel.scaled_scales[group], dot_pairs);
         const __m256 contribution = _mm256_mul_ps(
-            d4, _mm256_set1_ps(activation.scale));
+            panel.d4, _mm256_set1_ps(activation.scale));
         accumulator = _mm256_fmadd_ps(
             contribution, _mm256_cvtepi32_ps(scaled_dots), accumulator);
-
     }
 }
 
@@ -2622,22 +2643,17 @@ void q4k_r4_rows(
             const auto panel = repacked.subspan(
                 panel_group_offset + block * kQ4KR4BlockBytes,
                 kQ4KR4BlockBytes);
-            const auto unpacked = q4k_r4_unpack_scales(panel);
-            const __m128i dmin_half = _mm_loadl_epi64(
-                reinterpret_cast<const __m128i*>(panel.data() + 8U));
-            alignas(16) float dmin_rows[4];
-            _mm_store_ps(dmin_rows, _mm_cvtph_ps(dmin_half));
-
+            const auto prepared = q4k_r4_prepare_panel(panel);
             for (std::size_t token = 0; token < batch_size; ++token) {
                 const auto& activation = activations[token * blocks_per_row + block];
                 __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
                 std::array<float, 4> min_correction{};
-                q4k_r4_process_groups(
-                    panel, unpacked, activation, accumulator, min_correction);
+                q4k_r4_accumulate_token(
+                    prepared, activation, accumulator, min_correction);
                 _mm256_storeu_ps(accumulators[token].data(), accumulator);
                 for (std::size_t row = 0; row < 4U; ++row) {
                     minimum_totals[token][row] +=
-                        dmin_rows[row] * activation.scale * min_correction[row];
+                        prepared.dmin[row] * activation.scale * min_correction[row];
                 }
             }
         }
