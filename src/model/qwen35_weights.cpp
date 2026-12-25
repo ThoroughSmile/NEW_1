@@ -606,6 +606,30 @@ void Qwen35WeightStore::linear(
             }
             return;
         }
+
+        if (batch_size >= 64U && descriptor->ggml_type == 13U
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            static std::atomic_flag reported_q5_prefill = ATOMIC_FLAG_INIT;
+            if (!reported_q5_prefill.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q5K_PREFILL=active\\n", stderr);
+            }
+            return;
+        }
+
+        if (batch_size >= 64U && descriptor->ggml_type == 8U
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            static std::atomic_flag reported_q8_prefill = ATOMIC_FLAG_INIT;
+            if (!reported_q8_prefill.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q8_0_PREFILL=active\\n", stderr);
+            }
+            return;
+        }
 #endif
 
         if (descriptor->ggml_type == 8) {
