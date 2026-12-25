@@ -2528,8 +2528,6 @@ void q4k_r4_process_groups(
     const QuantizedQ8KActivationBlock& activation,
     __m256& accumulator,
     std::array<float, 4>& minimum_correction) noexcept {
-    const __m128i nibble_mask128 = _mm_set1_epi8(0x0f);
-    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
     const __m256i bits1_mask = _mm256_set1_epi8(0x0f);
     const auto* quants = reinterpret_cast<const __m256i*>(
         panel.data() + kQ4KR4QuantsOffset);
@@ -2588,8 +2586,6 @@ void q4k_r4_process_groups(
         accumulator = _mm256_fmadd_ps(
             contribution, _mm256_cvtepi32_ps(scaled_dots), accumulator);
 
-        (void)nibble_mask128;
-        (void)nibble_mask;
     }
 }
 
@@ -2686,8 +2682,9 @@ void ggml_q4_k_repack_rows_interleaved4_avx2(
     for (std::size_t group = 0; group < rows / 4U; ++group) {
         for (std::size_t block = 0; block < blocks_per_row; ++block) {
             auto panel = repacked.subspan(
-                group * panel_group_bytes + block * kQ4KR4BlockBytes,
+                group * row_bytes * 4U + block * kQ4KR4BlockBytes,
                 kQ4KR4BlockBytes);
+            std::fill(panel.begin(), panel.end(), std::byte{0});
             auto* out = reinterpret_cast<std::uint8_t*>(panel.data());
             for (std::size_t row_in_group = 0; row_in_group < 4U; ++row_in_group) {
                 const std::size_t row = group * 4U + row_in_group;
