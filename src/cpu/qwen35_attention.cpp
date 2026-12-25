@@ -188,7 +188,6 @@ void run_feed_forward_batch(
     std::vector<float> gate_up(2U * ffn * batch_size);
     const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
     const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
-    std::vector<float> activated(ffn * batch_size);
     weights.linear_concat(
         name("ffn_gate", "weight"), name("ffn_up", "weight"),
         normalized, batch_size, gate_up);
@@ -197,14 +196,14 @@ void run_feed_forward_batch(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
-    swiglu_f32(gate, up, activated);
+    swiglu_f32(gate, up, gate);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
     std::vector<float> down(embedding * batch_size);
-    weights.linear(name("ffn_down", "weight"), activated, batch_size, down);
+    weights.linear(name("ffn_down", "weight"), gate, batch_size, down);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_down_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
@@ -791,11 +790,13 @@ void qwen35_full_attention_block_prefill_f32(
         ProfileClock::now() - profile_phase_started).count();
     profile_phase_started = ProfileClock::now();
 #endif
-    std::vector<float> after_attention(embedding * batch_size);
-    for (std::size_t i = 0; i < after_attention.size(); ++i) {
-        after_attention[i] = hidden[i] + projected[i];
+    // Reuse the output-projection buffer as the residual stream. The
+    // attention projection is dead after this point, so this removes one full
+    // embedding-by-batch allocation and copy per full-attention layer.
+    for (std::size_t i = 0; i < projected.size(); ++i) {
+        projected[i] += hidden[i];
     }
-    run_feed_forward_batch(weights, layer_index, config, after_attention, batch_size, output);
+    run_feed_forward_batch(weights, layer_index, config, projected, batch_size, output);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
         ProfileClock::now() - profile_phase_started).count();
