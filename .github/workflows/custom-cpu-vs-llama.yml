@@ -74,6 +74,151 @@ jobs:
           print(f"Applied native CPU optimization patch: {actual}; {len(patch)} bytes")
           PY
 
+      - name: Parallelize independent Q4_K/Q6_K activation panels
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/cpu/qk_tiled_matmul_avx2.cpp")
+          source = path.read_text(encoding="utf-8")
+          start = source.find("std::vector<tiled_tile_src1> quantize_feature_major(")
+          if start < 0:
+              raise SystemExit("quantize_feature_major function not found")
+          brace = source.find("{", start)
+          if brace < 0:
+              raise SystemExit("quantize_feature_major opening brace not found")
+          depth = 0
+          end = -1
+          for pos in range(brace, len(source)):
+              if source[pos] == "{":
+                  depth += 1
+              elif source[pos] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      end = pos + 1
+                      break
+          if end < 0:
+              raise SystemExit("quantize_feature_major closing brace not found")
+
+          replacement = r'''std::vector<tiled_tile_src1> quantize_feature_major(
+              std::span<const float> input,
+              std::size_t batch_size,
+              std::size_t columns,
+              bool bias_activations) {
+              if (batch_size == 0U || columns == 0U || columns % 256U != 0U
+                  || batch_size > std::numeric_limits<std::size_t>::max() / columns
+                  || input.size() != columns * batch_size) {
+                  throw std::invalid_argument("Tiled quantized activation dimensions are invalid.");
+              }
+
+              const std::size_t blocks_per_token = columns / 256U;
+              const std::size_t token_tiles =
+                  (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+              if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+                  throw std::invalid_argument("Tiled activation panel count overflows size_t.");
+              }
+
+              // Each 256-token panel is independently written by one worker.
+              // This avoids the old serial transpose/quantize pass across the
+              // entire prompt before the already-parallel row GEMM begins.
+              std::vector<tiled_tile_src1> panels(token_tiles * blocks_per_token);
+              for (auto& panel : panels) {
+                  std::memset(&panel, 0, sizeof(panel));
+              }
+
+              const __m256i activation_bias =
+                  _mm256_set1_epi8(static_cast<char>(0x80));
+              const auto quantize_token_tile = [&](std::size_t tile_index) {
+                  alignas(32) std::array<float, 1024> token_major_tile{};
+                  const std::size_t tile_begin = tile_index * TILED_TILE_ROWS;
+                  const std::size_t tile_end =
+                      std::min(batch_size, tile_begin + TILED_TILE_ROWS);
+
+                  for (std::size_t token_start = tile_begin;
+                       token_start < tile_end; token_start += 4U) {
+                      const std::size_t actual_tokens =
+                          std::min<std::size_t>(4U, tile_end - token_start);
+                      for (std::size_t block_index = 0;
+                           block_index < blocks_per_token; ++block_index) {
+                          const std::size_t feature_start = block_index * 256U;
+                          if (actual_tokens == 4U) {
+                              transpose_feature_major_x4(
+                                  input, batch_size, token_start, feature_start,
+                                  token_major_tile.data());
+                          } else {
+                              // The final tail remains bounds-safe.
+                              for (std::size_t token = 0; token < actual_tokens; ++token) {
+                                  float* row = token_major_tile.data() + token * 256U;
+                                  for (std::size_t feature = 0; feature < 256U; ++feature) {
+                                      row[feature] =
+                                          input[(feature_start + feature) * batch_size
+                                              + token_start + token];
+                                  }
+                              }
+                          }
+
+                          auto& panel =
+                              panels[tile_index * blocks_per_token + block_index];
+                          for (std::size_t token = 0; token < actual_tokens; ++token) {
+                              const std::size_t global_token = token_start + token;
+                              const std::size_t local_token = global_token - tile_begin;
+                              const Q8KActivationBlock block = quantize_q8k_block(
+                                  std::span<const float>(
+                                      token_major_tile.data() + token * 256U, 256U));
+
+                              panel.d[local_token] = block.scale;
+                              std::uint8_t* destination =
+                                  reinterpret_cast<std::uint8_t*>(
+                                      panel.q + local_token * TILED_TILE_K);
+                              if (bias_activations) {
+                                  for (std::size_t i = 0; i < 256U; i += 32U) {
+                                      const __m256i values = _mm256_loadu_si256(
+                                          reinterpret_cast<const __m256i*>(
+                                              block.values.data() + i));
+                                      _mm256_storeu_si256(
+                                          reinterpret_cast<__m256i*>(destination + i),
+                                          _mm256_xor_si256(values, activation_bias));
+                                  }
+                              } else {
+                                  std::memcpy(destination, block.values.data(), 256U);
+                              }
+
+                              if (bias_activations) {
+                                  for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
+                                      panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
+                                          static_cast<std::int32_t>(block.sums[subblock]);
+                                  }
+                              } else {
+                                  for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                                      panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
+                                          static_cast<std::int32_t>(block.sums[subblock * 2U])
+                                          + static_cast<std::int32_t>(
+                                              block.sums[subblock * 2U + 1U]);
+                                  }
+                              }
+                          }
+                      }
+                  }
+              };
+
+              auto& pool = CpuThreadPool::instance();
+              if (token_tiles >= 2U && batch_size >= 512U
+                  && pool.concurrency() > 1U) {
+                  pool.parallel_for(token_tiles, 1U, quantize_token_tile);
+              } else {
+                  for (std::size_t tile = 0; tile < token_tiles; ++tile) {
+                      quantize_token_tile(tile);
+                  }
+              }
+              return panels;
+          }'''
+          source = source[:start] + replacement + source[end:]
+          path.write_text(source, encoding="utf-8")
+          print("Parallelized Q4_K/Q6_K activation packing across independent 256-token panels.")
+          PY
+
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
         run: |
