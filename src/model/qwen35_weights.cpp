@@ -10,6 +10,7 @@
 #include "inference/cpu/ggml_cpu_matmul.hpp"
 #endif
 #include "inference/cpu/cpu_features.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 #include "inference/model/dequantize.hpp"
 #include "inference/vulkan/ggml_vulkan_linear.hpp"
 
@@ -845,5 +846,110 @@ void Qwen35WeightStore::linear(
         output.data(), output_features, batch_size, batch_size};
     matmul_f32_optimized(lhs, rhs, result);
 }
+
+void Qwen35WeightStore::embedding_rows(
+    std::span<const std::uint32_t> token_ids,
+    std::span<float> output) {
+    if (token_ids.empty()) {
+        if (!output.empty()) {
+            throw std::invalid_argument("Empty embedding batch must have an empty output span.");
+        }
+        return;
+    }
+
+    const auto* descriptor = model_.find_tensor("token_embd.weight");
+    if (!descriptor || descriptor->dimensions.size() != 2
+        || (descriptor->ggml_type != 8U && descriptor->ggml_type != 12U
+            && descriptor->ggml_type != 13U && descriptor->ggml_type != 14U)) {
+        if (!descriptor) {
+            throw GGUFError("Required model embedding tensor was not found: token_embd.weight");
+        }
+        if (descriptor->dimensions.size() != 2) {
+            throw GGUFError("token_embd.weight must be a rank-two tensor.");
+        }
+        const auto& decoded = tensor("token_embd.weight");
+        const auto features = static_cast<std::size_t>(decoded.dimensions[0]);
+        const auto vocabulary = decoded.dimensions[1];
+        if (features == 0U || features > std::numeric_limits<std::size_t>::max() / token_ids.size()
+            || output.size() != features * token_ids.size()) {
+            throw std::invalid_argument("Embedding batch dimensions are invalid.");
+        }
+        for (std::size_t token = 0; token < token_ids.size(); ++token) {
+            const auto id = token_ids[token];
+            if (id >= vocabulary) {
+                throw std::out_of_range("Token ID is outside the model vocabulary.");
+            }
+            const auto offset = static_cast<std::size_t>(id) * features;
+            for (std::size_t feature = 0; feature < features; ++feature) {
+                output[feature * token_ids.size() + token] = decoded.values[offset + feature];
+            }
+        }
+        return;
+    }
+
+    if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+        || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        throw GGUFError("Embedding dimensions exceed this process's address space.");
+    }
+    const auto features = static_cast<std::size_t>(descriptor->dimensions[0]);
+    const auto vocabulary = static_cast<std::size_t>(descriptor->dimensions[1]);
+    const auto batch_size = token_ids.size();
+    if (features == 0U || batch_size > std::numeric_limits<std::size_t>::max() / features
+        || output.size() != features * batch_size) {
+        throw std::invalid_argument("Embedding batch dimensions are invalid.");
+    }
+    const auto row_bytes = ggml_storage_size_bytes(descriptor->ggml_type, features);
+    if (!row_bytes || *row_bytes == 0U
+        || vocabulary > std::numeric_limits<std::size_t>::max() / *row_bytes) {
+        throw GGUFError("Embedding tensor has invalid quantized row dimensions.");
+    }
+    const auto payload = model_.tensor_payload(*descriptor);
+    const auto required_bytes = vocabulary * *row_bytes;
+    if (payload.size() != required_bytes) {
+        throw GGUFError("Embedding tensor payload does not match its declared row dimensions.");
+    }
+
+    // Validate every ID before starting parallel writes, so failure cannot
+    // leave a partially updated prompt activation matrix.
+    for (const auto id : token_ids) {
+        if (id >= vocabulary) {
+            throw std::out_of_range("Token ID is outside the model vocabulary.");
+        }
+    }
+
+    // GGUF stores each token's embedding contiguously. Decode rows into a
+    // token-major scratch matrix in parallel, then transpose it in cache-sized
+    // tiles into NEW_1's feature-major activation layout.
+    std::vector<float> token_major(features * batch_size);
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(batch_size, 16U, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> decoded_row(features);
+        for (std::size_t token = begin; token < end; ++token) {
+            const auto offset = static_cast<std::size_t>(token_ids[token]) * *row_bytes;
+            dequantize_ggml_to_f32(
+                descriptor->ggml_type,
+                payload.subspan(offset, *row_bytes),
+                decoded_row);
+            std::copy(
+                decoded_row.begin(), decoded_row.end(),
+                token_major.begin() + static_cast<std::ptrdiff_t>(token * features));
+        }
+    });
+
+    constexpr std::size_t tile = 32U;
+    for (std::size_t token_base = 0; token_base < batch_size; token_base += tile) {
+        const auto token_end = std::min(batch_size, token_base + tile);
+        for (std::size_t feature_base = 0; feature_base < features; feature_base += tile) {
+            const auto feature_end = std::min(features, feature_base + tile);
+            for (std::size_t token = token_base; token < token_end; ++token) {
+                const auto* source = token_major.data() + token * features;
+                for (std::size_t feature = feature_base; feature < feature_end; ++feature) {
+                    output[feature * batch_size + token] = source[feature];
+                }
+            }
+        }
+    }
+}
+
 
 } // namespace inference

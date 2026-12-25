@@ -45,6 +45,9 @@ public:
     [[nodiscard]] const DecodedF32Tensor& tensor(std::string_view name);
     [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
     [[nodiscard]] std::span<const float> embedding_row(std::uint32_t token_id);
+    // Decode a batch of GGUF embedding rows in parallel and write the
+    // feature-major [feature][token] layout consumed by the prompt graph.
+    void embedding_rows(std::span<const std::uint32_t> token_ids, std::span<float> output);
 
     // Weight layout follows GGUF/ggml: dimensions [input, output], with input
     // contiguous for each output row. Activations are [input_features, batch].

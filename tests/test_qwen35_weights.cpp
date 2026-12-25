@@ -1749,6 +1749,62 @@ void test_batch_projection_and_cache_reuse() {
             "repeated access reuses cached weights");
 }
 
+void test_batched_quantized_embedding_gather_matches_rows() {
+    constexpr std::size_t features = 256U;
+    constexpr std::size_t vocabulary = 4U;
+    constexpr std::size_t row_bytes = 210U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64U;
+
+    inference::GGUFTensorInfo embedding;
+    embedding.name = "token_embd.weight";
+    embedding.dimensions = {features, vocabulary};
+    embedding.element_count = features * vocabulary;
+    embedding.ggml_type = 14U;
+    embedding.offset = 0U;
+    embedding.absolute_file_offset = model.file.tensor_data_offset;
+    embedding.byte_size = vocabulary * row_bytes;
+    model.file.tensors.push_back(embedding);
+    for (std::size_t token = 0; token < vocabulary; ++token) {
+        append_q6k_row(model.tensor_storage, static_cast<std::uint8_t>(token * 37U + 11U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    const std::array<std::uint32_t, 5> token_ids{3U, 1U, 0U, 3U, 2U};
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> batch(features * token_ids.size());
+    weights.embedding_rows(token_ids, batch);
+
+    const auto payload = model.tensor_payload("token_embd.weight");
+    std::vector<float> expected_row(features);
+    for (std::size_t token = 0; token < token_ids.size(); ++token) {
+        const auto offset = static_cast<std::size_t>(token_ids[token]) * row_bytes;
+        inference::dequantize_ggml_to_f32(
+            14U, payload.subspan(offset, row_bytes), expected_row);
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            require(
+                batch[feature * token_ids.size() + token] == expected_row[feature],
+                "batched Q6_K embedding gather matches independent row decoding");
+        }
+    }
+    require(weights.decoded_bytes() == 0U && weights.cached_tensor_count() == 0U,
+            "batched quantized embedding gather keeps the vocabulary compressed");
+
+    std::vector<float> sentinel(batch.size(), 91.0F);
+    const std::array<std::uint32_t, 2> invalid_ids{1U, 9U};
+    bool rejected = false;
+    try {
+        weights.embedding_rows(invalid_ids, sentinel);
+    } catch (const std::out_of_range&) {
+        rejected = true;
+    }
+    require(rejected, "batched embedding gather rejects an invalid token ID");
+    require(std::all_of(sentinel.begin(), sentinel.end(),
+                        [](float value) { return value == 91.0F; }),
+            "batched embedding gather validates IDs before writing output");
+}
+
 void test_embedding_lookup_and_memory_limit() {
     const auto model = make_model();
     inference::Qwen35WeightStore weights(model);
@@ -1808,6 +1864,7 @@ int main() {
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();
         test_batch_projection_and_cache_reuse();
+        test_batched_quantized_embedding_gather_matches_rows();
         test_embedding_lookup_and_memory_limit();
         test_rejects_bad_tensor_rank_and_batch_sizes();
         std::cout << "All Qwen3.5 weight-store tests passed.\n";
