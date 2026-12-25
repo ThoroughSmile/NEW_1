@@ -407,6 +407,65 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     });
 }
 
+void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
+    std::span<const float> input,
+    std::span<const float> packed_kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output) {
+    constexpr std::size_t history_size = 3U;
+    const std::size_t channels = state.channels;
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(channels, 8U, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t channel = begin; channel < end; ++channel) {
+            const float old_history[history_size] = {
+                state.values[channel],
+                state.values[channels + channel],
+                state.values[2U * channels + channel]
+            };
+
+            const std::size_t saved_count = std::min(batch_size, history_size);
+            const std::size_t input_start = batch_size - saved_count;
+            float input_tail[history_size]{};
+            for (std::size_t i = 0; i < saved_count; ++i) {
+                input_tail[history_size - saved_count + i] =
+                    input[channel * batch_size + input_start + i];
+            }
+
+            const float* weights = packed_kernel_weights.data() + channel;
+            const float weight0 = weights[0U * channels];
+            const float weight1 = weights[1U * channels];
+            const float weight2 = weights[2U * channels];
+            const float weight3 = weights[3U * channels];
+            float prefix = 0.0F;
+            prefix += old_history[0] * weight0;
+            prefix += old_history[1] * weight1;
+            prefix += old_history[2] * weight2;
+
+            const std::size_t offset = channel * batch_size;
+            const __m256 prefix_vector = _mm256_set1_ps(prefix);
+            const __m256 final_weight = _mm256_set1_ps(weight3);
+            std::size_t token = 0;
+            for (; token + 7U < batch_size; token += 8U) {
+                const __m256 current = _mm256_loadu_ps(input.data() + offset + token);
+                const __m256 product = _mm256_mul_ps(current, final_weight);
+                _mm256_storeu_ps(
+                    output.data() + offset + token,
+                    _mm256_add_ps(prefix_vector, product));
+            }
+            for (; token < batch_size; ++token) {
+                output[offset + token] = prefix + input[offset + token] * weight3;
+            }
+
+            const std::size_t retained_old = history_size - saved_count;
+            for (std::size_t row = 0; row < history_size; ++row) {
+                state.values[row * channels + channel] =
+                    row < retained_old ? old_history[row + saved_count] : input_tail[row];
+            }
+        }
+    });
+}
+
 void qwen35_ssm_conv_step_f32_avx2_unchecked(
     std::span<const float> input,
     std::span<const float> kernel_weights,

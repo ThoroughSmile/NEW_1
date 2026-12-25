@@ -238,6 +238,70 @@ void test_gdn_128_tiled_prefill_matches_sequential_tokens() {
     }
 }
 
+void test_ssm_conv_batch_matches_token_steps() {
+    constexpr std::size_t channels = 32U;
+    constexpr std::size_t kernel = 4U;
+    const std::array<std::size_t, 9> batches{1U, 2U, 3U, 7U, 8U, 9U, 33U, 73U, 257U};
+    std::vector<float> weights(channels * kernel);
+    for (std::size_t channel = 0; channel < channels; ++channel) {
+        for (std::size_t tap = 0; tap < kernel; ++tap) {
+            weights[channel * kernel + tap] =
+                static_cast<float>(static_cast<int>((channel * 7U + tap * 13U) % 31U) - 15) * 0.0031F;
+        }
+    }
+    for (const std::size_t batch : batches) {
+        inference::Qwen35ConvState initial(channels, kernel);
+        for (std::size_t i = 0; i < initial.values.size(); ++i) {
+            const int centered = static_cast<int>((i * 5U + batch) % 43U) - 21;
+            initial.values[i] = static_cast<float>(centered) * 0.0019F;
+        }
+        inference::Qwen35ConvState batched = initial;
+        inference::Qwen35ConvState sequential = initial;
+        std::vector<float> input(channels * batch), expected(input.size()), actual(input.size());
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            for (std::size_t token = 0; token < batch; ++token) {
+                input[channel * batch + token] =
+                    static_cast<float>(static_cast<int>((channel * 19U + token * 11U) % 59U) - 29) * 0.0023F;
+            }
+        }
+        std::vector<float> input_token(channels), output_token(channels);
+        for (std::size_t token = 0; token < batch; ++token) {
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                input_token[channel] = input[channel * batch + token];
+            }
+            inference::qwen35_ssm_conv_step_f32(
+                input_token, weights, sequential, output_token);
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                expected[channel * batch + token] = output_token[channel];
+            }
+        }
+
+        inference::qwen35_ssm_conv_prefill_f32(input, weights, batch, batched, actual);
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            near(actual[i], expected[i], 2.0e-6F,
+                 "batched causal convolution matches sequential token output");
+        }
+        for (std::size_t i = 0; i < batched.values.size(); ++i) {
+            near(batched.values[i], sequential.values[i], 1.0e-7F,
+                 "batched causal convolution retains the same history state");
+        }
+
+        inference::Qwen35ConvState inplace_state = initial;
+        std::vector<float> inplace = input;
+        inference::qwen35_ssm_conv_prefill_f32(
+            std::span<const float>(inplace), weights, batch,
+            inplace_state, std::span<float>(inplace));
+        for (std::size_t i = 0; i < inplace.size(); ++i) {
+            near(inplace[i], expected[i], 2.0e-6F,
+                 "batched causal convolution supports in-place prompt buffers");
+        }
+        for (std::size_t i = 0; i < inplace_state.values.size(); ++i) {
+            near(inplace_state.values[i], sequential.values[i], 1.0e-7F,
+                 "in-place batched convolution preserves final history");
+        }
+    }
+}
+
 void test_gdn_single_head_update_and_decay() {
     inference::Qwen35GatedDeltaState state(1, 2);
     const std::array<float, 2> q{1.0F, 0.0F}, k{1.0F, 0.0F}, v{2.0F, 3.0F};
@@ -349,4 +413,5 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){
+    test_ssm_conv_batch_matches_token_steps();try{test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

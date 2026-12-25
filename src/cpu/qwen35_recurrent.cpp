@@ -47,6 +47,12 @@ void qwen35_ssm_conv_step_f32_avx2_unchecked(
     std::span<const float> kernel_weights,
     Qwen35ConvState& state,
     std::span<float> output);
+void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output);
 #endif
 
 namespace {
@@ -360,6 +366,62 @@ void qwen35_ssm_conv_step_f32(
     }
     const auto last_offset = (state.kernel_size - 2) * state.channels;
     std::copy(input.begin(), input.end(), state.values.begin() + static_cast<std::ptrdiff_t>(last_offset));
+}
+
+void qwen35_ssm_conv_prefill_f32(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output) {
+    if (state.channels == 0 || state.kernel_size < 2 || batch_size == 0
+        || batch_size > std::numeric_limits<std::size_t>::max() / state.channels) {
+        throw std::invalid_argument("SSM convolution prefill dimensions are invalid.");
+    }
+    const std::size_t activation_count = state.channels * batch_size;
+    const std::size_t kernel_elements = checked_product(
+        state.channels, state.kernel_size, "SSM convolution kernel");
+    const std::size_t history_elements = checked_product(
+        state.channels, state.kernel_size - 1U, "SSM convolution history");
+    if (input.size() != activation_count || output.size() != activation_count
+        || kernel_weights.size() != kernel_elements
+        || state.values.size() != history_elements) {
+        throw std::invalid_argument("SSM convolution prefill spans do not match its state.");
+    }
+
+    require_finite(input, "SSM convolution prefill input");
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && state.channels >= 8U && state.kernel_size == 4U) {
+        if (!state.kernel_weights_cached) {
+            require_finite(kernel_weights, "SSM convolution kernel");
+            state.packed_kernel_weights.resize(kernel_elements);
+            for (std::size_t tap = 0; tap < state.kernel_size; ++tap) {
+                for (std::size_t channel = 0; channel < state.channels; ++channel) {
+                    state.packed_kernel_weights[tap * state.channels + channel] =
+                        kernel_weights[channel * state.kernel_size + tap];
+                }
+            }
+            state.kernel_weights_cached = true;
+        }
+        qwen35_ssm_conv_prefill_f32_avx2_unchecked(
+            input, state.packed_kernel_weights, batch_size, state, output);
+        return;
+    }
+#endif
+
+    std::vector<float> input_token(state.channels), output_token(state.channels);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t channel = 0; channel < state.channels; ++channel) {
+            input_token[channel] = input[channel * batch_size + token];
+        }
+        qwen35_ssm_conv_step_f32(input_token, kernel_weights, state, output_token);
+        for (std::size_t channel = 0; channel < state.channels; ++channel) {
+            output[channel * batch_size + token] = output_token[channel];
+        }
+    }
 }
 
 } // namespace inference

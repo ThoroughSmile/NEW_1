@@ -409,7 +409,7 @@ void qwen35_recurrent_block_prefill_f32(
 
     const std::size_t head_vector_size = heads * head_dimension;
     const std::size_t batch_vector_size = head_vector_size * batch_size;
-    std::vector<float> qkv(qkv_size), convolved(qkv_size);
+    std::vector<float> qkv(qkv_size);
     std::vector<float> q(qkv_size / 3), k(qkv_size / 3), v(qkv_size / 3);
     std::vector<float> q_all(batch_vector_size), k_all(batch_vector_size);
     std::vector<float> v_all(batch_vector_size), recurrent_output_all(batch_vector_size);
@@ -419,9 +419,12 @@ void qwen35_recurrent_block_prefill_f32(
     std::vector<float> q_head(head_dimension), z_head(head_dimension);
     std::vector<float> gated_all(gate_size * batch_size);
 
-    // Depthwise convolution is causal and remains token ordered. After it
-    // produces all Q/K/V vectors, each head owns an independent recurrent
-    // matrix and can consume its complete prompt on one persistent worker.
+    // Causal convolution is independent across channels. Process the full
+    // prompt in channel-parallel AVX2 tiles, then consume Q/K/V in token order.
+    qwen35_ssm_conv_prefill_f32(
+        qkv_all, convolution, batch_size, state.convolution, qkv_all);
+    silu_f32(qkv_all, qkv_all);
+
     for (std::size_t token = 0; token < batch_size; ++token) {
         for (std::size_t feature = 0; feature < qkv_size; ++feature) {
             qkv[feature] = qkv_all[feature * batch_size + token];
@@ -429,13 +432,10 @@ void qwen35_recurrent_block_prefill_f32(
         for (std::size_t feature = 0; feature < beta_alpha_size; ++feature) {
             beta_alpha[feature] = beta_alpha_all[feature * batch_size + token];
         }
-
-        qwen35_ssm_conv_step_f32(qkv, convolution, state.convolution, convolved);
-        silu_f32(convolved, convolved);
-        std::copy_n(convolved.begin(), q.size(), q.begin());
-        std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size()),
+        std::copy_n(qkv.begin(), q.size(), q.begin());
+        std::copy_n(qkv.begin() + static_cast<std::ptrdiff_t>(q.size()),
                     k.size(), k.begin());
-        std::copy_n(convolved.begin() + static_cast<std::ptrdiff_t>(q.size() + k.size()),
+        std::copy_n(qkv.begin() + static_cast<std::ptrdiff_t>(q.size() + k.size()),
                     v.size(), v.begin());
 
         for (std::size_t head = 0; head < heads; ++head) {

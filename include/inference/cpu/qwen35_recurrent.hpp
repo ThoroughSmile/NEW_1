@@ -67,4 +67,14 @@ void qwen35_ssm_conv_step_f32(
     Qwen35ConvState& state,
     std::span<float> output);
 
+// Process a complete feature-major prompt [channel, token] through causal
+// depthwise convolution. Input/output may alias; state ends with the final
+// kernel_size-1 raw input tokens.
+void qwen35_ssm_conv_prefill_f32(
+    std::span<const float> input,
+    std::span<const float> kernel_weights,
+    std::size_t batch_size,
+    Qwen35ConvState& state,
+    std::span<float> output);
+
 } // namespace inference
