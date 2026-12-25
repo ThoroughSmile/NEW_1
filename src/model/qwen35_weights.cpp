@@ -390,7 +390,7 @@ void Qwen35WeightStore::linear_concat(
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
 
-    if (batch_size >= 64U) {
+    if (batch_size >= 256U) {
         constexpr std::uint64_t max_tiled_pair_cache_bytes =
             2ULL * 1024ULL * 1024ULL * 1024ULL;
         auto tiled_cached = q4k_tiled_pair_cache_.find(key);
