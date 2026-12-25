@@ -102,6 +102,8 @@ def main() -> int:
                 raise RuntimeError("NEW_1's fused Q4_K gate/up projection path was never used.")
             if "NEW1_GGML_Q6K_PREFILL=active" not in custom_output:
                 raise RuntimeError("The upstream AVX2 Q6_K long-prompt path was never used.")
+            if "NEW1_GGML_Q6K_OUTPUT_DECODE=active" not in custom_output:
+                raise RuntimeError("The upstream Q6_K tied-output projection path was never used.")
             if "NEW1_GGML_Q5K_PREFILL=active" not in custom_output:
                 raise RuntimeError("The upstream AVX2 Q5_K long-prompt path was never used.")
             if "NEW1_GGML_Q8_0_PREFILL=active" not in custom_output:
