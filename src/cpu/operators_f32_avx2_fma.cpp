@@ -218,6 +218,87 @@ void rms_norm_f32_avx2_fma(
     scale_normalized_f32(input, weight, scale, output);
 }
 
+void rms_norm_batch_feature_major_f32_avx2_fma(
+    std::span<const float> input,
+    std::span<const float> weight,
+    std::size_t batch_size,
+    float epsilon,
+    std::span<float> output) {
+    const std::size_t features = weight.size();
+    if (batch_size == 0U || input.size() != features * batch_size
+        || output.size() != input.size()
+        || !(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("Batched feature-major RMSNorm AVX2 dimensions are invalid.");
+    }
+
+    constexpr std::size_t lanes = 4U;
+    const __m256d epsilon_v = _mm256_set1_pd(static_cast<double>(epsilon));
+    const __m256d one = _mm256_set1_pd(1.0);
+    std::size_t token = 0U;
+
+    for (; token + lanes <= batch_size; token += lanes) {
+        __m256d sum0 = _mm256_setzero_pd();
+        __m256d sum1 = _mm256_setzero_pd();
+        __m256d sum2 = _mm256_setzero_pd();
+        __m256d sum3 = _mm256_setzero_pd();
+        std::size_t feature = 0U;
+
+        for (; feature + 3U < features; feature += 4U) {
+            const __m256d x0 = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + (feature + 0U) * batch_size + token));
+            const __m256d x1 = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + (feature + 1U) * batch_size + token));
+            const __m256d x2 = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + (feature + 2U) * batch_size + token));
+            const __m256d x3 = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + (feature + 3U) * batch_size + token));
+            sum0 = _mm256_fmadd_pd(x0, x0, sum0);
+            sum1 = _mm256_fmadd_pd(x1, x1, sum1);
+            sum2 = _mm256_fmadd_pd(x2, x2, sum2);
+            sum3 = _mm256_fmadd_pd(x3, x3, sum3);
+        }
+        for (; feature < features; ++feature) {
+            const __m256d x = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + feature * batch_size + token));
+            sum0 = _mm256_fmadd_pd(x, x, sum0);
+        }
+
+        const __m256d sum = _mm256_add_pd(
+            _mm256_add_pd(sum0, sum1), _mm256_add_pd(sum2, sum3));
+        const __m256d mean = _mm256_add_pd(
+            _mm256_div_pd(sum, _mm256_set1_pd(static_cast<double>(features))),
+            epsilon_v);
+        const __m256d scale = _mm256_div_pd(one, _mm256_sqrt_pd(mean));
+
+        for (feature = 0U; feature < features; ++feature) {
+            const __m256d x = _mm256_cvtps_pd(
+                _mm_loadu_ps(input.data() + feature * batch_size + token));
+            const __m256d w = _mm256_set1_pd(static_cast<double>(weight[feature]));
+            const __m256d y = _mm256_mul_pd(_mm256_mul_pd(x, scale), w);
+            _mm_storeu_ps(
+                output.data() + feature * batch_size + token,
+                _mm256_cvtpd_ps(y));
+        }
+    }
+
+    // Scalar tails preserve full double-precision accumulation for 1-3
+    // remaining tokens. The main model batches are typically multiples of 4.
+    for (; token < batch_size; ++token) {
+        double sum_squares = 0.0;
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const float value = input[feature * batch_size + token];
+            sum_squares += static_cast<double>(value) * value;
+        }
+        const float scale = static_cast<float>(
+            1.0 / std::sqrt(sum_squares / static_cast<double>(features)
+                            + static_cast<double>(epsilon)));
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const std::size_t index = feature * batch_size + token;
+            output[index] = input[index] * scale * weight[feature];
+        }
+    }
+}
+
 void l2_normalize_f32_avx2_fma(
     std::span<const float> input,
     float epsilon,

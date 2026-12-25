@@ -9,6 +9,8 @@
 namespace inference {
 void rms_norm_f32_avx2_fma(
     std::span<const float>, std::span<const float>, float, std::span<float>);
+void rms_norm_batch_feature_major_f32_avx2_fma(
+    std::span<const float>, std::span<const float>, std::size_t, float, std::span<float>);
 void l2_normalize_f32_avx2_fma(std::span<const float>, float, std::span<float>);
 void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
 void softmax_f32_avx2_fma(std::span<const float>, float, std::span<float>);
@@ -74,6 +76,62 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
     const float scale = static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(epsilon)));
     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * scale * weight[i];
 }
+void rms_norm_batch_feature_major_f32(
+    std::span<const float> input,
+    std::span<const float> weight,
+    std::size_t batch_size,
+    float epsilon,
+    std::span<float> output) {
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("Batched RMSNorm epsilon must be finite and positive.");
+    }
+    if (batch_size == 0U) {
+        if (!input.empty() || !output.empty()) {
+            throw std::invalid_argument("A zero-sized RMSNorm batch must have empty input and output.");
+        }
+        return;
+    }
+    const std::size_t features = weight.size();
+    if (features != 0U && batch_size > std::numeric_limits<std::size_t>::max() / features) {
+        throw std::invalid_argument("Batched RMSNorm dimensions overflow size_t.");
+    }
+    const std::size_t expected = features * batch_size;
+    require_equal_sizes(expected, input.size(), "Batched RMSNorm input");
+    require_equal_sizes(expected, output.size(), "Batched RMSNorm output");
+    if (features == 0U) return;
+
+    // Validate the entire batch before writing any output, including in-place
+    // operation, so a non-finite value cannot leave a partially updated tensor.
+    require_finite(input, "Batched RMSNorm input");
+    require_finite(weight, "Batched RMSNorm weight");
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && batch_size >= 4U && features >= 8U) {
+        rms_norm_batch_feature_major_f32_avx2_fma(
+            input, weight, batch_size, epsilon, output);
+        return;
+    }
+#endif
+
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        double sum_squares = 0.0;
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const float value = input[feature * batch_size + token];
+            sum_squares += static_cast<double>(value) * value;
+        }
+        const float scale = static_cast<float>(
+            1.0 / std::sqrt(sum_squares / static_cast<double>(features)
+                            + static_cast<double>(epsilon)));
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const std::size_t index = feature * batch_size + token;
+            output[index] = input[index] * scale * weight[feature];
+        }
+    }
+}
+
 void rms_norm_gated_f32(std::span<const float> input, std::span<const float> weight, std::span<const float> gate, float epsilon, std::span<float> output) {
     require_equal_sizes(input.size(), gate.size(), "RMSNorm gate");
     require_equal_sizes(input.size(), output.size(), "RMSNorm gated output");
