@@ -115,16 +115,8 @@ void run_feed_forward_batch(
     const auto& norm_weight = weights.tensor(norm_name).values;
 
     std::vector<float> normalized(embedding * batch_size);
-    std::vector<float> residual_column(embedding), normalized_column(embedding);
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < embedding; ++feature) {
-            residual_column[feature] = residual[feature * batch_size + token];
-        }
-        rms_norm_f32(residual_column, norm_weight, 1.0e-6F, normalized_column);
-        for (std::size_t feature = 0; feature < embedding; ++feature) {
-            normalized[feature * batch_size + token] = normalized_column[feature];
-        }
-    }
+    rms_norm_batch_feature_major_f32(
+        residual, norm_weight, batch_size, 1.0e-6F, normalized);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_norm_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
@@ -388,16 +380,8 @@ void qwen35_recurrent_block_prefill_f32(
     };
     const auto& attention_norm = weights.tensor(name("attn_norm", "weight")).values;
     std::vector<float> normalized(embedding * batch_size);
-    std::vector<float> hidden_column(embedding), normalized_column(embedding);
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < embedding; ++feature) {
-            hidden_column[feature] = hidden[feature * batch_size + token];
-        }
-        rms_norm_f32(hidden_column, attention_norm, 1.0e-6F, normalized_column);
-        for (std::size_t feature = 0; feature < embedding; ++feature) {
-            normalized[feature * batch_size + token] = normalized_column[feature];
-        }
-    }
+    rms_norm_batch_feature_major_f32(
+        hidden, attention_norm, batch_size, 1.0e-6F, normalized);
 
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     profile_norm_ms = std::chrono::duration<double, std::milli>(

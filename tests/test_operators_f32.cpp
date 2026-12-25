@@ -7,9 +7,66 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 namespace {
 void require(bool c,const std::string&m){if(!c)throw std::runtime_error(m);}
 void near(float a,float e,float t,const std::string&m){if(std::abs(a-e)>t)throw std::runtime_error(m);}
+void test_batched_feature_major_rms_norm() {
+    constexpr std::size_t features = 103U;
+    constexpr std::size_t batch = 7U;
+    std::vector<float> input(features * batch);
+    std::vector<float> weight(features);
+    std::vector<float> output(input.size(), -17.0F);
+    for (std::size_t feature = 0; feature < features; ++feature) {
+        weight[feature] = 0.25F + static_cast<float>((feature * 19U) % 101U) / 113.0F;
+        for (std::size_t token = 0; token < batch; ++token) {
+            const int centered = static_cast<int>((feature * 23U + token * 11U) % 211U) - 105;
+            input[feature * batch + token] = static_cast<float>(centered) / 91.0F;
+        }
+    }
+
+    inference::rms_norm_batch_feature_major_f32(
+        input, weight, batch, 1.0e-6F, output);
+    for (std::size_t token = 0; token < batch; ++token) {
+        double sum_squares = 0.0;
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const float x = input[feature * batch + token];
+            sum_squares += static_cast<double>(x) * x;
+        }
+        const float scale = static_cast<float>(
+            1.0 / std::sqrt(sum_squares / static_cast<double>(features) + 1.0e-6));
+        for (std::size_t feature = 0; feature < features; ++feature) {
+            const std::size_t index = feature * batch + token;
+            const float expected = input[index] * scale * weight[feature];
+            near(output[index], expected, 2.0e-5F,
+                 "feature-major batched RMSNorm matches independent token reference");
+        }
+    }
+
+    auto in_place = input;
+    inference::rms_norm_batch_feature_major_f32(
+        in_place, weight, batch, 1.0e-6F, in_place);
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        near(in_place[i], output[i], 2.0e-5F,
+             "feature-major batched RMSNorm supports in-place output");
+    }
+
+    auto invalid = input;
+    invalid[features * batch / 2U] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> sentinel(output.size(), 73.0F);
+    bool rejected = false;
+    try {
+        inference::rms_norm_batch_feature_major_f32(
+            invalid, weight, batch, 1.0e-6F, sentinel);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "feature-major batched RMSNorm rejects non-finite inputs");
+    require(std::all_of(sentinel.begin(), sentinel.end(),
+                        [](float value) { return value == 73.0F; }),
+            "feature-major batched RMSNorm validates before writing output");
+}
+
 void test_norm(){std::array<float,2>x{3,4},w{2,.5F},y{};inference::rms_norm_f32(x,w,.5F,y);const float s=1/std::sqrt(13.F);near(y[0],6*s,1e-6F,"RMSNorm first");near(y[1],2*s,1e-6F,"RMSNorm second");std::array<float,2>g{0,2};inference::rms_norm_gated_f32(x,w,g,.5F,y);near(y[0],0,1e-7F,"gated zero");near(y[1],2*s*(2/(1+std::exp(-2.F))),1e-6F,"gated RMSNorm");}
 void test_l2(){std::array<float,3>x{3,4,0},y{};inference::l2_normalize_f32(x,1e-12F,y);near(y[0],.6F,1e-6F,"L2 first");near(y[1],.8F,1e-6F,"L2 second");}
 void test_activations(){std::array<float,3>x{-2,0,2},y{};inference::silu_f32(x,y);near(y[0],-2/(1+std::exp(2.F)),1e-6F,"SiLU");inference::sigmoid_f32(x,y);near(y[2],1/(1+std::exp(-2.F)),1e-6F,"sigmoid");inference::softplus_f32(x,y);near(y[2],2+std::log1p(std::exp(-2.F)),1e-6F,"softplus");std::array<float,3>u{1,2,3};inference::swiglu_f32(x,u,y);near(y[2],2/(1+std::exp(-2.F))*3,1e-6F,"SwiGLU");}
@@ -197,4 +254,4 @@ void test_l2_validation_preserves_output() {
             "L2 normalization validates input before writing output");
 }
 }
-int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_batched_feature_major_rms_norm();test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

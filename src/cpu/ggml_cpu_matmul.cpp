@@ -1,5 +1,7 @@
 #include "inference/cpu/ggml_cpu_matmul.hpp"
 
+#include <ggml-alloc.h>
+#include <ggml-backend.h>
 #include <ggml-cpu.h>
 #include <ggml.h>
 
@@ -9,6 +11,9 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <memory>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace inference {
@@ -43,11 +48,31 @@ bool valid_shape(
         && payload.size() == row_bytes * rows;
 }
 
-struct UpstreamCpuExecutor {
-    ggml_threadpool* threadpool{nullptr};
+struct RepackedWeight {
     ggml_context* context{nullptr};
+    ggml_backend_buffer_t buffer{nullptr};
+    ggml_tensor* tensor{nullptr};
+    std::uint32_t type{0};
+    std::size_t input_features{0};
+    std::size_t rows{0};
+    std::size_t bytes{0};
+
+    ~RepackedWeight() {
+        if (buffer) ggml_backend_buffer_free(buffer);
+        if (context) ggml_free(context);
+    }
+};
+
+struct UpstreamCpuExecutor {
+    static constexpr std::size_t kRepackedWeightBudget = 384U * 1024U * 1024U;
+
+    ggml_threadpool* threadpool{nullptr};
+    ggml_backend_t backend{nullptr};
+    ggml_context* context{nullptr};
+    ggml_backend_buffer_type_t repack_buffer_type{nullptr};
     std::mutex dispatch_mutex;
-    std::vector<std::uint8_t> work;
+    std::unordered_map<const void*, std::unique_ptr<RepackedWeight>> repacked_weights;
+    std::size_t repacked_weight_bytes{0};
     std::vector<float> input_scratch;
     std::vector<float> result_scratch;
     std::vector<float> first_result_scratch;
@@ -62,6 +87,34 @@ struct UpstreamCpuExecutor {
     UpstreamCpuExecutor() {
         auto params = ggml_threadpool_params_default(4);
         threadpool = ggml_threadpool_new(&params);
+        backend = ggml_backend_cpu_init();
+        if (backend && threadpool) {
+            ggml_backend_cpu_set_threadpool(backend, threadpool);
+        }
+
+        // Ask the pinned CPU backend for its optional packed-weight buffers.
+        // On AVX2 this includes Q4_K's native interleaved-8 repack layout.
+        if (ggml_cpu_has_avx2()) {
+            auto* device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto* registry = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+            auto get_extra = registry
+                ? reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+                    ggml_backend_reg_get_proc_address(registry, "ggml_backend_dev_get_extra_bufts"))
+                : nullptr;
+            if (get_extra && device) {
+                auto* extra_types = get_extra(device);
+                if (extra_types) {
+                    for (std::size_t i = 0; extra_types[i] != nullptr; ++i) {
+                        const char* name = ggml_backend_buft_name(extra_types[i]);
+                        if (name && std::string_view(name) == "CPU_REPACK") {
+                            repack_buffer_type = extra_types[i];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         ggml_init_params metadata{};
         metadata.mem_size = kMetadataBytes;
         metadata.mem_buffer = nullptr;
@@ -70,25 +123,79 @@ struct UpstreamCpuExecutor {
     }
 
     ~UpstreamCpuExecutor() {
+        repacked_weights.clear();
         if (context) ggml_free(context);
+        if (backend) ggml_backend_free(backend);
         if (threadpool) ggml_threadpool_free(threadpool);
     }
 };
 
+ggml_tensor* get_repacked_q4k_weight(
+    UpstreamCpuExecutor& executor,
+    std::span<const std::byte> payload,
+    std::uint32_t type,
+    std::size_t input_features,
+    std::size_t rows) {
+    if (type != GGML_TYPE_Q4_K || !executor.repack_buffer_type
+        || input_features == 0 || rows == 0 || rows % 8U != 0U
+        || payload.size() > UpstreamCpuExecutor::kRepackedWeightBudget
+        || executor.repacked_weight_bytes >
+            UpstreamCpuExecutor::kRepackedWeightBudget - payload.size()) {
+        return nullptr;
+    }
+
+    const auto found = executor.repacked_weights.find(payload.data());
+    if (found != executor.repacked_weights.end()) {
+        const auto& cached = *found->second;
+        if (cached.type == type && cached.input_features == input_features && cached.rows == rows
+            && cached.bytes == payload.size()) {
+            return cached.tensor;
+        }
+        return nullptr;
+    }
+
+    auto packed = std::make_unique<RepackedWeight>();
+    ggml_init_params metadata{};
+    metadata.mem_size = ggml_tensor_overhead() * 4U;
+    metadata.mem_buffer = nullptr;
+    metadata.no_alloc = true;
+    packed->context = ggml_init(metadata);
+    if (!packed->context) return nullptr;
+
+    packed->tensor = ggml_new_tensor_2d(
+        packed->context, static_cast<enum ggml_type>(type),
+        static_cast<std::int64_t>(input_features),
+        static_cast<std::int64_t>(rows));
+    if (!packed->tensor) return nullptr;
+
+    packed->buffer = ggml_backend_alloc_ctx_tensors_from_buft(
+        packed->context, executor.repack_buffer_type);
+    if (!packed->buffer) return nullptr;
+    ggml_backend_buffer_set_usage(packed->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(packed->tensor, payload.data(), 0, payload.size());
+
+    packed->type = type;
+    packed->input_features = input_features;
+    packed->rows = rows;
+    packed->bytes = payload.size();
+    auto* result = packed->tensor;
+    executor.repacked_weight_bytes += payload.size();
+    executor.repacked_weights.emplace(payload.data(), std::move(packed));
+
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set(std::memory_order_relaxed)) {
+        std::fputs("NEW1_GGML_CPU_Q4_REPACK=active\n", stderr);
+    }
+    return result;
+}
 UpstreamCpuExecutor& upstream_cpu_executor() {
     static UpstreamCpuExecutor executor;
     return executor;
 }
 
 bool compute_graph(UpstreamCpuExecutor& executor, ggml_cgraph* graph) {
-    if (!graph || !executor.threadpool) return false;
-
-    auto plan = ggml_graph_plan(graph, 4, executor.threadpool);
-    if (executor.work.size() < plan.work_size) {
-        executor.work.resize(plan.work_size);
-    }
-    plan.work_data = executor.work.empty() ? nullptr : executor.work.data();
-    return ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS;
+    return graph && executor.backend
+        && ggml_backend_graph_compute(executor.backend, graph) == GGML_STATUS_SUCCESS;
 }
 
 void report_upstream_kernel_use() noexcept {
@@ -281,19 +388,22 @@ bool ggml_cpu_matmul(
         ggml_reset(executor.context);
         auto* ctx = executor.context;
 
-        auto* weight = ggml_new_tensor_2d(
-            ctx, static_cast<enum ggml_type>(ggml_type),
-            static_cast<std::int64_t>(input_features),
-            static_cast<std::int64_t>(output_features));
+        auto* weight = get_repacked_q4k_weight(
+            executor, weights, ggml_type, input_features, output_features);
+        if (!weight) {
+            weight = ggml_new_tensor_2d(
+                ctx, static_cast<enum ggml_type>(ggml_type),
+                static_cast<std::int64_t>(input_features),
+                static_cast<std::int64_t>(output_features));
+            if (!weight) return false;
+            // Non-repacked GGUF tensors remain zero-copy.
+            weight->data = const_cast<std::byte*>(weights.data());
+        }
         auto* activation = ggml_new_tensor_2d(
             ctx, GGML_TYPE_F32,
             static_cast<std::int64_t>(input_features),
             static_cast<std::int64_t>(batch_size));
-        if (!weight || !activation) return false;
-
-        // GGUF tensor payloads are already aligned and stored in ggml's native
-        // block layout. Keep the quantized weights zero-copy.
-        weight->data = const_cast<std::byte*>(weights.data());
+        if (!activation) return false;
 
         // NEW_1 stores activations feature-major/token-inner, while ggml's
         // [K, N] tensors store each token's K features contiguously.
@@ -372,14 +482,24 @@ bool ggml_cpu_matmul_concat(
             ctx, GGML_TYPE_F32,
             static_cast<std::int64_t>(input_features),
             static_cast<std::int64_t>(batch_size));
-        auto* first_weight = ggml_new_tensor_2d(
-            ctx, static_cast<enum ggml_type>(first_type),
-            static_cast<std::int64_t>(input_features),
-            static_cast<std::int64_t>(first_rows));
-        auto* second_weight = ggml_new_tensor_2d(
-            ctx, static_cast<enum ggml_type>(second_type),
-            static_cast<std::int64_t>(input_features),
-            static_cast<std::int64_t>(second_rows));
+        auto* first_weight = get_repacked_q4k_weight(
+            executor, first_weights, first_type, input_features, first_rows);
+        auto* second_weight = get_repacked_q4k_weight(
+            executor, second_weights, second_type, input_features, second_rows);
+        if (!first_weight) {
+            first_weight = ggml_new_tensor_2d(
+                ctx, static_cast<enum ggml_type>(first_type),
+                static_cast<std::int64_t>(input_features),
+                static_cast<std::int64_t>(first_rows));
+            if (first_weight) first_weight->data = const_cast<std::byte*>(first_weights.data());
+        }
+        if (!second_weight) {
+            second_weight = ggml_new_tensor_2d(
+                ctx, static_cast<enum ggml_type>(second_type),
+                static_cast<std::int64_t>(input_features),
+                static_cast<std::int64_t>(second_rows));
+            if (second_weight) second_weight->data = const_cast<std::byte*>(second_weights.data());
+        }
         if (!activation || !first_weight || !second_weight) return false;
 
         auto& ggml_input = executor.input_scratch;
@@ -391,9 +511,6 @@ bool ggml_cpu_matmul_concat(
             }
         }
         activation->data = ggml_input.data();
-        first_weight->data = const_cast<std::byte*>(first_weights.data());
-        second_weight->data = const_cast<std::byte*>(second_weights.data());
-
         auto* first_projected = ggml_mul_mat(ctx, first_weight, activation);
         auto* second_projected = ggml_mul_mat(ctx, second_weight, activation);
         if (!first_projected || !second_projected) return false;

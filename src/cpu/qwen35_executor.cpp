@@ -96,15 +96,7 @@ std::vector<float> Qwen35ExecutionContext::forward_tokens(
         }
 
         std::vector<float> hidden(embedding_size * batch_size);
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            const auto row = model_.weights().embedding_row(token_ids[token]);
-            if (row.size() != embedding_size) {
-                throw GGUFError("Qwen3.5 token embedding row has an unexpected dimension.");
-            }
-            for (std::size_t feature = 0; feature < embedding_size; ++feature) {
-                hidden[feature * batch_size + token] = row[feature];
-            }
-        }
+        model_.weights().embedding_rows(token_ids, hidden);
 
         std::vector<float> next(hidden.size());
         for (std::size_t layer = 0; layer < recurrent_states_.size(); ++layer) {
