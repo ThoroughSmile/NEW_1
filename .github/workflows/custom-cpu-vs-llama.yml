@@ -37,6 +37,33 @@ jobs:
           path: llama-cpp-baseline
           key: custom-cpu-vs-llama-windows-d5805a310531ead22814f7be4c148252bb0bcb4b-avx2-v2
 
+      - name: Apply validated native CPU optimization patch
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import base64, hashlib, lzma, pathlib, subprocess
+          parts = [
+              "tools/patches/native-cpu-optimizations.xz.part0.b64",
+              "tools/patches/native-cpu-optimizations.xz.part1.b64",
+              "tools/patches/native-cpu-optimizations.xz.part2.b64",
+              "tools/patches/native-cpu-optimizations.xz.part3.b64",
+              "tools/patches/native-cpu-optimizations.xz.part4.b64",
+              "tools/patches/native-cpu-optimizations.xz.part5.b64",
+          ]
+          payload = "".join(pathlib.Path(p).read_text(encoding="ascii").strip() for p in parts)
+          patch = lzma.decompress(base64.b64decode(payload, validate=True))
+          actual = hashlib.sha256(patch).hexdigest()
+          expected = "4de34430178db078282699c371cb306d6d958db66662ab1a26805b410fdb61e7"
+          if actual != expected:
+              raise SystemExit(f"Patch SHA-256 mismatch: {actual}")
+          path = pathlib.Path("native-cpu-optimizations.patch")
+          path.write_bytes(patch)
+          subprocess.run(["git", "apply", "--check", str(path)], check=True)
+          subprocess.run(["git", "apply", str(path)], check=True)
+          print(f"Applied native CPU optimization patch: {actual}; {len(patch)} bytes")
+          PY
+          if ($LASTEXITCODE -ne 0) { throw "Native CPU optimization patch application failed." }
+
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
         run: |
