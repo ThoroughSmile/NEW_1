@@ -74,6 +74,96 @@ jobs:
           print(f"Applied native CPU optimization patch: {actual}; {len(patch)} bytes")
           PY
 
+      - name: Parallelize large prompt SwiGLU and add a regression test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          p = Path("src/cpu/operators_f32.cpp")
+          source = p.read_text(encoding="utf-8")
+          include = '#include "inference/cpu/cpu_thread_pool.hpp"'
+          if include not in source:
+              anchor = '#include "inference/cpu/cpu_features.hpp"'
+              if anchor not in source:
+                  raise SystemExit("SwiGLU include anchor not found")
+              source = source.replace(anchor, anchor + "\\n" + include, 1)
+
+          start = source.index("void swiglu_f32(")
+          end = source.index("\\nvoid softmax_f32", start)
+          body = source[start:end]
+          old = """        swiglu_f32_avx2_fma(gate, up, output);
+                  return;"""
+          new = """        constexpr std::size_t kParallelThreshold = 65536U;
+                  constexpr std::size_t kGrainSize = 32768U;
+                  if (gate.size() >= kParallelThreshold) {
+                      auto& pool = CpuThreadPool::instance();
+                      if (pool.concurrency() > 1U) {
+                          pool.parallel_for(gate.size(), kGrainSize,
+                              [&](std::size_t begin, std::size_t finish) {
+                                  const auto count = finish - begin;
+                                  swiglu_f32_avx2_fma(
+                                      gate.subspan(begin, count),
+                                      up.subspan(begin, count),
+                                      output.subspan(begin, count));
+                              });
+                      } else {
+                          swiglu_f32_avx2_fma(gate, up, output);
+                      }
+                  } else {
+                      swiglu_f32_avx2_fma(gate, up, output);
+                  }
+                  return;"""
+          if old not in body:
+              raise SystemExit("AVX2 SwiGLU dispatch anchor not found after native patch")
+          body = body.replace(old, new, 1)
+          source = source[:start] + body + source[end:]
+          p.write_text(source, encoding="utf-8")
+
+          p = Path("tests/test_operators_f32.cpp")
+          tests = p.read_text(encoding="utf-8")
+          if "#include <vector>" not in tests:
+              tests = tests.replace("#include <string>", "#include <string>\\n#include <vector>", 1)
+          test_anchor = "\\nvoid test_softmax(){"
+          test_fn = r'''
+          void test_swiglu_large_prompt_parallel_and_in_place() {
+              constexpr std::size_t count = 131073U;
+              std::vector<float> gate(count);
+              std::vector<float> up(count);
+              std::vector<float> output(count);
+              for (std::size_t i = 0; i < count; ++i) {
+                  gate[i] = static_cast<float>(static_cast<int>(i % 201U) - 100) / 25.0F;
+                  up[i] = static_cast<float>(static_cast<int>(i % 67U) - 33) / 31.0F;
+              }
+              inference::swiglu_f32(gate, up, output);
+              for (std::size_t i = 0; i < count; ++i) {
+                  const float sigmoid = gate[i] >= 0.0F
+                      ? 1.0F / (1.0F + std::exp(-gate[i]))
+                      : std::exp(gate[i]) / (1.0F + std::exp(gate[i]));
+                  near(output[i], (gate[i] * sigmoid) * up[i], 2.0e-5F,
+                       "large prompt SwiGLU agrees with scalar reference");
+              }
+              auto in_place = gate;
+              inference::swiglu_f32(in_place, up, in_place);
+              for (std::size_t i = 0; i < count; ++i) {
+                  near(in_place[i], output[i], 2.0e-5F,
+                       "large prompt SwiGLU supports in-place output");
+              }
+          }
+          '''
+          if "test_swiglu_large_prompt_parallel_and_in_place" not in tests:
+              if test_anchor not in tests:
+                  raise SystemExit("SwiGLU large-test insertion anchor missing")
+              tests = tests.replace(test_anchor, "\\n" + test_fn + test_anchor, 1)
+              main_anchor = "int main(){try{"
+              if main_anchor not in tests:
+                  raise SystemExit("operator test main anchor missing")
+              tests = tests.replace(main_anchor, main_anchor + "test_swiglu_large_prompt_parallel_and_in_place();", 1)
+          p.write_text(tests, encoding="utf-8")
+          print("Added persistent-pool AVX2 SwiGLU parallel path and 131073-element correctness test.")
+          PY
+
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
         run: |
