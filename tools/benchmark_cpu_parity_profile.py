@@ -100,8 +100,8 @@ def main() -> int:
                 raise RuntimeError("NEW_1's native AVX2 Q4_K long-batch kernel was never used.")
             if "NEW1_Q4K_DECODED_PANEL=active" not in custom_output:
                 raise RuntimeError("Q4_K decoded weight-panel reuse was not activated.")
-            if "NEW1_NATIVE_Q4K_FUSED_PAIR=active" not in custom_output:
-                raise RuntimeError("NEW_1's fused Q4_K gate/up projection path was never used.")
+            if "NEW1_GGML_Q4K_FUSED_PAIR=active" not in custom_output:
+                raise RuntimeError("The upstream ggml fused Q4_K gate/up path was never used.")
             if "NEW1_GGML_Q6K_PREFILL=active" not in custom_output:
                 raise RuntimeError("The upstream AVX2 Q6_K long-prompt path was never used.")
             if "NEW1_GGML_Q5K_PREFILL=active" not in custom_output:
