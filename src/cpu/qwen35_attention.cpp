@@ -771,7 +771,7 @@ void qwen35_full_attention_block_prefill_f32(
     const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
         ProfileClock::now() - profile_phase_started).count();
     std::fprintf(stderr,
-        "QWEN_LAYER_PROFILE type=full_attention layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f prepare_ms=%.3f attention_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\\n",
+        "QWEN_LAYER_PROFILE type=full_attention layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f prepare_ms=%.3f attention_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\n",
         layer_index, batch_size, profile_norm_ms, profile_projection_ms,
         profile_prepare_ms, profile_attention_ms, profile_output_projection_ms,
         profile_ffn_ms,
