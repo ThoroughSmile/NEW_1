@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <vector>
 namespace inference {
 namespace {
 constexpr std::size_t D=256, QH=8, KVH=2, GROUP=4, B=64, QT=8;
@@ -92,27 +93,45 @@ inline void dot4(const float* q,const float* kp,float scores[4][64]) noexcept {
  for(std::size_t h=0;h<4;++h) for(std::size_t p=0;p<8;++p)
   _mm256_storeu_ps(scores[h]+p*8,_mm256_mul_ps(a[h][p],scale));
 }
-inline void update_online(const float* score,std::size_t valid,float& maximum,float& sum,
- float* output,const float* vp,float* probabilities) noexcept {
- float block_max=-std::numeric_limits<float>::infinity();
- for(std::size_t i=0;i<valid;++i) block_max=std::max(block_max,score[i]);
- const float next=std::max(maximum,block_max);
- const float old=std::isfinite(maximum)?std::exp(maximum-next):0.0F;
- __m256 expsum=_mm256_setzero_ps(); alignas(32) float lanes[8];
- for(std::size_t i=0;i<B;i+=8) {
-  for(std::size_t j=0;j<8;++j) lanes[j]=(i+j<valid)?score[i+j]-next:-88.0F;
-  const __m256 e=exp8(_mm256_load_ps(lanes));
-  _mm256_storeu_ps(probabilities+i,e); expsum=_mm256_add_ps(expsum,e);
+// Update all four GQA query heads together. One V vector load feeds
+// four independent online-softmax accumulators instead of re-reading V four times.
+inline void update_online_four(
+ const float scores[GROUP][B],std::size_t valid,
+ float maxima[GROUP],float sums[GROUP],
+ float* outputs[GROUP],const float* vp,
+ float probabilities[GROUP][B]) noexcept {
+ float old_scales[GROUP];
+ for(std::size_t h=0;h<GROUP;++h) {
+  float block_max=-std::numeric_limits<float>::infinity();
+  for(std::size_t i=0;i<valid;++i) block_max=std::max(block_max,scores[h][i]);
+  const float next=std::max(maxima[h],block_max);
+  old_scales[h]=std::isfinite(maxima[h])?std::exp(maxima[h]-next):0.0F;
+  __m256 expsum=_mm256_setzero_ps();
+  alignas(32) float lanes[8];
+  for(std::size_t i=0;i<B;i+=8) {
+   for(std::size_t j=0;j<8;++j) lanes[j]=(i+j<valid)?scores[h][i+j]-next:-88.0F;
+   const __m256 e=exp8(_mm256_load_ps(lanes));
+   _mm256_storeu_ps(probabilities[h]+i,e);
+   expsum=_mm256_add_ps(expsum,e);
+  }
+  sums[h]=sums[h]*old_scales[h]+sum8(expsum);
+  std::fill(probabilities[h]+valid,probabilities[h]+B,0.0F);
+  maxima[h]=next;
  }
- sum=sum*old+sum8(expsum);
- std::fill(probabilities+valid,probabilities+B,0.0F);
- maximum=next;
- const __m256 oldv=_mm256_set1_ps(old);
  for(std::size_t d=0;d<D;d+=8) {
-  __m256 a=_mm256_mul_ps(_mm256_loadu_ps(output+d),oldv);
-  for(std::size_t p=0;p<valid;++p)
-   a=_mm256_fmadd_ps(_mm256_set1_ps(probabilities[p]),_mm256_loadu_ps(vp+p*D+d),a);
-  _mm256_storeu_ps(output+d,a);
+  __m256 accum[GROUP];
+  for(std::size_t h=0;h<GROUP;++h) {
+   accum[h]=_mm256_mul_ps(
+       _mm256_loadu_ps(outputs[h]+d),_mm256_set1_ps(old_scales[h]));
+  }
+  for(std::size_t p=0;p<valid;++p) {
+   const __m256 value=_mm256_loadu_ps(vp+p*D+d);
+   for(std::size_t h=0;h<GROUP;++h) {
+    accum[h]=_mm256_fmadd_ps(
+        _mm256_set1_ps(probabilities[h][p]),value,accum[h]);
+   }
+  }
+  for(std::size_t h=0;h<GROUP;++h) _mm256_storeu_ps(outputs[h]+d,accum[h]);
  }
 }
 }
@@ -120,8 +139,28 @@ bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
  std::span<const float> q,std::span<const float> k,std::span<const float> v,
  std::size_t initial,std::size_t batch,std::span<float> out) {
  const std::size_t tiles=(batch+QT-1)/QT,tasks=KVH*tiles;
+ const std::size_t end_position=initial+batch;
+ const std::size_t blocks=(end_position+B-1U)/B;
+ constexpr std::size_t packed_per_head=D*B;
+ if(blocks==0 || blocks>std::numeric_limits<std::size_t>::max()/(KVH*packed_per_head))
+  return false;
+
+ // Pack each KV block once. All query tiles then share these K/V panels,
+ // avoiding redundant prefix copies as the number of query tiles grows.
+ const std::size_t packed_size=KVH*blocks*packed_per_head;
+ std::vector<float> packed_keys(packed_size);
+ std::vector<float> packed_values(packed_size);
+ CpuThreadPool::instance().parallel_for(KVH*blocks,1,[&](std::size_t first,std::size_t last) {
+  for(std::size_t task=first;task<last;++task) {
+   const std::size_t kvh=task/blocks,block=task%blocks,base=block*B;
+   const std::size_t count=std::min(B,end_position-base);
+   const std::size_t offset=task*packed_per_head;
+   pack_kv(k,v,base,count,kvh,packed_keys.data()+offset,packed_values.data()+offset);
+  }
+ });
+
  auto run=[&](std::size_t first,std::size_t last) {
-  alignas(32) float kp[D*B],vp[B*D],scores[GROUP][B],probs[GROUP][B];
+  alignas(32) float scores[GROUP][B],probs[GROUP][B];
   float accum[QT][GROUP][D],maxima[QT][GROUP],sums[QT][GROUP];
   for(std::size_t task=first;task<last;++task) {
    const std::size_t kvh=task/tiles,first_token=(task%tiles)*QT;
@@ -131,17 +170,23 @@ bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
     std::fill_n(accum[t][h],D,0.0F);
    }
    const std::size_t end=initial+first_token+token_count;
-   for(std::size_t base=0;base<end;base+=B) {
-    const std::size_t count=std::min(B,end-base);
-    pack_kv(k,v,base,count,kvh,kp,vp);
+   const std::size_t last_block=(end+B-1U)/B;
+   for(std::size_t block=0;block<last_block;++block) {
+    const std::size_t base=block*B;
+    const std::size_t count=std::min(B,end_position-base);
+    const std::size_t packed_task=kvh*blocks+block;
+    const std::size_t offset=packed_task*packed_per_head;
+    const float* kp=packed_keys.data()+offset;
+    const float* vp=packed_values.data()+offset;
     for(std::size_t local=0;local<token_count;++local) {
      const std::size_t token=first_token+local,pos=initial+token;
      const std::size_t valid=pos>=base?std::min(count,pos-base+1):0;
      if(!valid) continue;
      const float* query=q.data()+token*QH*D+kvh*GROUP*D;
      dot4(query,kp,scores);
-     for(std::size_t h=0;h<GROUP;++h)
-      update_online(scores[h],valid,maxima[local][h],sums[local][h],accum[local][h],vp,probs[h]);
+     float* outputs[GROUP];
+     for(std::size_t h=0;h<GROUP;++h) outputs[h]=accum[local][h];
+     update_online_four(scores,valid,maxima[local],sums[local],outputs,vp,probs);
     }
    }
    for(std::size_t local=0;local<token_count;++local) {

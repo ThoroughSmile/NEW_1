@@ -38,7 +38,7 @@ inference::GGUFLoadedModel make_weights(){
 inference::Qwen35Config config(){inference::Qwen35Config c;c.embedding_length=1024;c.block_count=24;c.feed_forward_length=3584;c.attention_head_count=8;c.attention_head_count_kv=2;c.attention_key_length=256;c.attention_value_length=256;c.rope_dimension_count=64;c.rope_frequency_base=1.0e7;c.recurrent_layers.assign(24,true);c.recurrent_layers[3]=false;return c;}
 
 void test_tiled_attention_matches_scalar_causal_reference(){
- constexpr std::size_t batch=17,initial=3,context=initial+batch,qh=8,kvh=2,d=256;
+ constexpr std::size_t batch=73,initial=7,context=initial+batch,qh=8,kvh=2,d=256;
  std::vector<float> q(batch*qh*d),k(context*kvh*d),v(context*kvh*d),actual(q.size()),expected(q.size());
  for(std::size_t i=0;i<q.size();++i)q[i]=static_cast<float>(static_cast<int>((i*17U+3U)%67U)-33)*0.0017F;
  for(std::size_t i=0;i<k.size();++i){k[i]=static_cast<float>(static_cast<int>((i*11U+5U)%71U)-35)*0.0013F;v[i]=static_cast<float>(static_cast<int>((i*23U+7U)%83U)-41)*0.0011F;}
