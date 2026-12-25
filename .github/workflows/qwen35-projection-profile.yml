@@ -2,7 +2,7 @@ name: Current-main Qwen3.5 projection profile
 
 on:
   push:
-    branches: [main, experiment/ggml-cpu-matmul-ab]
+    branches: [main, experiment/ggml-cpu-matmul-ab, experiment/ggml-gdn-ab]
 
 permissions:
   contents: read
