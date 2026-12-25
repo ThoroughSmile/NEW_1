@@ -231,7 +231,7 @@ try {
     $env:GGML_D3D11_STATS = "1"
     $env:GGML_D3D11_WARP = "1"
     $env:GGML_D3D11_ONLY = $deviceFilter
-    $gpuArgs = $commonArgs + @("-ngl", "99")
+    $gpuArgs = $commonArgs + @("-ngl", "99", "-dev", "D3D110")
     Invoke-Benchmark -Name "llama.cpp D3D11 ($deviceClass)" -Arguments $gpuArgs -LogPath $d3d11Log
 
     if ($deviceClass -eq "Software WARP (not a physical GPU)") {
@@ -256,10 +256,10 @@ try {
         Write-Summary "D3D11 MUL_MAT correctness: PASSED"
     }
 
-    $cpuPrefill = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "pp $PromptTokens"
-    $cpuDecode = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "tg $GenerationTokens"
-    $gpuPrefill = Get-BenchmarkSpeed -LogPath $d3d11Log -TestName "pp $PromptTokens"
-    $gpuDecode = Get-BenchmarkSpeed -LogPath $d3d11Log -TestName "tg $GenerationTokens"
+    $cpuPrefill = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "pp$PromptTokens"
+    $cpuDecode = Get-BenchmarkSpeed -LogPath $cpuLog -TestName "tg$GenerationTokens"
+    $gpuPrefill = Get-BenchmarkSpeed -LogPath $d3d11Log -TestName "pp$PromptTokens"
+    $gpuDecode = Get-BenchmarkSpeed -LogPath $d3d11Log -TestName "tg$GenerationTokens"
     Write-Summary ""
     Write-Summary "Throughput reported by llama-bench (tokens/second):"
     Write-Summary "CPU prefill: $cpuPrefill"
