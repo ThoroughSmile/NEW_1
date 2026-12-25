@@ -1633,15 +1633,15 @@ void test_q4k_concatenated_projection_matches_two_linear_calls() {
     require(fused_weights.decoded_bytes() == 0U,
             "concatenated Q4_K projections keep both weights quantized");
     const auto capabilities = inference::detect_cpu_capabilities();
-    if (fused_weights.upstream_ggml_cpu_matmul_enabled() && batch_size >= 8U) {
-        require(fused_weights.q4k_interleaved8_cached_bytes() == 0U,
-                "upstream ggml batched GEMM does not populate the custom Q4_K repacking cache");
-    } else if (capabilities.avx2 == inference::FeatureSupport::Supported
-               && capabilities.fma == inference::FeatureSupport::Supported
-               && capabilities.f16c == inference::FeatureSupport::Supported) {
+    if (capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported) {
         require(fused_weights.q4k_interleaved8_cached_bytes()
                     == model.tensor_storage.size(),
-                "joined Q4_K projection weights are repacked once and cached together");
+                "native Q4_K concatenated projections retain one cached interleaved copy");
+    } else {
+        require(fused_weights.q4k_interleaved8_cached_bytes() == 0U,
+                "Q4_K interleaving cache stays unused without the required AVX2 features");
     }
 }
 
