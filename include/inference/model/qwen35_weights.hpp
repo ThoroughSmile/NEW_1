@@ -72,9 +72,6 @@ public:
     [[nodiscard]] std::uint64_t q4k_interleaved4_cached_bytes() const noexcept {
         return q4k_interleaved4_cached_bytes_;
     }
-    [[nodiscard]] std::uint64_t q4k_interleaved4_cached_bytes() const noexcept {
-        return q4k_interleaved4_cached_bytes_;
-    }
     [[nodiscard]] std::uint64_t q6k_interleaved4_cached_bytes() const noexcept {
         return q6k_interleaved4_cached_bytes_;
     }
@@ -98,10 +95,6 @@ private:
     std::map<std::string, std::vector<std::byte>, std::less<>> q4k_interleaved8_cache_;
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
     // Joined Q4_K R4-packed gate/up matrices for fused prompt prefill.
-    std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
-        q4k_interleaved4_pair_cache_;
-    std::uint64_t q4k_interleaved4_cached_bytes_{0};
-    // Lazy IK-style four-row Q4_K panels used by the AVX2 batched prefill kernel.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_interleaved4_pair_cache_;
     std::uint64_t q4k_interleaved4_cached_bytes_{0};
