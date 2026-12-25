@@ -1,8 +1,10 @@
 #include "inference/cpu/qwen35_layer.hpp"
 
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -132,14 +134,14 @@ void run_feed_forward_batch(
     std::vector<float> gate_up(2U * ffn * batch_size);
     const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
     const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
-    std::vector<float> activated(ffn * batch_size);
     weights.linear_concat(gate_name, up_name, normalized, batch_size, gate_up);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_gate_up_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
-    swiglu_f32(gate, up, activated);
+    // Reuse the gate half as the SwiGLU output after its source values are consumed.
+    swiglu_f32(gate, up, gate);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
@@ -147,7 +149,7 @@ void run_feed_forward_batch(
 #endif
 
     std::vector<float> down(embedding * batch_size);
-    weights.linear(down_name, activated, batch_size, down);
+    weights.linear(down_name, gate, batch_size, down);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_down_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
@@ -448,14 +450,12 @@ void qwen35_recurrent_block_prefill_f32(
 
     const std::size_t head_vector_size = heads * head_dimension;
     const std::size_t batch_vector_size = head_vector_size * batch_size;
-    std::vector<float> qkv(qkv_size);
-    std::vector<float> q(qkv_size / 3), k(qkv_size / 3), v(qkv_size / 3);
-    std::vector<float> q_all(batch_vector_size), k_all(batch_vector_size);
-    std::vector<float> v_all(batch_vector_size), recurrent_output_all(batch_vector_size);
+    // Q/K/V are already contiguous feature-major slices of qkv_all.
+    auto q_all = qkv_all.first(batch_vector_size);
+    auto k_all = qkv_all.subspan(batch_vector_size, batch_vector_size);
+    auto v_all = qkv_all.subspan(batch_vector_size * 2U, batch_vector_size);
+    std::vector<float> recurrent_output_all(batch_vector_size);
     std::vector<float> beta_all(heads * batch_size), gate_all(heads * batch_size);
-    std::vector<float> beta_alpha(beta_alpha_size);
-    std::vector<float> normalized_head(head_dimension), gated_head(head_dimension);
-    std::vector<float> q_head(head_dimension), z_head(head_dimension);
     std::vector<float> gated_all(gate_size * batch_size);
 
     // Causal convolution is independent across channels. Process the full
@@ -463,42 +463,35 @@ void qwen35_recurrent_block_prefill_f32(
     qwen35_ssm_conv_prefill_silu_f32(
         qkv_all, convolution, batch_size, state.convolution, qkv_all);
 
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t feature = 0; feature < qkv_size; ++feature) {
-            qkv[feature] = qkv_all[feature * batch_size + token];
-        }
-        for (std::size_t feature = 0; feature < beta_alpha_size; ++feature) {
-            beta_alpha[feature] = beta_alpha_all[feature * batch_size + token];
-        }
-        std::copy_n(qkv.begin(), q.size(), q.begin());
-        std::copy_n(qkv.begin() + static_cast<std::ptrdiff_t>(q.size()),
-                    k.size(), k.begin());
-        std::copy_n(qkv.begin() + static_cast<std::ptrdiff_t>(q.size() + k.size()),
-                    v.size(), v.begin());
-
-        for (std::size_t head = 0; head < heads; ++head) {
-            const auto offset = head * head_dimension;
-            l2_normalize_f32(
-                std::span<const float>(q).subspan(offset, head_dimension),
-                1.0e-6F,
-                std::span<float>(q).subspan(offset, head_dimension));
-            l2_normalize_f32(
-                std::span<const float>(k).subspan(offset, head_dimension),
-                1.0e-6F,
-                std::span<float>(k).subspan(offset, head_dimension));
-            const auto beta_index = head * batch_size + token;
-            beta_all[beta_index] =
-                1.0F / (1.0F + std::exp(-beta_alpha[head]));
-            gate_all[beta_index] = qwen35_ssm_decay_gate_f32(
-                beta_alpha[heads + head], dt_bias[head], a[head]);
-            for (std::size_t i = 0; i < head_dimension; ++i) {
-                const auto feature = offset + i;
-                q_all[feature * batch_size + token] = q[feature];
-                k_all[feature * batch_size + token] = k[feature];
-                v_all[feature * batch_size + token] = v[feature];
+    auto& pool = CpuThreadPool::instance();
+    pool.parallel_for(heads * batch_size, 64U,
+        [&](std::size_t task_begin, std::size_t task_end) {
+            std::array<float, head_dimension> q_scratch{};
+            std::array<float, head_dimension> k_scratch{};
+            for (std::size_t task = task_begin; task < task_end; ++task) {
+                const std::size_t token = task / heads;
+                const std::size_t head = task % heads;
+                const std::size_t offset = head * head_dimension;
+                for (std::size_t i = 0; i < head_dimension; ++i) {
+                    const std::size_t feature = offset + i;
+                    q_scratch[i] = q_all[feature * batch_size + token];
+                    k_scratch[i] = k_all[feature * batch_size + token];
+                }
+                l2_normalize_f32(q_scratch, 1.0e-6F, q_scratch);
+                l2_normalize_f32(k_scratch, 1.0e-6F, k_scratch);
+                for (std::size_t i = 0; i < head_dimension; ++i) {
+                    const std::size_t feature = offset + i;
+                    q_all[feature * batch_size + token] = q_scratch[i];
+                    k_all[feature * batch_size + token] = k_scratch[i];
+                }
+                const std::size_t beta_index = head * batch_size + token;
+                beta_all[beta_index] = 1.0F / (
+                    1.0F + std::exp(-beta_alpha_all[head * batch_size + token]));
+                gate_all[beta_index] = qwen35_ssm_decay_gate_f32(
+                    beta_alpha_all[(heads + head) * batch_size + token],
+                    dt_bias[head], a[head]);
             }
-        }
-    }
+        });
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     profile_conv_ms = std::chrono::duration<double, std::milli>(
         ProfileClock::now() - profile_phase_started).count();
@@ -514,24 +507,30 @@ void qwen35_recurrent_block_prefill_f32(
     profile_phase_started = ProfileClock::now();
 #endif
 
-    // Recurrent state is finished. The remaining per-head normalization and
-    // gate application are independent pointwise work over token/head pairs.
-    for (std::size_t token = 0; token < batch_size; ++token) {
-        for (std::size_t head = 0; head < heads; ++head) {
-            const auto offset = head * head_dimension;
-            for (std::size_t i = 0; i < head_dimension; ++i) {
-                const auto feature = offset + i;
-                q_head[i] = recurrent_output_all[feature * batch_size + token];
-                z_head[i] = z_all[feature * batch_size + token];
+    // Each token/head post-GDN norm and gate is independent; reuse the pool.
+    pool.parallel_for(heads * batch_size, 64U,
+        [&](std::size_t task_begin, std::size_t task_end) {
+            std::array<float, head_dimension> recurrent_head{};
+            std::array<float, head_dimension> z_head{};
+            std::array<float, head_dimension> normalized_head{};
+            std::array<float, head_dimension> gated_head{};
+            for (std::size_t task = task_begin; task < task_end; ++task) {
+                const std::size_t token = task / heads;
+                const std::size_t head = task % heads;
+                const std::size_t offset = head * head_dimension;
+                for (std::size_t i = 0; i < head_dimension; ++i) {
+                    const std::size_t feature = offset + i;
+                    recurrent_head[i] = recurrent_output_all[feature * batch_size + token];
+                    z_head[i] = z_all[feature * batch_size + token];
+                }
+                rms_norm_f32(recurrent_head, recurrent_norm, 1.0e-6F, normalized_head);
+                silu_f32(z_head, gated_head);
+                for (std::size_t i = 0; i < head_dimension; ++i) {
+                    gated_all[(offset + i) * batch_size + token] =
+                        normalized_head[i] * gated_head[i];
+                }
             }
-            rms_norm_f32(q_head, recurrent_norm, 1.0e-6F, normalized_head);
-            silu_f32(z_head, gated_head);
-            for (std::size_t i = 0; i < head_dimension; ++i) {
-                gated_all[(offset + i) * batch_size + token] =
-                    normalized_head[i] * gated_head[i];
-            }
-        }
-    }
+        });
 
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     profile_post_gdn_ms = std::chrono::duration<double, std::milli>(

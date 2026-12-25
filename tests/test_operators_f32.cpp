@@ -49,6 +49,13 @@ void test_simd_activation_accuracy_and_tails() {
              "SIMD SwiGLU stays within the scalar exponential reference");
     }
 
+    auto in_place_swiglu = input;
+    inference::swiglu_f32(in_place_swiglu, up, in_place_swiglu);
+    for (std::size_t i = 0; i < count; ++i) {
+        near(in_place_swiglu[i], swiglu[i], 2.0e-5F,
+             "SIMD SwiGLU supports in-place gate-output reuse");
+    }
+
     auto in_place = input;
     inference::silu_f32(in_place, in_place);
     for (std::size_t i = 0; i < count; ++i) {

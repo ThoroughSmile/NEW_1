@@ -28,30 +28,32 @@ void add_f16_tensor(inference::GGUFLoadedModel& model,const std::string& name,
     t.element_count=count;t.offset=offset;t.absolute_file_offset=offset;t.byte_size=bytes;
     model.file.tensors.push_back(std::move(t));
 }
-inference::GGUFLoadedModel make_zero_block_weights(bool split_shared_projections = false){
+inference::GGUFLoadedModel make_zero_block_weights(bool split_shared_projections = false,
+                                                   std::uint16_t projection_fill = 0,
+                                                   std::uint16_t convolution_fill = 0){
     inference::GGUFLoadedModel m;m.file.tensor_ranges_validated=true;
     add_f16_tensor(m,"blk.0.attn_norm.weight",{1024},0x3c00U);
     if (split_shared_projections) {
-        add_f16_tensor(m,"blk.0.attn_qkv.weight",{1024,6144});
-        add_f16_tensor(m,"blk.0.attn_gate.weight",{1024,2048});
+        add_f16_tensor(m,"blk.0.attn_qkv.weight",{1024,6144},projection_fill);
+        add_f16_tensor(m,"blk.0.attn_gate.weight",{1024,2048},projection_fill);
     } else {
-        add_f16_tensor(m,"blk.0.attn_qkv_gate.weight",{1024,8192});
+        add_f16_tensor(m,"blk.0.attn_qkv_gate.weight",{1024,8192},projection_fill);
     }
-    add_f16_tensor(m,"blk.0.ssm_conv1d.weight",{4,6144});
+    add_f16_tensor(m,"blk.0.ssm_conv1d.weight",{4,6144},convolution_fill);
     add_f16_tensor(m,"blk.0.ssm_dt.bias",{16});
     add_f16_tensor(m,"blk.0.ssm_a",{16},0xbc00U);
     if (split_shared_projections) {
-        add_f16_tensor(m,"blk.0.ssm_beta.weight",{1024,16});
-        add_f16_tensor(m,"blk.0.ssm_alpha.weight",{1024,16});
+        add_f16_tensor(m,"blk.0.ssm_beta.weight",{1024,16},projection_fill);
+        add_f16_tensor(m,"blk.0.ssm_alpha.weight",{1024,16},projection_fill);
     } else {
-        add_f16_tensor(m,"blk.0.ssm_beta_alpha.weight",{1024,32});
+        add_f16_tensor(m,"blk.0.ssm_beta_alpha.weight",{1024,32},projection_fill);
     }
     add_f16_tensor(m,"blk.0.ssm_norm.weight",{128},0x3c00U);
-    add_f16_tensor(m,"blk.0.ssm_out.weight",{2048,1024});
+    add_f16_tensor(m,"blk.0.ssm_out.weight",{2048,1024},projection_fill);
     add_f16_tensor(m,"blk.0.post_attention_norm.weight",{1024},0x3c00U);
-    add_f16_tensor(m,"blk.0.ffn_gate.weight",{1024,3584});
-    add_f16_tensor(m,"blk.0.ffn_up.weight",{1024,3584});
-    add_f16_tensor(m,"blk.0.ffn_down.weight",{3584,1024});
+    add_f16_tensor(m,"blk.0.ffn_gate.weight",{1024,3584},projection_fill);
+    add_f16_tensor(m,"blk.0.ffn_up.weight",{1024,3584},projection_fill);
+    add_f16_tensor(m,"blk.0.ffn_down.weight",{3584,1024},projection_fill);
     return m;
 }
 inference::Qwen35Config config(){
@@ -60,6 +62,42 @@ inference::Qwen35Config config(){
     c.ssm_time_step_rank=16;c.ssm_group_count=16;c.recurrent_layers.assign(24,true);
     return c;
 }
+void test_batched_recurrent_prefill_matches_token_steps_nonzero() {
+    constexpr std::size_t batch = 4U;
+    auto model = make_zero_block_weights(false, 0x1400U, 0x1c00U);
+    inference::Qwen35WeightStore weights(model);
+    const auto c = config();
+    inference::Qwen35RecurrentLayerState batched_state;
+    inference::Qwen35RecurrentLayerState sequential_state;
+    std::vector<float> hidden(1024U * batch), actual(1024U * batch), expected(1024U * batch);
+    for (std::size_t feature = 0; feature < 1024U; ++feature) {
+        for (std::size_t token = 0; token < batch; ++token) {
+            hidden[feature * batch + token] =
+                static_cast<float>(static_cast<int>((feature * 13U + token * 7U) % 71U) - 35) * 0.003F;
+        }
+    }
+    inference::qwen35_recurrent_block_prefill_f32(
+        weights, c, 0, hidden, batch, batched_state, actual);
+    std::vector<float> token_hidden(1024U), token_output(1024U);
+    for (std::size_t token = 0; token < batch; ++token) {
+        for (std::size_t feature = 0; feature < 1024U; ++feature)
+            token_hidden[feature] = hidden[feature * batch + token];
+        inference::qwen35_recurrent_block_step_f32(
+            weights, c, 0, token_hidden, sequential_state, token_output);
+        for (std::size_t feature = 0; feature < 1024U; ++feature)
+            expected[feature * batch + token] = token_output[feature];
+    }
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        require(std::abs(actual[i] - expected[i]) < 3.0e-3F,
+                "optimized batched recurrent output matches sequential token steps");
+    for (std::size_t i = 0; i < batched_state.delta.values.size(); ++i)
+        require(std::abs(batched_state.delta.values[i] - sequential_state.delta.values[i]) < 3.0e-4F,
+                "optimized batched recurrent state matches sequential token steps");
+    for (std::size_t i = 0; i < batched_state.convolution.values.size(); ++i)
+        require(std::abs(batched_state.convolution.values[i] - sequential_state.convolution.values[i]) < 2.0e-5F,
+                "optimized batched convolution history matches sequential token steps");
+}
+
 void test_zero_weights_preserve_residual_and_advance_state(){
     auto model=make_zero_block_weights();inference::Qwen35WeightStore weights(model);
     inference::Qwen35RecurrentLayerState state;std::vector<float> input(1024),output(1024);
@@ -113,4 +151,4 @@ void test_rejects_non_recurrent_layer_and_bad_hidden_shape(){
     require(rejected,"wrong hidden size rejected");
 }
 }
-int main(){try{test_zero_weights_preserve_residual_and_advance_state();test_split_shared_projections_use_joined_linear_path();test_gguf_ssm_a_is_not_exponentiated_twice();test_rejects_non_recurrent_layer_and_bad_hidden_shape();std::cout<<"Qwen3.5 recurrent block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_batched_recurrent_prefill_matches_token_steps_nonzero();test_zero_weights_preserve_residual_and_advance_state();test_split_shared_projections_use_joined_linear_path();test_gguf_ssm_a_is_not_exponentiated_twice();test_rejects_non_recurrent_layer_and_bad_hidden_shape();std::cout<<"Qwen3.5 recurrent block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
