@@ -393,6 +393,11 @@ void qwen35_recurrent_block_prefill_f32(
             normalized, batch_size, beta_alpha_all);
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_projection_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     const auto& convolution = weights.tensor(name("ssm_conv1d", "weight")).values;
     const auto& dt_bias = weights.tensor(name("ssm_dt", "bias")).values;
     const auto& a = weights.tensor(name("ssm_a")).values;

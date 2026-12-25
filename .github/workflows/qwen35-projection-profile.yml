@@ -134,6 +134,12 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw "Profile summary failed." }
 
+      - name: Print Qwen layer operator breakdown
+        shell: pwsh
+        run: |
+          Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ' | ForEach-Object { Write-Output $_.Line }
+          if ($LASTEXITCODE -ne 0) { throw "Layer profile extraction failed." }
+
       - name: Upload profile log
         uses: actions/upload-artifact@v4
         with:
