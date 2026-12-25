@@ -3,6 +3,7 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -105,6 +106,65 @@ float dot_product_avx2(
         result += left[index] * right[index];
     }
     return result;
+}
+
+template <std::size_t RowCount>
+void update_value_rows_avx2(
+    float* state,
+    const float* q,
+    const float* k,
+    const float* v,
+    float decay_scalar,
+    float beta_scalar,
+    float* output,
+    std::size_t key_dimension,
+    float output_scale) noexcept {
+    const __m256 decay = _mm256_set1_ps(decay_scalar);
+    __m256 state_dot_k_vectors[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        state_dot_k_vectors[row] = _mm256_setzero_ps();
+    }
+
+    std::size_t column = 0;
+    for (; column + 8U <= key_dimension; column += 8U) {
+        const __m256 k_values = _mm256_loadu_ps(k + column);
+        for (std::size_t row = 0; row < RowCount; ++row) {
+            const __m256 decayed = _mm256_mul_ps(
+                _mm256_loadu_ps(state + row * key_dimension + column), decay);
+            state_dot_k_vectors[row] = _mm256_fmadd_ps(
+                decayed, k_values, state_dot_k_vectors[row]);
+        }
+    }
+
+    float deltas[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        const float predicted = horizontal_sum(state_dot_k_vectors[row]);
+        deltas[row] = (v[row] - predicted) * beta_scalar;
+    }
+
+    __m256 state_dot_q_vectors[RowCount];
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        state_dot_q_vectors[row] = _mm256_setzero_ps();
+    }
+    column = 0;
+    for (; column + 8U <= key_dimension; column += 8U) {
+        const __m256 k_values = _mm256_loadu_ps(k + column);
+        const __m256 q_values = _mm256_loadu_ps(q + column);
+        for (std::size_t row = 0; row < RowCount; ++row) {
+            const __m256 old_state =
+                _mm256_loadu_ps(state + row * key_dimension + column);
+            const __m256 updated = _mm256_fmadd_ps(
+                _mm256_set1_ps(deltas[row]), k_values,
+                _mm256_mul_ps(old_state, decay));
+            _mm256_storeu_ps(state + row * key_dimension + column, updated);
+            state_dot_q_vectors[row] = _mm256_fmadd_ps(
+                updated, q_values, state_dot_q_vectors[row]);
+        }
+    }
+
+    for (std::size_t row = 0; row < RowCount; ++row) {
+        output[row] = horizontal_sum(state_dot_q_vectors[row]) * output_scale;
+    }
 }
 
 float update_state_column_and_dot(
@@ -244,63 +304,30 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const std::size_t heads = state.heads;
     const std::size_t dimension = state.dimension;
     const std::size_t matrix_size = dimension * dimension;
+    constexpr std::size_t rows_per_tile = 4U;
+    const std::size_t tiles_per_head = dimension / rows_per_tile;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
     const auto& decays = state.decay_scratch;
 
-    // Each head owns a disjoint recurrent-state matrix. Worker-local scratch
-    // lets independent heads update concurrently without races on the
-    // state object's single-head temporary vectors.
     auto& pool = CpuThreadPool::instance();
-    const std::size_t available_threads = pool.concurrency();
-    const std::size_t operations = heads * dimension * dimension;
-    const auto run_heads = [&](std::size_t begin, std::size_t end) {
-        thread_local std::vector<float> scaled_key;
-        thread_local std::vector<float> delta;
-        if (scaled_key.size() != dimension) scaled_key.resize(dimension);
-        if (delta.size() != dimension) delta.resize(dimension);
-
-        for (std::size_t head = begin; head < end; ++head) {
-            float* matrix = state.values.data() + head * matrix_size;
-            const float* q_head = q.data() + head * dimension;
-            const float* k_head = k.data() + head * dimension;
-            const float* v_head = v.data() + head * dimension;
-            float* out_head = output.data() + head * dimension;
-            const float decay = decays[head];
-
-            const __m256 decay_factor = _mm256_set1_ps(decay);
-            std::size_t scaled_index = 0;
-            for (; scaled_index + 7U < dimension; scaled_index += 8U) {
-                const __m256 key_values = _mm256_loadu_ps(k_head + scaled_index);
-                _mm256_storeu_ps(
-                    scaled_key.data() + scaled_index,
-                    _mm256_mul_ps(key_values, decay_factor));
+    pool.parallel_for(heads, 1U,
+        [&](std::size_t begin, std::size_t end) {
+            for (std::size_t head = begin; head < end; ++head) {
+                const float* q_head = q.data() + head * dimension;
+                const float* k_head = k.data() + head * dimension;
+                const float* v_head = v.data() + head * dimension;
+                float* output_head = output.data() + head * dimension;
+                float* matrix = state.values.data() + head * matrix_size;
+                for (std::size_t tile = 0; tile < tiles_per_head; ++tile) {
+                    const std::size_t value_start = tile * rows_per_tile;
+                    update_value_rows_avx2<rows_per_tile>(
+                        matrix + value_start * dimension,
+                        q_head, k_head, v_head + value_start,
+                        decays[head], beta[head], output_head + value_start,
+                        dimension, output_scale);
+                }
             }
-            for (; scaled_index < dimension; ++scaled_index) {
-                scaled_key[scaled_index] = k_head[scaled_index] * decay;
-            }
-
-            for (std::size_t column = 0; column < dimension; ++column) {
-                const float* state_column = matrix + column * dimension;
-                const float predicted = dot_product_avx2(
-                    state_column, scaled_key.data(), dimension);
-                delta[column] = (v_head[column] - predicted) * beta[head];
-            }
-
-            for (std::size_t column = 0; column < dimension; ++column) {
-                float* state_column = matrix + column * dimension;
-                out_head[column] = update_state_column_and_dot(
-                    state_column, k_head, q_head, dimension, decay, delta[column])
-                    * output_scale;
-            }
-        }
-    };
-
-    if (available_threads > 1U && heads >= available_threads * 2U
-        && operations >= 200'000U) {
-        pool.parallel_for(heads, 1U, run_heads);
-    } else {
-        run_heads(0U, heads);
-    }
+        });
 }
 
 void qwen35_gated_delta_prefill_f32_avx2_unchecked(
@@ -312,6 +339,171 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     std::size_t batch_size,
     Qwen35GatedDeltaState& state,
     std::span<float> output) {
+    // 32 independent value rows per task. This path runs before the existing
+    // 8-row path for long prompt batches with dimensions divisible by 32.
+    constexpr std::size_t kValueRows32 = 32U;
+    if (batch_size >= kValueRows32 && state.dimension >= kValueRows32
+        && state.dimension % kValueRows32 == 0U) {
+        const std::size_t heads = state.heads;
+        const std::size_t dimension = state.dimension;
+        const std::size_t matrix_size = dimension * dimension;
+        const std::size_t tiles_per_head = dimension / kValueRows32;
+        const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
+
+        struct TileScratch32 {
+            std::vector<float> q;
+            std::vector<float> k;
+            std::vector<float> state;
+            void resize(std::size_t d) {
+                q.resize(d);
+                k.resize(d);
+                state.resize(d * kValueRows32);
+            }
+        };
+
+        auto& pool = CpuThreadPool::instance();
+        pool.parallel_for(heads * tiles_per_head, 1U,
+            [&](std::size_t begin, std::size_t end) {
+                thread_local TileScratch32 scratch;
+                scratch.resize(dimension);
+                auto& q_head = scratch.q;
+                auto& k_head = scratch.k;
+                auto& state_tile = scratch.state;
+                alignas(32) std::array<float, kValueRows32> v_tile{};
+                alignas(32) std::array<float, kValueRows32> v_delta{};
+                alignas(32) std::array<float, kValueRows32> output_tile{};
+
+                for (std::size_t task = begin; task < end; ++task) {
+                    const std::size_t head = task / tiles_per_head;
+                    const std::size_t tile = task % tiles_per_head;
+                    const std::size_t value_start = tile * kValueRows32;
+                    float* matrix = state.values.data() + head * matrix_size;
+
+                    for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
+                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
+                            state_tile[key_row * kValueRows32 + lane] =
+                                matrix[(value_start + lane) * dimension + key_row];
+                        }
+                    }
+
+                    for (std::size_t token = 0; token < batch_size; ++token) {
+                        for (std::size_t feature = 0; feature < dimension; ++feature) {
+                            const std::size_t source =
+                                (head * dimension + feature) * batch_size + token;
+                            q_head[feature] = q[source];
+                            k_head[feature] = k[source];
+                        }
+                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
+                            const std::size_t feature = value_start + lane;
+                            v_tile[lane] =
+                                v[(head * dimension + feature) * batch_size + token];
+                        }
+
+                        const float decay = decays[head * batch_size + token];
+                        const float beta_value = beta[head * batch_size + token];
+                        const float kq_sum =
+                            dot_product_avx2(k_head.data(), q_head.data(), dimension);
+                        const __m256 decay_vec = _mm256_set1_ps(decay);
+                        const __m256 beta_vec = _mm256_set1_ps(beta_value);
+                        const __m256 decay_scale_vec = _mm256_set1_ps(decay * output_scale);
+                        const __m256 kq_scale_vec = _mm256_set1_ps(kq_sum * output_scale);
+
+                        __m256 pred0 = _mm256_setzero_ps();
+                        __m256 pred1 = _mm256_setzero_ps();
+                        __m256 pred2 = _mm256_setzero_ps();
+                        __m256 pred3 = _mm256_setzero_ps();
+                        __m256 out0 = _mm256_setzero_ps();
+                        __m256 out1 = _mm256_setzero_ps();
+                        __m256 out2 = _mm256_setzero_ps();
+                        __m256 out3 = _mm256_setzero_ps();
+
+                        for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
+                            const float* state_row =
+                                state_tile.data() + key_row * kValueRows32;
+                            const __m256 state0 = _mm256_loadu_ps(state_row);
+                            const __m256 state1 = _mm256_loadu_ps(state_row + 8U);
+                            const __m256 state2 = _mm256_loadu_ps(state_row + 16U);
+                            const __m256 state3 = _mm256_loadu_ps(state_row + 24U);
+                            const __m256 key_vec = _mm256_set1_ps(k_head[key_row]);
+                            const __m256 query_vec = _mm256_set1_ps(q_head[key_row]);
+                            pred0 = _mm256_fmadd_ps(state0, key_vec, pred0);
+                            pred1 = _mm256_fmadd_ps(state1, key_vec, pred1);
+                            pred2 = _mm256_fmadd_ps(state2, key_vec, pred2);
+                            pred3 = _mm256_fmadd_ps(state3, key_vec, pred3);
+                            out0 = _mm256_fmadd_ps(state0, query_vec, out0);
+                            out1 = _mm256_fmadd_ps(state1, query_vec, out1);
+                            out2 = _mm256_fmadd_ps(state2, query_vec, out2);
+                            out3 = _mm256_fmadd_ps(state3, query_vec, out3);
+                        }
+
+                        const __m256 delta0 = _mm256_mul_ps(
+                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data()),
+                                          _mm256_mul_ps(pred0, decay_vec)), beta_vec);
+                        const __m256 delta1 = _mm256_mul_ps(
+                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 8U),
+                                          _mm256_mul_ps(pred1, decay_vec)), beta_vec);
+                        const __m256 delta2 = _mm256_mul_ps(
+                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 16U),
+                                          _mm256_mul_ps(pred2, decay_vec)), beta_vec);
+                        const __m256 delta3 = _mm256_mul_ps(
+                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 24U),
+                                          _mm256_mul_ps(pred3, decay_vec)), beta_vec);
+                        _mm256_storeu_ps(v_delta.data(), delta0);
+                        _mm256_storeu_ps(v_delta.data() + 8U, delta1);
+                        _mm256_storeu_ps(v_delta.data() + 16U, delta2);
+                        _mm256_storeu_ps(v_delta.data() + 24U, delta3);
+
+                        const __m256 result0 = _mm256_add_ps(
+                            _mm256_mul_ps(out0, decay_scale_vec),
+                            _mm256_mul_ps(delta0, kq_scale_vec));
+                        const __m256 result1 = _mm256_add_ps(
+                            _mm256_mul_ps(out1, decay_scale_vec),
+                            _mm256_mul_ps(delta1, kq_scale_vec));
+                        const __m256 result2 = _mm256_add_ps(
+                            _mm256_mul_ps(out2, decay_scale_vec),
+                            _mm256_mul_ps(delta2, kq_scale_vec));
+                        const __m256 result3 = _mm256_add_ps(
+                            _mm256_mul_ps(out3, decay_scale_vec),
+                            _mm256_mul_ps(delta3, kq_scale_vec));
+                        _mm256_storeu_ps(output_tile.data(), result0);
+                        _mm256_storeu_ps(output_tile.data() + 8U, result1);
+                        _mm256_storeu_ps(output_tile.data() + 16U, result2);
+                        _mm256_storeu_ps(output_tile.data() + 24U, result3);
+                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
+                            output[(head * dimension + value_start + lane) * batch_size + token] =
+                                output_tile[lane];
+                        }
+
+                        for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
+                            float* state_row =
+                                state_tile.data() + key_row * kValueRows32;
+                            const __m256 key_vec = _mm256_set1_ps(k_head[key_row]);
+                            _mm256_storeu_ps(state_row, _mm256_fmadd_ps(
+                                _mm256_loadu_ps(v_delta.data()), key_vec,
+                                _mm256_mul_ps(_mm256_loadu_ps(state_row), decay_vec)));
+                            _mm256_storeu_ps(state_row + 8U, _mm256_fmadd_ps(
+                                _mm256_loadu_ps(v_delta.data() + 8U), key_vec,
+                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 8U), decay_vec)));
+                            _mm256_storeu_ps(state_row + 16U, _mm256_fmadd_ps(
+                                _mm256_loadu_ps(v_delta.data() + 16U), key_vec,
+                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 16U), decay_vec)));
+                            _mm256_storeu_ps(state_row + 24U, _mm256_fmadd_ps(
+                                _mm256_loadu_ps(v_delta.data() + 24U), key_vec,
+                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 24U), decay_vec)));
+                        }
+                    }
+
+                    for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
+                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
+                            matrix[(value_start + lane) * dimension + key_row] =
+                                state_tile[key_row * kValueRows32 + lane];
+                        }
+                    }
+                }
+            });
+        return;
+    }
+
     // Eight output/value rows share the key and query vectors. NEW_1's
     // state is [value-row][key-column], so transpose each 8x8 tile into
     // [key-row][8 value-row] SIMD layout and restore it after the prompt.

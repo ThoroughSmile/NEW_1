@@ -64,7 +64,7 @@ void scalar_gdn_reference(
 }
 
 void test_gdn_wide_state_matches_scalar_reference() {
-    constexpr std::size_t heads = 2;
+    constexpr std::size_t heads = 16;
     constexpr std::size_t dimension = 128;
     const std::size_t vector_size = heads * dimension;
     inference::Qwen35GatedDeltaState actual(heads, dimension);
@@ -235,6 +235,81 @@ void test_gdn_128_tiled_prefill_matches_sequential_tokens() {
     for (std::size_t i = 0; i < batched_state.values.size(); ++i) {
         near(batched_state.values[i], sequential_state.values[i], 4.0e-5F,
              "8-row AVX2 GDN prefill state matches sequential token processing");
+    }
+}
+
+void test_gdn_32row_tiled_prefill_matches_scalar_reference_boundaries() {
+    constexpr std::size_t heads = 16U;
+    constexpr std::size_t dimension = 128U;
+    const std::array<std::size_t, 4> batches{31U, 32U, 33U, 1036U};
+
+    for (const std::size_t batch_size : batches) {
+        const std::size_t feature_count = heads * dimension;
+        const std::size_t activation_count = feature_count * batch_size;
+        const std::size_t gate_count = heads * batch_size;
+        inference::Qwen35GatedDeltaState actual(heads, dimension);
+        inference::Qwen35GatedDeltaState expected(heads, dimension);
+        for (std::size_t i = 0; i < actual.values.size(); ++i) {
+            const int centered = static_cast<int>((i * 7U) % 37U) - 18;
+            actual.values[i] = static_cast<float>(centered) * 0.0006F;
+        }
+        expected.values = actual.values;
+
+        std::vector<float> q(activation_count), k(activation_count), v(activation_count);
+        std::vector<float> gate(gate_count), beta(gate_count);
+        std::vector<float> actual_output(activation_count), expected_output(activation_count);
+        for (std::size_t feature = 0; feature < feature_count; ++feature) {
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const std::size_t index = feature * batch_size + token;
+                q[index] = static_cast<float>(
+                    static_cast<int>((feature * 7U + token * 3U) % 29U) - 14) * 0.006F;
+                k[index] = static_cast<float>(
+                    static_cast<int>((feature * 5U + token * 11U) % 23U) - 11) * 0.005F;
+                v[index] = static_cast<float>(
+                    static_cast<int>((feature * 13U + token * 2U) % 37U) - 18) * 0.007F;
+            }
+        }
+        for (std::size_t head = 0; head < heads; ++head) {
+            for (std::size_t token = 0; token < batch_size; ++token) {
+                const std::size_t index = head * batch_size + token;
+                gate[index] = static_cast<float>(
+                    static_cast<int>((head * 3U + token) % 7U) - 3) * 0.012F;
+                beta[index] = 0.15F
+                    + static_cast<float>((head * 5U + token * 2U) % 13U) * 0.035F;
+            }
+        }
+
+        inference::qwen35_gated_delta_prefill_f32(
+            q, k, v, gate, beta, batch_size, actual, actual_output);
+
+        std::vector<float> q_token(feature_count), k_token(feature_count), v_token(feature_count);
+        std::vector<float> gate_token(heads), beta_token(heads), output_token(feature_count);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            for (std::size_t feature = 0; feature < feature_count; ++feature) {
+                q_token[feature] = q[feature * batch_size + token];
+                k_token[feature] = k[feature * batch_size + token];
+                v_token[feature] = v[feature * batch_size + token];
+            }
+            for (std::size_t head = 0; head < heads; ++head) {
+                gate_token[head] = gate[head * batch_size + token];
+                beta_token[head] = beta[head * batch_size + token];
+            }
+            scalar_gdn_reference(
+                q_token, k_token, v_token, gate_token, beta_token,
+                expected, output_token);
+            for (std::size_t feature = 0; feature < feature_count; ++feature) {
+                expected_output[feature * batch_size + token] = output_token[feature];
+            }
+        }
+
+        for (std::size_t i = 0; i < activation_count; ++i) {
+            near(actual_output[i], expected_output[i], 2.5e-4F,
+                 "32-row GDN prefill output matches scalar reference");
+        }
+        for (std::size_t i = 0; i < actual.values.size(); ++i) {
+            near(actual.values[i], expected.values[i], 2.5e-4F,
+                 "32-row GDN prefill state matches scalar reference");
+        }
     }
 }
 
@@ -453,4 +528,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_32row_tiled_prefill_matches_scalar_reference_boundaries();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
