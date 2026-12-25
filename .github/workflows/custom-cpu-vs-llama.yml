@@ -5,6 +5,11 @@ on:
   push:
     paths:
       - ".github/workflows/custom-cpu-vs-llama.yml"
+      - "CMakeLists.txt"
+      - "include/**"
+      - "src/cpu/**"
+      - "src/model/**"
+      - "tools/inference_generate.cpp"
 
 permissions:
   contents: read
