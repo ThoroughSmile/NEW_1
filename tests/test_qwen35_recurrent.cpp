@@ -239,9 +239,11 @@ void test_gdn_128_tiled_prefill_matches_sequential_tokens() {
 }
 
 void test_ssm_conv_batch_matches_token_steps() {
-    constexpr std::size_t channels = 32U;
+    // Match the Qwen3.5-0.8B model's actual 6,144-channel SSM convolution
+    // and exercise the exact short benchmark prompt length as well as tails.
+    constexpr std::size_t channels = 6144U;
     constexpr std::size_t kernel = 4U;
-    const std::array<std::size_t, 9> batches{1U, 2U, 3U, 7U, 8U, 9U, 33U, 73U, 257U};
+    const std::array<std::size_t, 10> batches{1U, 2U, 3U, 7U, 8U, 9U, 33U, 73U, 140U, 257U};
     std::vector<float> weights(channels * kernel);
     for (std::size_t channel = 0; channel < channels; ++channel) {
         for (std::size_t tap = 0; tap < kernel; ++tap) {

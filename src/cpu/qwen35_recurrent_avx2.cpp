@@ -419,7 +419,7 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
     const bool in_place = input.data() == output.data();
 
     auto& pool = CpuThreadPool::instance();
-    pool.parallel_for(channels, 8U, [&](std::size_t begin, std::size_t end) {
+    pool.parallel_for(channels, 32U, [&](std::size_t begin, std::size_t end) {
         for (std::size_t channel = begin; channel < end; ++channel) {
             float carry[history_size] = {
                 state.values[channel],
@@ -456,9 +456,9 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     const __m256 x2 = _mm256_loadu_ps(rolling + 2U);
                     const __m256 x3 = _mm256_loadu_ps(rolling + 3U);
                     __m256 sum = _mm256_mul_ps(x0, w0);
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
+                    sum = _mm256_fmadd_ps(x1, w1, sum);
+                    sum = _mm256_fmadd_ps(x2, w2, sum);
+                    sum = _mm256_fmadd_ps(x3, w3, sum);
                     _mm256_storeu_ps(output.data() + offset + token, sum);
 
                     carry[0] = rolling[history_size + 5U];
@@ -509,9 +509,9 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                     const __m256 x2 = _mm256_loadu_ps(input.data() + offset + token - 1U);
                     const __m256 x3 = _mm256_loadu_ps(input.data() + offset + token);
                     __m256 sum = _mm256_mul_ps(x0, w0);
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
-                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
+                    sum = _mm256_fmadd_ps(x1, w1, sum);
+                    sum = _mm256_fmadd_ps(x2, w2, sum);
+                    sum = _mm256_fmadd_ps(x3, w3, sum);
                     _mm256_storeu_ps(output.data() + offset + token, sum);
                 }
                 for (; token < batch_size; ++token) {
