@@ -36,8 +36,14 @@ function Invoke-Benchmark {
     )
     Write-Host ""
     Write-Host "===== $Name =====" -ForegroundColor Cyan
-    $output = & $script:BenchmarkExecutable @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
+    Push-Location (Split-Path -Parent $script:BenchmarkExecutable)
+    try {
+        $output = & $script:BenchmarkExecutable @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
     $output | Tee-Object -FilePath $LogPath
     if ($exitCode -ne 0) {
         throw "$Name failed with exit code $exitCode. See $LogPath"
@@ -130,8 +136,14 @@ try {
     Remove-Item Env:GGML_D3D11_ONLY -ErrorAction SilentlyContinue
     Remove-Item Env:GGML_D3D11_DISABLE -ErrorAction SilentlyContinue
     $deviceLog = Join-Path $OutputDirectory "d3d11-devices.txt"
-    $deviceOutput = & $script:BenchmarkExecutable --list-devices 2>&1
-    $deviceExit = $LASTEXITCODE
+    Push-Location (Split-Path -Parent $script:BenchmarkExecutable)
+    try {
+        $deviceOutput = & $script:BenchmarkExecutable --list-devices 2>&1
+        $deviceExit = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
     $deviceOutput | Tee-Object -FilePath $deviceLog
     if ($deviceExit -ne 0) { throw "D3D11 device enumeration failed. See $deviceLog" }
 
@@ -213,8 +225,14 @@ try {
     $d3d11OpsLog = Join-Path $OutputDirectory "d3d11-mul-mat-correctness.txt"
     Write-Host ""
     Write-Host "===== D3D11 MUL_MAT backend correctness =====" -ForegroundColor Cyan
-    $opsOutput = & $backendTests.FullName test -b D3D110 -o MUL_MAT -j 4 2>&1
-    $opsExitCode = $LASTEXITCODE
+    Push-Location (Split-Path -Parent $backendTests.FullName)
+    try {
+        $opsOutput = & $backendTests.FullName test -b D3D110 -o MUL_MAT -j 4 2>&1
+        $opsExitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
     $opsOutput | Tee-Object -FilePath $d3d11OpsLog
     if ($opsExitCode -ne 0) {
         Write-Summary "D3D11 MUL_MAT correctness: FAILED (exit $opsExitCode)"
