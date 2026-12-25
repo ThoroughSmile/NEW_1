@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 namespace {
 void require(bool c,const std::string&m){if(!c)throw std::runtime_error(m);}
 void near(float a,float e,float t,const std::string&m){if(std::abs(a-e)>t)throw std::runtime_error(m);}
