@@ -529,7 +529,7 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
         target_link_libraries(inference_llama_cpp_token_ids_bench PRIVATE llama)
         target_compile_features(inference_llama_cpp_token_ids_bench PRIVATE cxx_std_17)
         target_compile_definitions(inference_llama_cpp_token_ids_bench PRIVATE
-            INFERENCE_LLAMA_CPP_PINNED_COMMIT=\\\"d5805a310531ead22814f7be4c148252bb0bcb4b\\\")
+            INFERENCE_LLAMA_CPP_PINNED_COMMIT=\"d5805a310531ead22814f7be4c148252bb0bcb4b\")
         list(APPEND _llama_cpp_research_targets inference_llama_cpp_token_ids_bench)
 
         add_executable(inference_llama_cpp_vulkan_bench tools/benchmark_llama_cpp_vulkan.cpp)
