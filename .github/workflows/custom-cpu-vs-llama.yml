@@ -1,4 +1,4 @@
-name: Custom CPU engine vs llama.cpp CPU
+name: Custom CPU engine vs llama.cpp CPU (isolated GGML test)
 
 on:
   workflow_dispatch:
