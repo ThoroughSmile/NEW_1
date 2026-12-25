@@ -25,6 +25,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Apply the isolated GGML CPU integration patch
+        shell: bash
+        run: git apply .github/ci-test/NEW_1-performance-integration-and-parity.patch
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,9 +43,9 @@ jobs:
       - name: Build the NEW_1 custom CPU engine
         shell: pwsh
         run: |
-          cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_USE_GGML_CPU_MATMUL=OFF -DINFERENCE_USE_GGML_CPU_GDN=OFF -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DINFERENCE_LLAMA_CPP_CPU_REPACK=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX_VNNI=OFF -DGGML_OPENMP=ON
+          cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DINFERENCE_ENABLE_VULKAN=OFF -DINFERENCE_BUILD_TESTS=ON -DINFERENCE_BUILD_RUNTIME=ON -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_USE_GGML_CPU_MATMUL=ON -DINFERENCE_USE_GGML_CPU_GDN=ON -DINFERENCE_LLAMA_CPP_NATIVE=OFF -DINFERENCE_LLAMA_CPP_CPU_REPACK=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX_VNNI=OFF -DGGML_OPENMP=ON
           if ($LASTEXITCODE -ne 0) { throw "Custom engine configure failed." }
-          cmake --build build --config Release --parallel 4 --target inference_generate
+          cmake --build build --config Release --parallel 4 --target inference_generate inference_llama_cpp_token_ids_bench
           if ($LASTEXITCODE -ne 0) { throw "Custom engine build failed." }
 
       - name: Build and run Qwen3.5 recurrent, attention and quantized-kernel tests
@@ -76,114 +79,27 @@ jobs:
           print(f"MODEL_SHA256={actual}")
           PY
 
-      - name: Benchmark custom engine and pinned llama.cpp on identical tokens
+      - name: Run strict NEW_1 vs pinned llama.cpp CPU parity benchmark
         shell: bash
         run: |
-          set -euo pipefail
-          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          for pair in "short:128" "long:1024"; do
-            label="${pair%%:*}"
-            repetitions="${pair##*:}"
-            echo "===== ${label} prompt (${repetitions} repeated prompt segments) ====="
-            ./build/Release/inference_generate.exe "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_custom.log"
-            python - "$label" <<'PY'
-          import pathlib, re, sys
-          label = sys.argv[1]
-          log = pathlib.Path(f"{label}_custom.log").read_text(encoding="utf-8", errors="replace")
-          matches = re.findall(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", log, flags=re.MULTILINE)
-          if not matches:
-              raise SystemExit(f"{label}: custom engine did not emit prompt token IDs")
-          pathlib.Path(f"{label}_token_ids.txt").write_text(matches[-1] + "\n", encoding="utf-8")
-          print(f"{label.upper()}_TOKEN_IDS_CAPTURED={len(matches[-1].split(','))}")
-          PY
-            LLAMA_ARGS=()
-            if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
-              LLAMA_ARGS+=(--reuse-existing)
-            fi
-            python tools/benchmark_llama_cpp.py \
-              --model "$MODEL" \
-              --work-dir llama-cpp-baseline \
-              --token-ids-file "${label}_token_ids.txt" \
-              --threads 4 \
-              --generation-tokens 32 \
-              --repetitions 5 \
-              "${LLAMA_ARGS[@]}" 2>&1 | tee "${label}_llama_cpp.log"
-          done
+          set -o pipefail
+          python tools/benchmark_cpu_parity.py \
+            --model "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf" \
+            --custom-exe "build/Release/inference_generate.exe" \
+            --llama-bench-exe "build/llama_cpp_bin/inference_llama_cpp_token_ids_bench.exe" \
+            --threads 4 \
+            --short-prompt-repetitions 128 \
+            --long-prompt-repetitions 1024 \
+            --decode-steps 32 \
+            --prompt "Hello" 2>&1 | tee CPU_PARITY_REPORT.txt
 
-      - name: Compare matched CPU throughput
-        shell: bash
-        run: |
-          python - <<'PY'
-          import math, os, pathlib, re
-          def metric(path, name):
-              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              values = re.findall(rf"^{re.escape(name)}=([0-9.]+)$", text, flags=re.MULTILINE)
-              if not values:
-                  raise SystemExit(f"{path}: missing {name}")
-              return float(values[-1])
-          rows = []
-          for label in ("short", "long"):
-              custom = f"{label}_custom.log"
-              reference = f"{label}_llama_cpp.log"
-              prompt = int(metric(custom, "PROMPT_TOKENS"))
-              ref_prompt = int(metric(reference, "LLAMA_CPP_MATCHED_PROMPT_TOKENS"))
-              steps = int(metric(custom, "DECODE_FORWARD_STEPS"))
-              ref_steps = int(metric(reference, "LLAMA_CPP_MATCHED_FORWARD_STEPS"))
-              workers = int(metric(custom, "CPU_WORKER_POOL_SIZE"))
-              if prompt != ref_prompt or steps != 32 or steps != ref_steps:
-                  raise SystemExit(f"{label}: benchmark workload mismatch")
-              if workers != 4:
-                  raise SystemExit(f"{label}: custom engine used {workers} threads, expected 4")
-              custom_prefill_ms = metric(custom, "PREFILL_MS")
-              custom_prefill = prompt * 1000.0 / custom_prefill_ms
-              llama_prefill = metric(reference, "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
-              custom_decode = metric(custom, "MODEL_DECODE_TOKENS_PER_SECOND")
-              llama_decode = metric(reference, "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
-              prefill_ratio = custom_prefill / llama_prefill
-              decode_ratio = custom_decode / llama_decode
-              rows.append((label, prompt, custom_prefill, llama_prefill, prefill_ratio,
-                           custom_decode, llama_decode, decode_ratio))
-          print("## NEW_1 custom CPU vs llama.cpp CPU")
-          print("")
-          print("Same Windows hosted runner, verified Qwen3.5 0.8B Q4_K_M GGUF, 4 CPU threads, AVX2/FMA, 4096 context, identical prompt token IDs, 32 forward decode steps, one warmup and five timed repetitions.")
-          print("")
-          print("| Prompt | Tokens | Prefill custom | Prefill llama.cpp | Custom/llama | Decode custom | Decode llama.cpp | Custom/llama |")
-          print("|---|---:|---:|---:|---:|---:|---:|---:|")
-          for label, prompt, cp, lp, pr, cd, ld, dr in rows:
-              print(f"| {label} | {prompt} | {cp:.2f} t/s | {lp:.2f} t/s | {pr*100:.1f}% | {cd:.2f} t/s | {ld:.2f} t/s | {dr*100:.1f}% |")
-          scores = [value for row in rows for value in (row[4], row[7])]
-          print("")
-          print(f"Geometric-mean relative performance across all four phases: {math.prod(scores) ** (1/len(scores)) * 100:.2f}%")
-          print("")
-          print("These are hosted-runner CPU comparisons, not a prediction of laptop throughput.")
-          PY
-          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import math, pathlib, re
-          def m(path, key):
-              t=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
-              a=re.findall(rf"^{re.escape(key)}=([0-9.]+)$",t,re.M)
-              if not a: raise SystemExit(f"Missing {key} in {path}")
-              return float(a[-1])
-          rows=[]
-          for label in ("short","long"):
-              c=f"{label}_custom.log"; l=f"{label}_llama_cpp.log"
-              p=int(m(c,"PROMPT_TOKENS"))
-              cp=p*1000/m(c,"PREFILL_MS"); lp=m(l,"LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
-              cd=m(c,"MODEL_DECODE_TOKENS_PER_SECOND"); ld=m(l,"LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
-              rows.append((label,p,cp,lp,cp/lp,cd,ld,cd/ld))
-          print("## NEW_1 custom CPU vs llama.cpp CPU")
-          print("")
-          print("| Prompt | Tokens | Custom prefill | llama.cpp prefill | Relative | Custom decode | llama.cpp decode | Relative |")
-          print("|---|---:|---:|---:|---:|---:|---:|---:|")
-          for x in rows: print(f"| {x[0]} | {x[1]} | {x[2]:.2f} t/s | {x[3]:.2f} t/s | {x[4]*100:.1f}% | {x[5]:.2f} t/s | {x[6]:.2f} t/s | {x[7]*100:.1f}% |")
-          s=[r for x in rows for r in (x[4],x[7])]
-          print("")
-          print(f"Geometric-mean relative performance: {math.prod(s)**(1/len(s))*100:.2f}%")
-          print("")
-          print("Both engines used the same verified GGUF, prompt token IDs, 4096 context, four CPU threads, 32 forward decode steps, one warmup and five timed repetitions.")
-          print("")
-          print("Hosted Windows runner; not a prediction of laptop throughput.")
-          PY
+      - name: Upload CPU parity benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: new1-ggml-cpu-parity-report
+          path: CPU_PARITY_REPORT.txt
+          if-no-files-found: warn
 
       - name: Upload raw comparison logs
         uses: actions/upload-artifact@v4

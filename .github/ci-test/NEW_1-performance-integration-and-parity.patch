@@ -1,0 +1,2189 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3256f01..b5a3968 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -474,6 +474,25 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
+             message(FATAL_ERROR
+                 "The pinned llama.cpp source is missing. Run: git submodule update --init --recursive")
+         endif()
++        # Refuse to silently benchmark a different upstream implementation.
++        # This is the commit recorded by this repository's llama.cpp submodule.
++        set(INFERENCE_LLAMA_CPP_PINNED_COMMIT "d5805a310531ead22814f7be4c148252bb0bcb4b")
++        find_program(INFERENCE_GIT_EXECUTABLE git)
++        if(NOT INFERENCE_GIT_EXECUTABLE)
++            message(FATAL_ERROR "Git is required to verify the pinned llama.cpp CPU source revision.")
++        endif()
++        execute_process(
++            COMMAND "${INFERENCE_GIT_EXECUTABLE}" -C "${_llama_cpp_source_dir}" rev-parse HEAD
++            RESULT_VARIABLE _llama_cpp_git_result
++            OUTPUT_VARIABLE _llama_cpp_git_revision
++            ERROR_VARIABLE _llama_cpp_git_error
++            OUTPUT_STRIP_TRAILING_WHITESPACE)
++        if(NOT _llama_cpp_git_result EQUAL 0
++            OR NOT _llama_cpp_git_revision STREQUAL INFERENCE_LLAMA_CPP_PINNED_COMMIT)
++            message(FATAL_ERROR
++                "llama.cpp revision mismatch: expected ${INFERENCE_LLAMA_CPP_PINNED_COMMIT}, "
++                "found '${_llama_cpp_git_revision}'. ${_llama_cpp_git_error}")
++        endif()
+     endif()
+ 
+     # Match the target machine's available ISA and include upstream CPU
+@@ -516,26 +535,32 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
+         add_subdirectory("${_llama_cpp_source_dir}" EXCLUDE_FROM_ALL)
+     endif()
+ 
+-    # The matched benchmark tools are retained for CPU/Vulkan research, but the
+-    # D3D11 runtime uses upstream llama-server and llama-bench directly.
++    # Build only the matched-token runner needed by the CPU parity gate. Larger
++    # research runners are opt-in, and the Vulkan probe is built only with Vulkan.
+     set(_llama_cpp_research_targets)
+     if(NOT INFERENCE_LLAMA_CPP_D3D11)
+-        add_executable(inference_llama_cpp_matched_bench tools/benchmark_llama_cpp_ik_matched.cpp)
+-        target_link_libraries(inference_llama_cpp_matched_bench PRIVATE llama)
+-        target_compile_features(inference_llama_cpp_matched_bench PRIVATE cxx_std_20)
+-        list(APPEND _llama_cpp_research_targets inference_llama_cpp_matched_bench)
+-
+         add_executable(inference_llama_cpp_token_ids_bench tools/benchmark_llama_cpp_matched.cpp)
+         target_link_libraries(inference_llama_cpp_token_ids_bench PRIVATE llama)
+         target_compile_features(inference_llama_cpp_token_ids_bench PRIVATE cxx_std_17)
++        target_compile_definitions(inference_llama_cpp_token_ids_bench PRIVATE
++            INFERENCE_LLAMA_CPP_PINNED_COMMIT="${INFERENCE_LLAMA_CPP_PINNED_COMMIT}")
+         list(APPEND _llama_cpp_research_targets inference_llama_cpp_token_ids_bench)
+ 
+-        add_executable(inference_llama_cpp_vulkan_bench tools/benchmark_llama_cpp_vulkan.cpp)
+-        target_link_libraries(inference_llama_cpp_vulkan_bench PRIVATE llama)
+-        target_include_directories(inference_llama_cpp_vulkan_bench PRIVATE
+-            "${_llama_cpp_source_dir}/ggml/include")
+-        target_compile_features(inference_llama_cpp_vulkan_bench PRIVATE cxx_std_17)
+-        list(APPEND _llama_cpp_research_targets inference_llama_cpp_vulkan_bench)
++        if(INFERENCE_BUILD_BENCHMARKS)
++            add_executable(inference_llama_cpp_matched_bench tools/benchmark_llama_cpp_ik_matched.cpp)
++            target_link_libraries(inference_llama_cpp_matched_bench PRIVATE llama)
++            target_compile_features(inference_llama_cpp_matched_bench PRIVATE cxx_std_20)
++            list(APPEND _llama_cpp_research_targets inference_llama_cpp_matched_bench)
++        endif()
++
++        if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
++            add_executable(inference_llama_cpp_vulkan_bench tools/benchmark_llama_cpp_vulkan.cpp)
++            target_link_libraries(inference_llama_cpp_vulkan_bench PRIVATE llama)
++            target_include_directories(inference_llama_cpp_vulkan_bench PRIVATE
++                "${_llama_cpp_source_dir}/ggml/include")
++            target_compile_features(inference_llama_cpp_vulkan_bench PRIVATE cxx_std_17)
++            list(APPEND _llama_cpp_research_targets inference_llama_cpp_vulkan_bench)
++        endif()
+     endif()
+ 
+     set(_llama_cpp_bin_dir "${CMAKE_BINARY_DIR}/llama_cpp_bin")
+@@ -557,7 +582,7 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
+             DEPENDS llama-cli llama-server llama-bench)
+     else()
+         add_custom_target(inference_llama_cpp_cpu_runtime
+-            DEPENDS llama-cli llama-server llama-bench ${_llama_cpp_research_targets})
++            DEPENDS llama-server ${_llama_cpp_research_targets})
+     endif()
+ 
+     if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
+diff --git a/docs/LLAMA_CPP_FULL_CPU_BACKEND.md b/docs/LLAMA_CPP_FULL_CPU_BACKEND.md
+index 04c405d..ff45ccf 100644
+--- a/docs/LLAMA_CPP_FULL_CPU_BACKEND.md
++++ b/docs/LLAMA_CPP_FULL_CPU_BACKEND.md
+@@ -1,66 +1,59 @@
+-# Complete upstream llama.cpp CPU backend
++# Upstream GGML CPU kernels, matched parity gate, and fallback runtime
+ 
+-## What this adds
++The repository pins `ggml-org/llama.cpp` at
++`d5805a310531ead22814f7be4c148252bb0bcb4b`. The CMake configuration verifies
++that exact submodule revision before building the comparison executable.
+ 
+-This branch includes the complete upstream `ggml-org/llama.cpp` source as a
+-pinned Git submodule at commit `d5805a310531ead22814f7be4c148252bb0bcb4b`. It does not copy selected
+-kernels into NEW_1 and leave the custom executor in charge.
++## What is enabled
+ 
+-When enabled, CMake builds a separate full upstream runtime:
+-- the complete `ggml` core and `ggml-cpu` backend;
+-- upstream quantized kernels, repacking, CPU dispatch and thread scheduling;
+-- the upstream GGUF/model/tokenizer/graph/memory and generation paths;
+-- `llama-cli`, `llama-server`, and `llama-bench`;
+-- a matched runner linked directly to upstream `llama`, using the exact
+-  token IDs used by NEW_1.
++With the opt-in Windows build switch, NEW_1's experimental graph uses upstream
++ggml CPU quantized matrix multiplication for batched Q4_K, Q5_K, Q6_K and Q8_0
++projections, and upstream Gated DeltaNet for prompt prefill. NEW_1 retains its
++existing AVX2 code for single-token decode and as a fallback when an upstream
++operation cannot run. This is an integration to measure; it is not a claim of
++100% speed parity.
+ 
+-This is the complete upstream CPU implementation available as a real
+-inference runtime. NEW_1 remains alongside it so the full-model speed gap can
+-be measured rather than inferred from isolated operator tests.
++The build also creates a separate complete upstream llama.cpp CPU package.
++That package is a working reference runtime, not NEW_1's own graph or proof
++that NEW_1 has reached parity.
+ 
+-## Initialize source
++## Build on the target Windows PC
+ 
+-From a clone of NEW_1:
++From the NEW_1 repository root, run:
+ 
+ ```powershell
+-git submodule update --init --recursive
++.\tools\build_windows_runtime.ps1 -UseUpstreamLlamaCppCPU
+ ```
+ 
+-The submodule must remain at the pinned commit for matched comparisons.
++The switch initializes the pinned submodule, verifies its commit, enables the
++upstream GGML CPU matmul and Gated DeltaNet paths inside NEW_1, builds the full
++llama.cpp CPU tools, runs CTest, and produces both the regular NEW_1 package
++and a separate full llama.cpp CPU reference package. Vulkan and other GPU
++backends remain disabled in this CPU comparison build.
+ 
+-## Build on Windows
++## Measure parity
+ 
+-Build on the actual target machine so `GGML_NATIVE=ON` compiles for the
+-CPU features available on that machine:
++Use the same Qwen3.5 GGUF on the target PC:
+ 
+ ```powershell
+-cmake -S . -B build-llama -DCMAKE_BUILD_TYPE=Release -DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON -DINFERENCE_BUILD_TESTS=OFF -DINFERENCE_BUILD_RUNTIME=OFF -DINFERENCE_BUILD_BENCHMARKS=OFF -DINFERENCE_ENABLE_VULKAN=OFF
+-cmake --build build-llama --config Release --parallel 4 --target inference_llama_cpp_cpu_runtime
++python tools\benchmark_cpu_parity.py `
++  --model "D:\Models\Qwen3.5-0.8B-Q4_K_M.gguf" `
++  --custom-exe "build-windows\Release\inference_generate.exe" `
++  --llama-bench-exe "build-windows\llama_cpp_bin\inference_llama_cpp_token_ids_bench.exe" `
++  --threads 4 `
++  --short-prompt-repetitions 3 `
++  --long-prompt-repetitions 23 `
++  --decode-steps 32
+ ```
+ 
+-The build enables upstream CPU execution, native ISA selection, CPU weight
+-repacking, llamafile CPU kernels, and OpenMP. CUDA, Vulkan, Metal, SYCL and
+-other GPU backends are disabled. The resulting executables are placed under
+-`build-llama/llama_cpp_bin`.
+-
+-## Same-input performance benchmark
+-
+-Use the same Qwen3.5 GGUF and the exact token-ID file generated by NEW_1:
+-
+-```powershell
+-python tools/benchmark_llama_cpp.py --model "D:\path\to\Qwen3.5-0.8B-Q4_K_M.gguf" --work-dir build-llama-bench --token-ids-file "D:\path\to\matched-token-ids.txt" --threads 4 --generation-tokens 32 --repetitions 5
+-```
+-
+-The script verifies the submodule commit, builds the full upstream runtime,
+-and runs the upstream API over the supplied token IDs. It reports median
+-prefill and decode rates and the full run's environment flags. NEW_1 must be
+-benchmarked with the same token IDs, thread count, prompt length, forward
+-steps and repetition count for a valid comparison.
+-
+-## Important distinction
+-
+-Building and running this backend gives the project the actual upstream
+-llama.cpp CPU runtime. It does not mean NEW_1's native path has already
+-reached that speed. The native runtime and full upstream runtime can now be
+-compared on the same target machine, and the upstream runtime itself is
+-directly usable while NEW_1 is optimized.
++The harness takes the actual prompt token IDs emitted by NEW_1 and replays
++them through the pinned llama.cpp runner. It requires matching model, prompt
++IDs, 4096-token context, four CPU workers, one warmup and five measured runs.
++It separately reports short/long prefill and decode percentages. The gate only
++passes when all four phases are at least 100%; the geometric average cannot
++hide a slower phase. It prints the model SHA-256 and refuses to accept a
++reference binary built from a different llama.cpp commit.
++
++A successful build or passing unit tests are not a performance result. The
++native engine is only at the 100% target when this same-machine benchmark
++prints `PARITY_GATE=PASS`.
+diff --git a/include/inference/cpu/operators_f32.hpp b/include/inference/cpu/operators_f32.hpp
+index eb9e9ba..8f73834 100644
+--- a/include/inference/cpu/operators_f32.hpp
++++ b/include/inference/cpu/operators_f32.hpp
+@@ -1,11 +1,19 @@
+ #pragma once
+ 
++#include <cstddef>
+ #include <span>
+ 
+ namespace inference {
+ void rms_norm_f32(std::span<const float>, std::span<const float>, float, std::span<float>);
++// RMSNorm for feature-major [feature][token] batches.
++void rms_norm_batch_feature_major_f32(
++    std::span<const float>, std::span<const float>, std::size_t, std::size_t,
++    float, std::span<float>);
+ void rms_norm_gated_f32(std::span<const float>, std::span<const float>, std::span<const float>, float, std::span<float>);
+ void l2_normalize_f32(std::span<const float>, float, std::span<float>);
++// L2 normalization for feature-major [feature][token] batches.
++void l2_normalize_batch_feature_major_f32(
++    std::span<const float>, std::size_t, std::size_t, float, std::span<float>);
+ void silu_f32(std::span<const float>, std::span<float>);
+ void sigmoid_f32(std::span<const float>, std::span<float>);
+ void softplus_f32(std::span<const float>, std::span<float>);
+diff --git a/include/inference/cpu/qwen35_attention.hpp b/include/inference/cpu/qwen35_attention.hpp
+index 5b2cb18..af42e9a 100644
+--- a/include/inference/cpu/qwen35_attention.hpp
++++ b/include/inference/cpu/qwen35_attention.hpp
+@@ -82,6 +82,17 @@ void qwen35_attention_weighted_accumulate4_f32(
+     const std::array<std::span<float>, 4>& outputs,
+     std::span<const float> value,
+     const std::array<float, 4>& probabilities);
++// Cache-resident one-token grouped-query decode. Uses persistent scratch spans
++// and reads the native [position, KV head, dimension] cache without repacking.
++void qwen35_attention_decode_grouped_f32(
++    std::span<const float> queries,
++    std::span<const float> keys,
++    std::span<const float> values,
++    std::size_t max_context,
++    std::size_t position,
++    std::span<float> score_scratch,
++    std::span<float> probability_scratch,
++    std::span<float> output);
+ 
+ // Execute one complete Qwen3.5 full-attention + SwiGLU FFN block.
+ // The text-only MRoPE position coordinates are equal, so its configured
+diff --git a/include/inference/cpu/qwen35_scratch.hpp b/include/inference/cpu/qwen35_scratch.hpp
+index e7737ce..ef5c0ac 100644
+--- a/include/inference/cpu/qwen35_scratch.hpp
++++ b/include/inference/cpu/qwen35_scratch.hpp
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <limits>
++#include <stdexcept>
+ #include <vector>
+ 
+ namespace inference {
+@@ -19,6 +21,28 @@ struct Qwen35FeedForwardScratch {
+         activated.resize(feed_forward);
+         down.resize(embedding);
+     }
++
++    // Reuse the same layer-owned storage for prompt prefill. Keeping capacity
++    // across calls avoids repeated allocation and value-initialization of the
++    // large gate/up and down buffers on every recurrent/attention layer.
++    void resize_batch(
++        std::size_t embedding,
++        std::size_t feed_forward,
++        std::size_t batch_size) {
++        if (batch_size == 0U
++            || embedding > std::numeric_limits<std::size_t>::max() / batch_size
++            || feed_forward > std::numeric_limits<std::size_t>::max() / batch_size) {
++            throw std::length_error("Batched feed-forward scratch dimensions overflow size_t.");
++        }
++        const std::size_t embedding_batch = embedding * batch_size;
++        const std::size_t feed_forward_batch = feed_forward * batch_size;
++        if (feed_forward_batch > std::numeric_limits<std::size_t>::max() / 2U) {
++            throw std::length_error("Batched feed-forward gate/up scratch dimensions overflow size_t.");
++        }
++        normalized.resize(embedding_batch);
++        gate_up.resize(feed_forward_batch * 2U);
++        down.resize(embedding_batch);
++    }
+ };
+ 
+ } // namespace inference
+diff --git a/src/cpu/operators_f32.cpp b/src/cpu/operators_f32.cpp
+index 836e839..ad9b55a 100644
+--- a/src/cpu/operators_f32.cpp
++++ b/src/cpu/operators_f32.cpp
+@@ -9,7 +9,12 @@
+ namespace inference {
+ void rms_norm_f32_avx2_fma(
+     std::span<const float>, std::span<const float>, float, std::span<float>);
++void rms_norm_batch_feature_major_f32_avx2_fma(
++    std::span<const float>, std::span<const float>, std::size_t, std::size_t,
++    float, std::span<float>);
+ void l2_normalize_f32_avx2_fma(std::span<const float>, float, std::span<float>);
++void l2_normalize_batch_feature_major_f32_avx2_fma(
++    std::span<const float>, std::size_t, std::size_t, float, std::span<float>);
+ void silu_f32_avx2_fma(std::span<const float>, std::span<float>);
+ void softmax_f32_avx2_fma(std::span<const float>, float, std::span<float>);
+ void sigmoid_f32_avx2_fma(std::span<const float>, std::span<float>);
+@@ -74,6 +79,80 @@ void rms_norm_f32(std::span<const float> input, std::span<const float> weight, f
+     const float scale = static_cast<float>(1.0 / std::sqrt(mean_square + static_cast<double>(epsilon)));
+     for (std::size_t i = 0; i < input.size(); ++i) output[i] = input[i] * scale * weight[i];
+ }
++void rms_norm_batch_feature_major_f32(
++    std::span<const float> input,
++    std::span<const float> weight,
++    std::size_t features,
++    std::size_t batch_size,
++    float epsilon,
++    std::span<float> output) {
++    if (features == 0U || batch_size == 0U
++        || features > std::numeric_limits<std::size_t>::max() / batch_size
++        || input.size() != features * batch_size
++        || weight.size() != features || output.size() != input.size()) {
++        throw std::invalid_argument("Batched RMSNorm dimensions are invalid.");
++    }
++    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
++        throw std::invalid_argument("Batched RMSNorm epsilon must be finite and positive.");
++    }
++#if INFERENCE_HAS_AVX2_KERNEL
++    static const CpuCapabilities capabilities = detect_cpu_capabilities();
++    if (batch_size >= 8U
++        && capabilities.avx2 == FeatureSupport::Supported
++        && capabilities.fma == FeatureSupport::Supported) {
++        rms_norm_batch_feature_major_f32_avx2_fma(
++            input, weight, features, batch_size, epsilon, output);
++        return;
++    }
++#endif
++    std::vector<float> input_column(features), output_column(features);
++    for (std::size_t token = 0; token < batch_size; ++token) {
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            input_column[feature] = input[feature * batch_size + token];
++        }
++        rms_norm_f32(input_column, weight, epsilon, output_column);
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            output[feature * batch_size + token] = output_column[feature];
++        }
++    }
++}
++
++void l2_normalize_batch_feature_major_f32(
++    std::span<const float> input,
++    std::size_t features,
++    std::size_t batch_size,
++    float epsilon,
++    std::span<float> output) {
++    if (features == 0U || batch_size == 0U
++        || features > std::numeric_limits<std::size_t>::max() / batch_size
++        || input.size() != features * batch_size || output.size() != input.size()) {
++        throw std::invalid_argument("Batched L2-normalization dimensions are invalid.");
++    }
++    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
++        throw std::invalid_argument("Batched L2-normalization epsilon must be finite and positive.");
++    }
++#if INFERENCE_HAS_AVX2_KERNEL
++    static const CpuCapabilities capabilities = detect_cpu_capabilities();
++    if (batch_size >= 8U
++        && capabilities.avx2 == FeatureSupport::Supported
++        && capabilities.fma == FeatureSupport::Supported) {
++        l2_normalize_batch_feature_major_f32_avx2_fma(
++            input, features, batch_size, epsilon, output);
++        return;
++    }
++#endif
++    std::vector<float> input_column(features), output_column(features);
++    for (std::size_t token = 0; token < batch_size; ++token) {
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            input_column[feature] = input[feature * batch_size + token];
++        }
++        l2_normalize_f32(input_column, epsilon, output_column);
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            output[feature * batch_size + token] = output_column[feature];
++        }
++    }
++}
++
+ void rms_norm_gated_f32(std::span<const float> input, std::span<const float> weight, std::span<const float> gate, float epsilon, std::span<float> output) {
+     require_equal_sizes(input.size(), gate.size(), "RMSNorm gate");
+     require_equal_sizes(input.size(), output.size(), "RMSNorm gated output");
+diff --git a/src/cpu/operators_f32_avx2_fma.cpp b/src/cpu/operators_f32_avx2_fma.cpp
+index 3c52c3e..803224a 100644
+--- a/src/cpu/operators_f32_avx2_fma.cpp
++++ b/src/cpu/operators_f32_avx2_fma.cpp
+@@ -4,7 +4,9 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <immintrin.h>
++#include <limits>
+ #include <stdexcept>
++#include <vector>
+ 
+ namespace inference {
+ namespace {
+@@ -218,6 +220,124 @@ void rms_norm_f32_avx2_fma(
+     scale_normalized_f32(input, weight, scale, output);
+ }
+ 
++void rms_norm_batch_feature_major_f32_avx2_fma(
++    std::span<const float> input,
++    std::span<const float> weight,
++    std::size_t features,
++    std::size_t batch_size,
++    float epsilon,
++    std::span<float> output) {
++    if (features == 0U || batch_size < 8U
++        || features > std::numeric_limits<std::size_t>::max() / batch_size
++        || input.size() != features * batch_size
++        || weight.size() != features || output.size() != input.size()
++        || !(epsilon > 0.0F) || !std::isfinite(epsilon)) {
++        throw std::invalid_argument("Batched RMSNorm AVX2 dimensions or epsilon are invalid.");
++    }
++
++    // Validate weights before touching output. Input validation is fused into
++    // the reduction pass below, so all failures still occur before writes.
++    for (const float value : weight) {
++        if (!std::isfinite(value)) {
++            throw std::invalid_argument("Batched RMSNorm weight contains a non-finite value.");
++        }
++    }
++
++    constexpr std::size_t lanes = 8U;
++    const __m256 max_finite = _mm256_set1_ps(std::numeric_limits<float>::max());
++    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
++    const __m256 epsilon_vector = _mm256_set1_ps(epsilon);
++    const __m256 feature_count = _mm256_set1_ps(static_cast<float>(features));
++    thread_local std::vector<float> scales;
++    scales.resize(batch_size);
++
++    // One SIMD lane represents one token. The input is already feature-major,
++    // so every load is eight adjacent tokens with no gather or staging copy.
++    std::size_t token = 0U;
++    for (; token + lanes <= batch_size; token += lanes) {
++        __m256 sum0 = _mm256_setzero_ps();
++        __m256 sum1 = _mm256_setzero_ps();
++        __m256 sum2 = _mm256_setzero_ps();
++        __m256 sum3 = _mm256_setzero_ps();
++        std::size_t feature = 0U;
++        for (; feature + 3U < features; feature += 4U) {
++            const __m256 x0 = _mm256_loadu_ps(input.data() + (feature + 0U) * batch_size + token);
++            const __m256 x1 = _mm256_loadu_ps(input.data() + (feature + 1U) * batch_size + token);
++            const __m256 x2 = _mm256_loadu_ps(input.data() + (feature + 2U) * batch_size + token);
++            const __m256 x3 = _mm256_loadu_ps(input.data() + (feature + 3U) * batch_size + token);
++            const auto valid0 = _mm256_cmp_ps(
++                _mm256_andnot_ps(sign_mask, x0), max_finite, _CMP_LE_OQ);
++            const auto valid1 = _mm256_cmp_ps(
++                _mm256_andnot_ps(sign_mask, x1), max_finite, _CMP_LE_OQ);
++            const auto valid2 = _mm256_cmp_ps(
++                _mm256_andnot_ps(sign_mask, x2), max_finite, _CMP_LE_OQ);
++            const auto valid3 = _mm256_cmp_ps(
++                _mm256_andnot_ps(sign_mask, x3), max_finite, _CMP_LE_OQ);
++            if (_mm256_movemask_ps(valid0) != 0xff
++                || _mm256_movemask_ps(valid1) != 0xff
++                || _mm256_movemask_ps(valid2) != 0xff
++                || _mm256_movemask_ps(valid3) != 0xff) {
++                throw std::invalid_argument("Batched RMSNorm input contains a non-finite value.");
++            }
++            sum0 = _mm256_fmadd_ps(x0, x0, sum0);
++            sum1 = _mm256_fmadd_ps(x1, x1, sum1);
++            sum2 = _mm256_fmadd_ps(x2, x2, sum2);
++            sum3 = _mm256_fmadd_ps(x3, x3, sum3);
++        }
++        for (; feature < features; ++feature) {
++            const __m256 x = _mm256_loadu_ps(input.data() + feature * batch_size + token);
++            const auto valid = _mm256_cmp_ps(
++                _mm256_andnot_ps(sign_mask, x), max_finite, _CMP_LE_OQ);
++            if (_mm256_movemask_ps(valid) != 0xff) {
++                throw std::invalid_argument("Batched RMSNorm input contains a non-finite value.");
++            }
++            sum0 = _mm256_fmadd_ps(x, x, sum0);
++        }
++        const __m256 sum = _mm256_add_ps(
++            _mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
++        const __m256 mean_square = _mm256_div_ps(sum, feature_count);
++        const __m256 scale = _mm256_div_ps(
++            _mm256_set1_ps(1.0F), _mm256_sqrt_ps(_mm256_add_ps(mean_square, epsilon_vector)));
++        _mm256_storeu_ps(scales.data() + token, scale);
++    }
++
++    // Validate and reduce the remaining tokens before any output is written.
++    for (; token < batch_size; ++token) {
++        float sum_squares = 0.0F;
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            const float value = input[feature * batch_size + token];
++            if (!std::isfinite(value)) {
++                throw std::invalid_argument("Batched RMSNorm input contains a non-finite value.");
++            }
++            sum_squares = std::fma(value, value, sum_squares);
++        }
++        scales[token] = 1.0F / std::sqrt(
++            sum_squares / static_cast<float>(features) + epsilon);
++    }
++
++    // Scale contiguous token groups in-place-friendly order. Every input
++    // element is read only after all token scales have been computed.
++    token = 0U;
++    for (; token + lanes <= batch_size; token += lanes) {
++        const __m256 scale = _mm256_loadu_ps(scales.data() + token);
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            const __m256 values = _mm256_loadu_ps(
++                input.data() + feature * batch_size + token);
++            const __m256 normalized = _mm256_mul_ps(values, scale);
++            const __m256 weighted = _mm256_mul_ps(
++                normalized, _mm256_set1_ps(weight[feature]));
++            _mm256_storeu_ps(output.data() + feature * batch_size + token, weighted);
++        }
++    }
++    for (; token < batch_size; ++token) {
++        const float scale = scales[token];
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            output[feature * batch_size + token] =
++                (input[feature * batch_size + token] * scale) * weight[feature];
++        }
++    }
++}
++
+ void l2_normalize_f32_avx2_fma(
+     std::span<const float> input,
+     float epsilon,
+@@ -237,6 +357,97 @@ void l2_normalize_f32_avx2_fma(
+     scale_normalized_f32(input, {}, inverse_norm, output);
+ }
+ 
++void l2_normalize_batch_feature_major_f32_avx2_fma(
++    std::span<const float> input,
++    std::size_t features,
++    std::size_t batch_size,
++    float epsilon,
++    std::span<float> output) {
++    if (features == 0U || batch_size < 8U
++        || features > std::numeric_limits<std::size_t>::max() / batch_size
++        || input.size() != features * batch_size || output.size() != input.size()
++        || !(epsilon > 0.0F) || !std::isfinite(epsilon)) {
++        throw std::invalid_argument("Batched L2-normalization AVX2 dimensions or epsilon are invalid.");
++    }
++
++    constexpr std::size_t lanes = 8U;
++    const __m256 max_finite = _mm256_set1_ps(std::numeric_limits<float>::max());
++    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
++    const __m256 epsilon_vector = _mm256_set1_ps(epsilon);
++    thread_local std::vector<float> scales;
++    scales.resize(batch_size);
++
++    // One SIMD lane represents one token. Reduce the feature dimension while
++    // keeping all token lanes contiguous in memory.
++    std::size_t token = 0U;
++    for (; token + lanes <= batch_size; token += lanes) {
++        __m256 sum0 = _mm256_setzero_ps();
++        __m256 sum1 = _mm256_setzero_ps();
++        __m256 sum2 = _mm256_setzero_ps();
++        __m256 sum3 = _mm256_setzero_ps();
++        std::size_t feature = 0U;
++        for (; feature + 3U < features; feature += 4U) {
++            const __m256 x0 = _mm256_loadu_ps(input.data() + (feature + 0U) * batch_size + token);
++            const __m256 x1 = _mm256_loadu_ps(input.data() + (feature + 1U) * batch_size + token);
++            const __m256 x2 = _mm256_loadu_ps(input.data() + (feature + 2U) * batch_size + token);
++            const __m256 x3 = _mm256_loadu_ps(input.data() + (feature + 3U) * batch_size + token);
++            const auto valid0 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, x0), max_finite, _CMP_LE_OQ);
++            const auto valid1 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, x1), max_finite, _CMP_LE_OQ);
++            const auto valid2 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, x2), max_finite, _CMP_LE_OQ);
++            const auto valid3 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, x3), max_finite, _CMP_LE_OQ);
++            if (_mm256_movemask_ps(valid0) != 0xff || _mm256_movemask_ps(valid1) != 0xff
++                || _mm256_movemask_ps(valid2) != 0xff || _mm256_movemask_ps(valid3) != 0xff) {
++                throw std::invalid_argument("Batched L2-normalization input contains a non-finite value.");
++            }
++            sum0 = _mm256_fmadd_ps(x0, x0, sum0);
++            sum1 = _mm256_fmadd_ps(x1, x1, sum1);
++            sum2 = _mm256_fmadd_ps(x2, x2, sum2);
++            sum3 = _mm256_fmadd_ps(x3, x3, sum3);
++        }
++        for (; feature < features; ++feature) {
++            const __m256 x = _mm256_loadu_ps(input.data() + feature * batch_size + token);
++            const auto valid = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, x), max_finite, _CMP_LE_OQ);
++            if (_mm256_movemask_ps(valid) != 0xff) {
++                throw std::invalid_argument("Batched L2-normalization input contains a non-finite value.");
++            }
++            sum0 = _mm256_fmadd_ps(x, x, sum0);
++        }
++        const __m256 sum = _mm256_add_ps(
++            _mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
++        const __m256 inverse_norm = _mm256_div_ps(
++            _mm256_set1_ps(1.0F), _mm256_sqrt_ps(_mm256_add_ps(sum, epsilon_vector)));
++        _mm256_storeu_ps(scales.data() + token, inverse_norm);
++    }
++
++    for (; token < batch_size; ++token) {
++        float sum_squares = 0.0F;
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            const float value = input[feature * batch_size + token];
++            if (!std::isfinite(value)) {
++                throw std::invalid_argument("Batched L2-normalization input contains a non-finite value.");
++            }
++            sum_squares = std::fma(value, value, sum_squares);
++        }
++        scales[token] = 1.0F / std::sqrt(sum_squares + epsilon);
++    }
++
++    token = 0U;
++    for (; token + lanes <= batch_size; token += lanes) {
++        const __m256 scale = _mm256_loadu_ps(scales.data() + token);
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            const __m256 values = _mm256_loadu_ps(input.data() + feature * batch_size + token);
++            _mm256_storeu_ps(output.data() + feature * batch_size + token,
++                _mm256_mul_ps(values, scale));
++        }
++    }
++    for (; token < batch_size; ++token) {
++        const float scale = scales[token];
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            output[feature * batch_size + token] = input[feature * batch_size + token] * scale;
++        }
++    }
++}
++
+ void silu_f32_avx2_fma(
+     std::span<const float> input,
+     std::span<float> output) {
+diff --git a/src/cpu/qwen35_attention.cpp b/src/cpu/qwen35_attention.cpp
+index 9bec78b..bc8f49f 100644
+--- a/src/cpu/qwen35_attention.cpp
++++ b/src/cpu/qwen35_attention.cpp
+@@ -155,7 +155,8 @@ void run_feed_forward_batch(
+     const Qwen35Config& config,
+     std::span<const float> residual,
+     std::size_t batch_size,
+-    std::span<float> output) {
++    std::span<float> output,
++    Qwen35FeedForwardScratch& scratch) {
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     using FfnProfileClock = std::chrono::steady_clock;
+     const auto ffn_total_started = FfnProfileClock::now();
+@@ -177,26 +178,18 @@ void run_feed_forward_batch(
+         return tensor_name(layer_index, base, suffix);
+     };
+     const auto& norm_weight = weights.tensor(name("post_attention_norm", "weight")).values;
+-    std::vector<float> normalized(embedding * batch_size);
+-    std::vector<float> residual_column(embedding), normalized_column(embedding);
+-    for (std::size_t token = 0; token < batch_size; ++token) {
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            residual_column[feature] = residual[feature * batch_size + token];
+-        }
+-        rms_norm_f32(residual_column, norm_weight, 1.0e-6F, normalized_column);
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            normalized[feature * batch_size + token] = normalized_column[feature];
+-        }
+-    }
++    scratch.resize_batch(embedding, ffn, batch_size);
++    auto normalized = std::span<float>(scratch.normalized);
++    rms_norm_batch_feature_major_f32(
++        residual, norm_weight, embedding, batch_size, 1.0e-6F, normalized);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_norm_ms = std::chrono::duration<double, std::milli>(
+         FfnProfileClock::now() - ffn_phase_started).count();
+     ffn_phase_started = FfnProfileClock::now();
+ #endif
+-    std::vector<float> gate_up(2U * ffn * batch_size);
+-    const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
+-    const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
+-    std::vector<float> activated(ffn * batch_size);
++    auto gate_up = std::span<float>(scratch.gate_up);
++    const auto gate = gate_up.first(ffn * batch_size);
++    const auto up = gate_up.subspan(ffn * batch_size, ffn * batch_size);
+     weights.linear_concat(
+         name("ffn_gate", "weight"), name("ffn_up", "weight"),
+         normalized, batch_size, gate_up);
+@@ -205,14 +198,16 @@ void run_feed_forward_batch(
+         FfnProfileClock::now() - ffn_phase_started).count();
+     ffn_phase_started = FfnProfileClock::now();
+ #endif
+-    swiglu_f32(gate, up, activated);
++    // Gate values are consumed before each corresponding output lane is
++    // written, so the gate half can hold the activated tensor in-place.
++    swiglu_f32(gate, up, gate);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
+         FfnProfileClock::now() - ffn_phase_started).count();
+     ffn_phase_started = FfnProfileClock::now();
+ #endif
+-    std::vector<float> down(embedding * batch_size);
+-    weights.linear(name("ffn_down", "weight"), activated, batch_size, down);
++    auto down = std::span<float>(scratch.down);
++    weights.linear(name("ffn_down", "weight"), gate, batch_size, down);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_down_ms = std::chrono::duration<double, std::milli>(
+         FfnProfileClock::now() - ffn_phase_started).count();
+@@ -241,7 +236,8 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
+       values(checked_product(checked_product(context_limit, key_value_heads, "KV cache"),
+                              dimension, "KV cache"), 0.0F),
+       normalized(1024), qkv(5120), queries(2048), gates(2048), attended(2048),
+-      scores(context_limit), probabilities(context_limit), gated(2048),
++      scores(checked_product(4U, context_limit, "attention score scratch")),
++      probabilities(checked_product(4U, context_limit, "attention probability scratch")), gated(2048),
+       projected(1024), after_attention(1024), rope_frequencies(32),
+       rope_cosine(32), rope_sine(32) {
+     if (max_context == 0 || kv_heads == 0 || head_dimension == 0) {
+@@ -369,7 +365,11 @@ bool qwen35_attention_prefill_grouped_avx2(
+         return false;
+     }
+     static const CpuCapabilities caps=detect_cpu_capabilities();
+-    if (batch_size==0U || caps.avx2!=FeatureSupport::Supported
++    // This kernel is designed for prompt batches. It packs the full KV prefix
++    // into temporary tiles on each call, so using it for batch-one decode would
++    // repack the growing cache for every generated token. Keep decode on the
++    // direct cache path until a cache-resident decode kernel is available.
++    if (batch_size < 16U || caps.avx2!=FeatureSupport::Supported
+         || caps.fma!=FeatureSupport::Supported) return false;
+     return qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
+         queries,keys,values,initial_position,batch_size,output);
+@@ -408,6 +408,82 @@ void qwen35_attention_weighted_accumulate4_f32(
+     }
+ }
+ 
++void qwen35_attention_decode_grouped_f32(
++    std::span<const float> queries,
++    std::span<const float> keys,
++    std::span<const float> values,
++    std::size_t max_context,
++    std::size_t position,
++    std::span<float> score_scratch,
++    std::span<float> probability_scratch,
++    std::span<float> output) {
++    constexpr std::size_t query_heads = 8U;
++    constexpr std::size_t kv_heads = 2U;
++    constexpr std::size_t heads_per_kv = query_heads / kv_heads;
++    constexpr std::size_t head_dimension = 256U;
++    constexpr std::size_t embedding = query_heads * head_dimension;
++    constexpr std::size_t kv_stride = kv_heads * head_dimension;
++
++    if (max_context == 0U || position >= max_context
++        || queries.size() != embedding
++        || max_context > std::numeric_limits<std::size_t>::max() / kv_stride
++        || keys.size() != max_context * kv_stride
++        || values.size() != keys.size()
++        || score_scratch.size() < heads_per_kv * max_context
++        || probability_scratch.size() < heads_per_kv * max_context
++        || output.size() != embedding) {
++        throw std::invalid_argument("Grouped attention decode dimensions are invalid.");
++    }
++
++    std::fill(output.begin(), output.end(), 0.0F);
++    const std::size_t used_positions = position + 1U;
++    const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
++
++    for (std::size_t kv_head = 0; kv_head < kv_heads; ++kv_head) {
++        std::array<std::span<const float>, heads_per_kv> query_group;
++        std::array<std::span<float>, heads_per_kv> output_group;
++        std::array<std::span<float>, heads_per_kv> scores_group;
++        std::array<std::span<float>, heads_per_kv> probabilities_group;
++        for (std::size_t local_head = 0; local_head < heads_per_kv; ++local_head) {
++            const std::size_t head = kv_head * heads_per_kv + local_head;
++            query_group[local_head] = queries.subspan(head * head_dimension, head_dimension);
++            output_group[local_head] = output.subspan(head * head_dimension, head_dimension);
++            scores_group[local_head] = score_scratch.subspan(
++                local_head * max_context, used_positions);
++            probabilities_group[local_head] = probability_scratch.subspan(
++                local_head * max_context, used_positions);
++        }
++
++        // Read the native token-major KV cache directly. Each key vector is
++        // shared across its four query heads; no per-token cache repacking,
++        // temporary KV panel allocation, or graph/thread-pool dispatch occurs.
++        for (std::size_t token = 0; token < used_positions; ++token) {
++            const std::size_t offset = token * kv_stride + kv_head * head_dimension;
++            const auto key = keys.subspan(offset, head_dimension);
++            std::array<float, heads_per_kv> scores{};
++            qwen35_attention_dot4_f32(query_group, key, scores);
++            for (std::size_t local_head = 0; local_head < heads_per_kv; ++local_head) {
++                scores_group[local_head][token] = scores[local_head] * score_scale;
++            }
++        }
++
++        for (std::size_t local_head = 0; local_head < heads_per_kv; ++local_head) {
++            softmax_f32(scores_group[local_head], probabilities_group[local_head]);
++        }
++
++        for (std::size_t token = 0; token < used_positions; ++token) {
++            const std::size_t offset = token * kv_stride + kv_head * head_dimension;
++            const auto value = values.subspan(offset, head_dimension);
++            std::array<float, heads_per_kv> probabilities{};
++            for (std::size_t local_head = 0; local_head < heads_per_kv; ++local_head) {
++                probabilities[local_head] = probabilities_group[local_head][token];
++            }
++            qwen35_attention_weighted_accumulate4_f32(
++                output_group, value, probabilities);
++        }
++    }
++}
++
+ void qwen35_full_attention_block_step_f32(
+     Qwen35WeightStore& weights,
+     const Qwen35Config& config,
+@@ -501,37 +577,9 @@ void qwen35_full_attention_block_step_f32(
+     std::copy(values.begin(), values.end(), state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
+ 
+     auto& attended = state.attended;
+-    std::fill(attended.begin(), attended.end(), 0.0F);
+-    // The tiled GQA kernel handles batch_size=1 as well: it shares each
+-    // KV-head tile across four query heads instead of rereading K/V eight times.
+-    const bool tiled_decode_done = qwen35_attention_prefill_grouped_avx2(
+-        queries, state.keys, state.values,
+-        state.max_context, position, 1U, attended);
+-    if (!tiled_decode_done) {
+-        auto scores = std::span<float>(state.scores).first(position + 1U);
+-        auto probabilities = std::span<float>(state.probabilities).first(position + 1U);
+-        const float score_scale = 1.0F / std::sqrt(static_cast<float>(head_dimension));
+-        constexpr std::size_t queries_per_kv_head = query_heads / kv_heads;
+-
+-        for (std::size_t head = 0; head < query_heads; ++head) {
+-            const auto kv_head = head / queries_per_kv_head;
+-            const auto query = std::span<const float>(queries).subspan(head * head_dimension, head_dimension);
+-            for (std::size_t token = 0; token <= position; ++token) {
+-                const auto offset = (token * kv_heads + kv_head) * head_dimension;
+-                const auto key = std::span<const float>(state.keys).subspan(offset, head_dimension);
+-                const float score = qwen35_attention_dot_f32(query, key);
+-                scores[token] = score * score_scale;
+-            }
+-            softmax_f32(scores, probabilities);
+-            auto output_head = std::span<float>(attended).subspan(head * head_dimension, head_dimension);
+-            for (std::size_t token = 0; token <= position; ++token) {
+-                const auto offset = (token * kv_heads + kv_head) * head_dimension;
+-                const auto value = std::span<const float>(state.values).subspan(offset, head_dimension);
+-                qwen35_attention_weighted_accumulate_f32(
+-                    output_head, value, probabilities[token]);
+-            }
+-        }
+-    }
++    qwen35_attention_decode_grouped_f32(
++        queries, state.keys, state.values, state.max_context, position,
++        state.scores, state.probabilities, attended);
+ 
+     auto& gated = state.gated;
+     sigmoid_f32(gates, gated);
+@@ -608,16 +656,8 @@ void qwen35_full_attention_block_prefill_f32(
+     };
+     const auto& norm_weight = weights.tensor(name("attn_norm", "weight")).values;
+     std::vector<float> normalized(embedding * batch_size);
+-    std::vector<float> hidden_column(embedding), normalized_column(embedding);
+-    for (std::size_t token = 0; token < batch_size; ++token) {
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            hidden_column[feature] = hidden[feature * batch_size + token];
+-        }
+-        rms_norm_f32(hidden_column, norm_weight, 1.0e-6F, normalized_column);
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            normalized[feature * batch_size + token] = normalized_column[feature];
+-        }
+-    }
++    rms_norm_batch_feature_major_f32(
++        hidden, norm_weight, embedding, batch_size, 1.0e-6F, normalized);
+ 
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     profile_norm_ms = std::chrono::duration<double, std::milli>(
+@@ -811,7 +851,9 @@ void qwen35_full_attention_block_prefill_f32(
+     for (std::size_t i = 0; i < after_attention.size(); ++i) {
+         after_attention[i] = hidden[i] + projected[i];
+     }
+-    run_feed_forward_batch(weights, layer_index, config, after_attention, batch_size, output);
++    run_feed_forward_batch(
++        weights, layer_index, config, after_attention, batch_size, output,
++        state.feed_forward);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
+         ProfileClock::now() - profile_phase_started).count();
+diff --git a/src/cpu/qwen35_layer.cpp b/src/cpu/qwen35_layer.cpp
+index 0e7fb0a..bdef83a 100644
+--- a/src/cpu/qwen35_layer.cpp
++++ b/src/cpu/qwen35_layer.cpp
+@@ -89,7 +89,8 @@ void run_feed_forward_batch(
+     const Qwen35Config& config,
+     std::span<const float> residual,
+     std::size_t batch_size,
+-    std::span<float> output) {
++    std::span<float> output,
++    Qwen35FeedForwardScratch& scratch) {
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     using FfnProfileClock = std::chrono::steady_clock;
+     const auto ffn_total_started = FfnProfileClock::now();
+@@ -114,26 +115,19 @@ void run_feed_forward_batch(
+     const auto down_name = tensor_name(layer_index, "ffn_down", "weight");
+     const auto& norm_weight = weights.tensor(norm_name).values;
+ 
+-    std::vector<float> normalized(embedding * batch_size);
+-    std::vector<float> residual_column(embedding), normalized_column(embedding);
+-    for (std::size_t token = 0; token < batch_size; ++token) {
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            residual_column[feature] = residual[feature * batch_size + token];
+-        }
+-        rms_norm_f32(residual_column, norm_weight, 1.0e-6F, normalized_column);
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            normalized[feature * batch_size + token] = normalized_column[feature];
+-        }
+-    }
++    scratch.resize_batch(embedding, ffn, batch_size);
++    auto normalized = std::span<float>(scratch.normalized);
++    rms_norm_batch_feature_major_f32(
++        residual, norm_weight, embedding, batch_size, 1.0e-6F, normalized);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_norm_ms = std::chrono::duration<double, std::milli>(
+         FfnProfileClock::now() - ffn_phase_started).count();
+     ffn_phase_started = FfnProfileClock::now();
+ #endif
+ 
+-    std::vector<float> gate_up(2U * ffn * batch_size);
+-    const auto gate = std::span<float>(gate_up).first(ffn * batch_size);
+-    const auto up = std::span<float>(gate_up).subspan(ffn * batch_size, ffn * batch_size);
++    auto gate_up = std::span<float>(scratch.gate_up);
++    const auto gate = gate_up.first(ffn * batch_size);
++    const auto up = gate_up.subspan(ffn * batch_size, ffn * batch_size);
+     weights.linear_concat(gate_name, up_name, normalized, batch_size, gate_up);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_gate_up_ms = std::chrono::duration<double, std::milli>(
+@@ -148,7 +142,7 @@ void run_feed_forward_batch(
+     ffn_phase_started = FfnProfileClock::now();
+ #endif
+ 
+-    std::vector<float> down(embedding * batch_size);
++    auto down = std::span<float>(scratch.down);
+     weights.linear(down_name, gate, batch_size, down);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     ffn_down_ms = std::chrono::duration<double, std::milli>(
+@@ -388,16 +382,8 @@ void qwen35_recurrent_block_prefill_f32(
+     };
+     const auto& attention_norm = weights.tensor(name("attn_norm", "weight")).values;
+     std::vector<float> normalized(embedding * batch_size);
+-    std::vector<float> hidden_column(embedding), normalized_column(embedding);
+-    for (std::size_t token = 0; token < batch_size; ++token) {
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            hidden_column[feature] = hidden[feature * batch_size + token];
+-        }
+-        rms_norm_f32(hidden_column, attention_norm, 1.0e-6F, normalized_column);
+-        for (std::size_t feature = 0; feature < embedding; ++feature) {
+-            normalized[feature * batch_size + token] = normalized_column[feature];
+-        }
+-    }
++    rms_norm_batch_feature_major_f32(
++        hidden, attention_norm, embedding, batch_size, 1.0e-6F, normalized);
+ 
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     profile_norm_ms = std::chrono::duration<double, std::milli>(
+@@ -463,27 +449,29 @@ void qwen35_recurrent_block_prefill_f32(
+     qwen35_ssm_conv_prefill_silu_f32(
+         qkv_all, convolution, batch_size, state.convolution, qkv_all);
+ 
++    // Q and K are feature-major matrices. Normalize each complete head batch
++    // with eight token lanes instead of gathering/scattering 16 x batch tiny
++    // vectors through the thread pool.
++    for (std::size_t head = 0; head < heads; ++head) {
++        const std::size_t offset = head * head_dimension * batch_size;
++        const auto q_head_batch = std::span<const float>(q_all).subspan(
++            offset, head_dimension * batch_size);
++        const auto k_head_batch = std::span<const float>(k_all).subspan(
++            offset, head_dimension * batch_size);
++        l2_normalize_batch_feature_major_f32(
++            q_head_batch, head_dimension, batch_size, 1.0e-6F,
++            q_all.subspan(offset, head_dimension * batch_size));
++        l2_normalize_batch_feature_major_f32(
++            k_head_batch, head_dimension, batch_size, 1.0e-6F,
++            k_all.subspan(offset, head_dimension * batch_size));
++    }
++
+     auto& pool = CpuThreadPool::instance();
+     pool.parallel_for(heads * batch_size, 64U,
+         [&](std::size_t task_begin, std::size_t task_end) {
+-            std::array<float, head_dimension> q_scratch{};
+-            std::array<float, head_dimension> k_scratch{};
+             for (std::size_t task = task_begin; task < task_end; ++task) {
+                 const std::size_t token = task / heads;
+                 const std::size_t head = task % heads;
+-                const std::size_t offset = head * head_dimension;
+-                for (std::size_t i = 0; i < head_dimension; ++i) {
+-                    const std::size_t feature = offset + i;
+-                    q_scratch[i] = q_all[feature * batch_size + token];
+-                    k_scratch[i] = k_all[feature * batch_size + token];
+-                }
+-                l2_normalize_f32(q_scratch, 1.0e-6F, q_scratch);
+-                l2_normalize_f32(k_scratch, 1.0e-6F, k_scratch);
+-                for (std::size_t i = 0; i < head_dimension; ++i) {
+-                    const std::size_t feature = offset + i;
+-                    q_all[feature * batch_size + token] = q_scratch[i];
+-                    k_all[feature * batch_size + token] = k_scratch[i];
+-                }
+                 const std::size_t beta_index = head * batch_size + token;
+                 beta_all[beta_index] = 1.0F / (
+                     1.0F + std::exp(-beta_alpha_all[head * batch_size + token]));
+@@ -507,30 +495,21 @@ void qwen35_recurrent_block_prefill_f32(
+     profile_phase_started = ProfileClock::now();
+ #endif
+ 
+-    // Each token/head post-GDN norm and gate is independent; reuse the pool.
+-    pool.parallel_for(heads * batch_size, 64U,
+-        [&](std::size_t task_begin, std::size_t task_end) {
+-            std::array<float, head_dimension> recurrent_head{};
+-            std::array<float, head_dimension> z_head{};
+-            std::array<float, head_dimension> normalized_head{};
+-            std::array<float, head_dimension> gated_head{};
+-            for (std::size_t task = task_begin; task < task_end; ++task) {
+-                const std::size_t token = task / heads;
+-                const std::size_t head = task % heads;
+-                const std::size_t offset = head * head_dimension;
+-                for (std::size_t i = 0; i < head_dimension; ++i) {
+-                    const std::size_t feature = offset + i;
+-                    recurrent_head[i] = recurrent_output_all[feature * batch_size + token];
+-                    z_head[i] = z_all[feature * batch_size + token];
+-                }
+-                rms_norm_f32(recurrent_head, recurrent_norm, 1.0e-6F, normalized_head);
+-                silu_f32(z_head, gated_head);
+-                for (std::size_t i = 0; i < head_dimension; ++i) {
+-                    gated_all[(offset + i) * batch_size + token] =
+-                        normalized_head[i] * gated_head[i];
+-                }
+-            }
+-        });
++    // Each head is independent across the complete prompt. Normalize its
++    // feature-major token matrix in one AVX2 batch, then apply all SiLU gates
++    // as a contiguous pass instead of gathering 16K tiny token/head vectors.
++    for (std::size_t head = 0; head < heads; ++head) {
++        const std::size_t offset = head * head_dimension * batch_size;
++        rms_norm_batch_feature_major_f32(
++            std::span<const float>(recurrent_output_all).subspan(
++                offset, head_dimension * batch_size),
++            recurrent_norm, head_dimension, batch_size, 1.0e-6F,
++            std::span<float>(gated_all).subspan(offset, head_dimension * batch_size));
++    }
++    silu_f32(z_all, z_all);
++    for (std::size_t i = 0; i < gated_all.size(); ++i) {
++        gated_all[i] *= z_all[i];
++    }
+ 
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     profile_post_gdn_ms = std::chrono::duration<double, std::milli>(
+@@ -549,7 +528,8 @@ void qwen35_recurrent_block_prefill_f32(
+         after_attention[i] = hidden[i] + projected[i];
+     }
+     run_feed_forward_batch(
+-        weights, layer_index, config, after_attention, batch_size, output);
++        weights, layer_index, config, after_attention, batch_size, output,
++        state.feed_forward);
+ #if INFERENCE_ENABLE_WEIGHT_PROFILING
+     const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
+         ProfileClock::now() - profile_phase_started).count();
+diff --git a/src/cpu/qwen35_recurrent_avx2.cpp b/src/cpu/qwen35_recurrent_avx2.cpp
+index 31eea62..ec2e67b 100644
+--- a/src/cpu/qwen35_recurrent_avx2.cpp
++++ b/src/cpu/qwen35_recurrent_avx2.cpp
+@@ -3,6 +3,7 @@
+ #include "inference/cpu/cpu_thread_pool.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+@@ -107,6 +108,65 @@ float dot_product_avx2(
+     return result;
+ }
+ 
++template <std::size_t RowCount>
++void update_value_rows_avx2(
++    float* state,
++    const float* q,
++    const float* k,
++    const float* v,
++    float decay_scalar,
++    float beta_scalar,
++    float* output,
++    std::size_t key_dimension,
++    float output_scale) noexcept {
++    const __m256 decay = _mm256_set1_ps(decay_scalar);
++    __m256 state_dot_k_vectors[RowCount];
++    for (std::size_t row = 0; row < RowCount; ++row) {
++        state_dot_k_vectors[row] = _mm256_setzero_ps();
++    }
++
++    std::size_t column = 0;
++    for (; column + 8U <= key_dimension; column += 8U) {
++        const __m256 k_values = _mm256_loadu_ps(k + column);
++        for (std::size_t row = 0; row < RowCount; ++row) {
++            const __m256 decayed = _mm256_mul_ps(
++                _mm256_loadu_ps(state + row * key_dimension + column), decay);
++            state_dot_k_vectors[row] = _mm256_fmadd_ps(
++                decayed, k_values, state_dot_k_vectors[row]);
++        }
++    }
++
++    float deltas[RowCount];
++    for (std::size_t row = 0; row < RowCount; ++row) {
++        const float predicted = horizontal_sum(state_dot_k_vectors[row]);
++        deltas[row] = (v[row] - predicted) * beta_scalar;
++    }
++
++    __m256 state_dot_q_vectors[RowCount];
++    for (std::size_t row = 0; row < RowCount; ++row) {
++        state_dot_q_vectors[row] = _mm256_setzero_ps();
++    }
++    column = 0;
++    for (; column + 8U <= key_dimension; column += 8U) {
++        const __m256 k_values = _mm256_loadu_ps(k + column);
++        const __m256 q_values = _mm256_loadu_ps(q + column);
++        for (std::size_t row = 0; row < RowCount; ++row) {
++            const __m256 old_state =
++                _mm256_loadu_ps(state + row * key_dimension + column);
++            const __m256 updated = _mm256_fmadd_ps(
++                _mm256_set1_ps(deltas[row]), k_values,
++                _mm256_mul_ps(old_state, decay));
++            _mm256_storeu_ps(state + row * key_dimension + column, updated);
++            state_dot_q_vectors[row] = _mm256_fmadd_ps(
++                updated, q_values, state_dot_q_vectors[row]);
++        }
++    }
++
++    for (std::size_t row = 0; row < RowCount; ++row) {
++        output[row] = horizontal_sum(state_dot_q_vectors[row]) * output_scale;
++    }
++}
++
+ float update_state_column_and_dot(
+     float* state_column,
+     const float* key,
+@@ -244,63 +304,30 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
+     const std::size_t heads = state.heads;
+     const std::size_t dimension = state.dimension;
+     const std::size_t matrix_size = dimension * dimension;
++    constexpr std::size_t rows_per_tile = 4U;
++    const std::size_t tiles_per_head = dimension / rows_per_tile;
+     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
+     const auto& decays = state.decay_scratch;
+ 
+-    // Each head owns a disjoint recurrent-state matrix. Worker-local scratch
+-    // lets independent heads update concurrently without races on the
+-    // state object's single-head temporary vectors.
+     auto& pool = CpuThreadPool::instance();
+-    const std::size_t available_threads = pool.concurrency();
+-    const std::size_t operations = heads * dimension * dimension;
+-    const auto run_heads = [&](std::size_t begin, std::size_t end) {
+-        thread_local std::vector<float> scaled_key;
+-        thread_local std::vector<float> delta;
+-        if (scaled_key.size() != dimension) scaled_key.resize(dimension);
+-        if (delta.size() != dimension) delta.resize(dimension);
+-
+-        for (std::size_t head = begin; head < end; ++head) {
+-            float* matrix = state.values.data() + head * matrix_size;
+-            const float* q_head = q.data() + head * dimension;
+-            const float* k_head = k.data() + head * dimension;
+-            const float* v_head = v.data() + head * dimension;
+-            float* out_head = output.data() + head * dimension;
+-            const float decay = decays[head];
+-
+-            const __m256 decay_factor = _mm256_set1_ps(decay);
+-            std::size_t scaled_index = 0;
+-            for (; scaled_index + 7U < dimension; scaled_index += 8U) {
+-                const __m256 key_values = _mm256_loadu_ps(k_head + scaled_index);
+-                _mm256_storeu_ps(
+-                    scaled_key.data() + scaled_index,
+-                    _mm256_mul_ps(key_values, decay_factor));
+-            }
+-            for (; scaled_index < dimension; ++scaled_index) {
+-                scaled_key[scaled_index] = k_head[scaled_index] * decay;
+-            }
+-
+-            for (std::size_t column = 0; column < dimension; ++column) {
+-                const float* state_column = matrix + column * dimension;
+-                const float predicted = dot_product_avx2(
+-                    state_column, scaled_key.data(), dimension);
+-                delta[column] = (v_head[column] - predicted) * beta[head];
+-            }
+-
+-            for (std::size_t column = 0; column < dimension; ++column) {
+-                float* state_column = matrix + column * dimension;
+-                out_head[column] = update_state_column_and_dot(
+-                    state_column, k_head, q_head, dimension, decay, delta[column])
+-                    * output_scale;
++    pool.parallel_for(heads, 1U,
++        [&](std::size_t begin, std::size_t end) {
++            for (std::size_t head = begin; head < end; ++head) {
++                const float* q_head = q.data() + head * dimension;
++                const float* k_head = k.data() + head * dimension;
++                const float* v_head = v.data() + head * dimension;
++                float* output_head = output.data() + head * dimension;
++                float* matrix = state.values.data() + head * matrix_size;
++                for (std::size_t tile = 0; tile < tiles_per_head; ++tile) {
++                    const std::size_t value_start = tile * rows_per_tile;
++                    update_value_rows_avx2<rows_per_tile>(
++                        matrix + value_start * dimension,
++                        q_head, k_head, v_head + value_start,
++                        decays[head], beta[head], output_head + value_start,
++                        dimension, output_scale);
++                }
+             }
+-        }
+-    };
+-
+-    if (available_threads > 1U && heads >= available_threads * 2U
+-        && operations >= 200'000U) {
+-        pool.parallel_for(heads, 1U, run_heads);
+-    } else {
+-        run_heads(0U, heads);
+-    }
++        });
+ }
+ 
+ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
+@@ -312,6 +339,171 @@ void qwen35_gated_delta_prefill_f32_avx2_unchecked(
+     std::size_t batch_size,
+     Qwen35GatedDeltaState& state,
+     std::span<float> output) {
++    // 32 independent value rows per task. This path runs before the existing
++    // 8-row path for long prompt batches with dimensions divisible by 32.
++    constexpr std::size_t kValueRows32 = 32U;
++    if (batch_size >= kValueRows32 && state.dimension >= kValueRows32
++        && state.dimension % kValueRows32 == 0U) {
++        const std::size_t heads = state.heads;
++        const std::size_t dimension = state.dimension;
++        const std::size_t matrix_size = dimension * dimension;
++        const std::size_t tiles_per_head = dimension / kValueRows32;
++        const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
++
++        struct TileScratch32 {
++            std::vector<float> q;
++            std::vector<float> k;
++            std::vector<float> state;
++            void resize(std::size_t d) {
++                q.resize(d);
++                k.resize(d);
++                state.resize(d * kValueRows32);
++            }
++        };
++
++        auto& pool = CpuThreadPool::instance();
++        pool.parallel_for(heads * tiles_per_head, 1U,
++            [&](std::size_t begin, std::size_t end) {
++                thread_local TileScratch32 scratch;
++                scratch.resize(dimension);
++                auto& q_head = scratch.q;
++                auto& k_head = scratch.k;
++                auto& state_tile = scratch.state;
++                alignas(32) std::array<float, kValueRows32> v_tile{};
++                alignas(32) std::array<float, kValueRows32> v_delta{};
++                alignas(32) std::array<float, kValueRows32> output_tile{};
++
++                for (std::size_t task = begin; task < end; ++task) {
++                    const std::size_t head = task / tiles_per_head;
++                    const std::size_t tile = task % tiles_per_head;
++                    const std::size_t value_start = tile * kValueRows32;
++                    float* matrix = state.values.data() + head * matrix_size;
++
++                    for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
++                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
++                            state_tile[key_row * kValueRows32 + lane] =
++                                matrix[(value_start + lane) * dimension + key_row];
++                        }
++                    }
++
++                    for (std::size_t token = 0; token < batch_size; ++token) {
++                        for (std::size_t feature = 0; feature < dimension; ++feature) {
++                            const std::size_t source =
++                                (head * dimension + feature) * batch_size + token;
++                            q_head[feature] = q[source];
++                            k_head[feature] = k[source];
++                        }
++                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
++                            const std::size_t feature = value_start + lane;
++                            v_tile[lane] =
++                                v[(head * dimension + feature) * batch_size + token];
++                        }
++
++                        const float decay = decays[head * batch_size + token];
++                        const float beta_value = beta[head * batch_size + token];
++                        const float kq_sum =
++                            dot_product_avx2(k_head.data(), q_head.data(), dimension);
++                        const __m256 decay_vec = _mm256_set1_ps(decay);
++                        const __m256 beta_vec = _mm256_set1_ps(beta_value);
++                        const __m256 decay_scale_vec = _mm256_set1_ps(decay * output_scale);
++                        const __m256 kq_scale_vec = _mm256_set1_ps(kq_sum * output_scale);
++
++                        __m256 pred0 = _mm256_setzero_ps();
++                        __m256 pred1 = _mm256_setzero_ps();
++                        __m256 pred2 = _mm256_setzero_ps();
++                        __m256 pred3 = _mm256_setzero_ps();
++                        __m256 out0 = _mm256_setzero_ps();
++                        __m256 out1 = _mm256_setzero_ps();
++                        __m256 out2 = _mm256_setzero_ps();
++                        __m256 out3 = _mm256_setzero_ps();
++
++                        for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
++                            const float* state_row =
++                                state_tile.data() + key_row * kValueRows32;
++                            const __m256 state0 = _mm256_loadu_ps(state_row);
++                            const __m256 state1 = _mm256_loadu_ps(state_row + 8U);
++                            const __m256 state2 = _mm256_loadu_ps(state_row + 16U);
++                            const __m256 state3 = _mm256_loadu_ps(state_row + 24U);
++                            const __m256 key_vec = _mm256_set1_ps(k_head[key_row]);
++                            const __m256 query_vec = _mm256_set1_ps(q_head[key_row]);
++                            pred0 = _mm256_fmadd_ps(state0, key_vec, pred0);
++                            pred1 = _mm256_fmadd_ps(state1, key_vec, pred1);
++                            pred2 = _mm256_fmadd_ps(state2, key_vec, pred2);
++                            pred3 = _mm256_fmadd_ps(state3, key_vec, pred3);
++                            out0 = _mm256_fmadd_ps(state0, query_vec, out0);
++                            out1 = _mm256_fmadd_ps(state1, query_vec, out1);
++                            out2 = _mm256_fmadd_ps(state2, query_vec, out2);
++                            out3 = _mm256_fmadd_ps(state3, query_vec, out3);
++                        }
++
++                        const __m256 delta0 = _mm256_mul_ps(
++                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data()),
++                                          _mm256_mul_ps(pred0, decay_vec)), beta_vec);
++                        const __m256 delta1 = _mm256_mul_ps(
++                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 8U),
++                                          _mm256_mul_ps(pred1, decay_vec)), beta_vec);
++                        const __m256 delta2 = _mm256_mul_ps(
++                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 16U),
++                                          _mm256_mul_ps(pred2, decay_vec)), beta_vec);
++                        const __m256 delta3 = _mm256_mul_ps(
++                            _mm256_sub_ps(_mm256_loadu_ps(v_tile.data() + 24U),
++                                          _mm256_mul_ps(pred3, decay_vec)), beta_vec);
++                        _mm256_storeu_ps(v_delta.data(), delta0);
++                        _mm256_storeu_ps(v_delta.data() + 8U, delta1);
++                        _mm256_storeu_ps(v_delta.data() + 16U, delta2);
++                        _mm256_storeu_ps(v_delta.data() + 24U, delta3);
++
++                        const __m256 result0 = _mm256_add_ps(
++                            _mm256_mul_ps(out0, decay_scale_vec),
++                            _mm256_mul_ps(delta0, kq_scale_vec));
++                        const __m256 result1 = _mm256_add_ps(
++                            _mm256_mul_ps(out1, decay_scale_vec),
++                            _mm256_mul_ps(delta1, kq_scale_vec));
++                        const __m256 result2 = _mm256_add_ps(
++                            _mm256_mul_ps(out2, decay_scale_vec),
++                            _mm256_mul_ps(delta2, kq_scale_vec));
++                        const __m256 result3 = _mm256_add_ps(
++                            _mm256_mul_ps(out3, decay_scale_vec),
++                            _mm256_mul_ps(delta3, kq_scale_vec));
++                        _mm256_storeu_ps(output_tile.data(), result0);
++                        _mm256_storeu_ps(output_tile.data() + 8U, result1);
++                        _mm256_storeu_ps(output_tile.data() + 16U, result2);
++                        _mm256_storeu_ps(output_tile.data() + 24U, result3);
++                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
++                            output[(head * dimension + value_start + lane) * batch_size + token] =
++                                output_tile[lane];
++                        }
++
++                        for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
++                            float* state_row =
++                                state_tile.data() + key_row * kValueRows32;
++                            const __m256 key_vec = _mm256_set1_ps(k_head[key_row]);
++                            _mm256_storeu_ps(state_row, _mm256_fmadd_ps(
++                                _mm256_loadu_ps(v_delta.data()), key_vec,
++                                _mm256_mul_ps(_mm256_loadu_ps(state_row), decay_vec)));
++                            _mm256_storeu_ps(state_row + 8U, _mm256_fmadd_ps(
++                                _mm256_loadu_ps(v_delta.data() + 8U), key_vec,
++                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 8U), decay_vec)));
++                            _mm256_storeu_ps(state_row + 16U, _mm256_fmadd_ps(
++                                _mm256_loadu_ps(v_delta.data() + 16U), key_vec,
++                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 16U), decay_vec)));
++                            _mm256_storeu_ps(state_row + 24U, _mm256_fmadd_ps(
++                                _mm256_loadu_ps(v_delta.data() + 24U), key_vec,
++                                _mm256_mul_ps(_mm256_loadu_ps(state_row + 24U), decay_vec)));
++                        }
++                    }
++
++                    for (std::size_t key_row = 0; key_row < dimension; ++key_row) {
++                        for (std::size_t lane = 0; lane < kValueRows32; ++lane) {
++                            matrix[(value_start + lane) * dimension + key_row] =
++                                state_tile[key_row * kValueRows32 + lane];
++                        }
++                    }
++                }
++            });
++        return;
++    }
++
+     // Eight output/value rows share the key and query vectors. NEW_1's
+     // state is [value-row][key-column], so transpose each 8x8 tile into
+     // [key-row][8 value-row] SIMD layout and restore it after the prompt.
+diff --git a/tests/test_operators_f32.cpp b/tests/test_operators_f32.cpp
+index 2cf564e..29892b8 100644
+--- a/tests/test_operators_f32.cpp
++++ b/tests/test_operators_f32.cpp
+@@ -7,6 +7,7 @@
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
++#include <vector>
+ namespace {
+ void require(bool c,const std::string&m){if(!c)throw std::runtime_error(m);}
+ void near(float a,float e,float t,const std::string&m){if(std::abs(a-e)>t)throw std::runtime_error(m);}
+@@ -113,6 +114,148 @@ void test_simd_normalization_accuracy_and_tails() {
+     }
+ }
+ 
++
++void test_batched_rms_norm_feature_major_matches_token_reference() {
++    const std::array<std::size_t, 2> feature_counts{128U, 131U};
++    const std::array<std::size_t, 7> batch_sizes{1U, 7U, 8U, 9U, 31U, 33U, 1036U};
++
++    for (const std::size_t features : feature_counts) {
++        std::vector<float> weight(features), input, output, expected;
++        for (std::size_t feature = 0; feature < features; ++feature) {
++            weight[feature] = 0.35F + static_cast<float>((feature * 17U) % 67U) * 0.013F;
++        }
++
++        for (const std::size_t batch_size : batch_sizes) {
++            input.resize(features * batch_size);
++            output.assign(input.size(), 0.0F);
++            expected.assign(input.size(), 0.0F);
++            for (std::size_t feature = 0; feature < features; ++feature) {
++                for (std::size_t token = 0; token < batch_size; ++token) {
++                    const int centered = static_cast<int>((feature * 23U + token * 11U) % 97U) - 48;
++                    input[feature * batch_size + token] = static_cast<float>(centered) * 0.009F;
++                }
++            }
++
++            std::vector<float> token_input(features), token_output(features);
++            for (std::size_t token = 0; token < batch_size; ++token) {
++                for (std::size_t feature = 0; feature < features; ++feature) {
++                    token_input[feature] = input[feature * batch_size + token];
++                }
++                inference::rms_norm_f32(token_input, weight, 1.0e-6F, token_output);
++                for (std::size_t feature = 0; feature < features; ++feature) {
++                    expected[feature * batch_size + token] = token_output[feature];
++                }
++            }
++
++            inference::rms_norm_batch_feature_major_f32(
++                input, weight, features, batch_size, 1.0e-6F, output);
++            for (std::size_t i = 0; i < output.size(); ++i) {
++                near(output[i], expected[i], 2.0e-5F,
++                     "feature-major batched RMSNorm matches independent token RMSNorm");
++            }
++
++            auto in_place = input;
++            inference::rms_norm_batch_feature_major_f32(
++                in_place, weight, features, batch_size, 1.0e-6F, in_place);
++            for (std::size_t i = 0; i < in_place.size(); ++i) {
++                near(in_place[i], expected[i], 2.0e-5F,
++                     "feature-major batched RMSNorm supports in-place operation");
++            }
++        }
++    }
++}
++
++void test_batched_rms_norm_validation_preserves_output() {
++    constexpr std::size_t features = 8U;
++    constexpr std::size_t batch_size = 8U;
++    std::vector<float> input(features * batch_size, 1.0F);
++    std::vector<float> weight(features, 1.0F);
++    std::vector<float> output(features * batch_size, 17.0F);
++
++    input[3U * batch_size + 4U] = std::numeric_limits<float>::quiet_NaN();
++    bool failed = false;
++    try {
++        inference::rms_norm_batch_feature_major_f32(
++            input, weight, features, batch_size, 1.0e-6F, output);
++    } catch (const std::invalid_argument&) {
++        failed = true;
++    }
++    require(failed, "batched RMSNorm rejects non-finite input");
++    require(std::all_of(output.begin(), output.end(), [](float value) { return value == 17.0F; }),
++            "batched RMSNorm validates input before writing output");
++
++    input.assign(features * batch_size, 1.0F);
++    weight[5U] = std::numeric_limits<float>::infinity();
++    failed = false;
++    try {
++        inference::rms_norm_batch_feature_major_f32(
++            input, weight, features, batch_size, 1.0e-6F, output);
++    } catch (const std::invalid_argument&) {
++        failed = true;
++    }
++    require(failed, "batched RMSNorm rejects non-finite weight");
++    require(std::all_of(output.begin(), output.end(), [](float value) { return value == 17.0F; }),
++            "batched RMSNorm validates weights before writing output");
++}
++
++
++void test_batched_l2_normalize_feature_major_matches_token_reference() {
++    const std::array<std::size_t, 2> feature_counts{128U, 131U};
++    const std::array<std::size_t, 6> batch_sizes{1U, 7U, 8U, 9U, 33U, 1036U};
++    for (const std::size_t features : feature_counts) {
++        for (const std::size_t batch_size : batch_sizes) {
++            std::vector<float> input(features * batch_size), output(input.size()), expected(input.size());
++            for (std::size_t feature = 0; feature < features; ++feature) {
++                for (std::size_t token = 0; token < batch_size; ++token) {
++                    const int centered = static_cast<int>((feature * 19U + token * 7U) % 89U) - 44;
++                    input[feature * batch_size + token] = static_cast<float>(centered) * 0.011F;
++                }
++            }
++            std::vector<float> token_input(features), token_output(features);
++            for (std::size_t token = 0; token < batch_size; ++token) {
++                for (std::size_t feature = 0; feature < features; ++feature) {
++                    token_input[feature] = input[feature * batch_size + token];
++                }
++                inference::l2_normalize_f32(token_input, 1.0e-6F, token_output);
++                for (std::size_t feature = 0; feature < features; ++feature) {
++                    expected[feature * batch_size + token] = token_output[feature];
++                }
++            }
++            inference::l2_normalize_batch_feature_major_f32(
++                input, features, batch_size, 1.0e-6F, output);
++            for (std::size_t i = 0; i < output.size(); ++i) {
++                near(output[i], expected[i], 2.0e-5F,
++                     "feature-major batched L2 normalization matches token reference");
++            }
++            auto in_place = input;
++            inference::l2_normalize_batch_feature_major_f32(
++                in_place, features, batch_size, 1.0e-6F, in_place);
++            for (std::size_t i = 0; i < in_place.size(); ++i) {
++                near(in_place[i], expected[i], 2.0e-5F,
++                     "feature-major batched L2 normalization supports in-place operation");
++            }
++        }
++    }
++}
++
++void test_batched_l2_normalize_validation_preserves_output() {
++    constexpr std::size_t features = 8U;
++    constexpr std::size_t batch_size = 8U;
++    std::vector<float> input(features * batch_size, 1.0F);
++    std::vector<float> output(features * batch_size, 29.0F);
++    input[2U * batch_size + 5U] = std::numeric_limits<float>::infinity();
++    bool failed = false;
++    try {
++        inference::l2_normalize_batch_feature_major_f32(
++            input, features, batch_size, 1.0e-6F, output);
++    } catch (const std::invalid_argument&) {
++        failed = true;
++    }
++    require(failed, "batched L2 normalization rejects non-finite input");
++    require(std::all_of(output.begin(), output.end(), [](float value) { return value == 29.0F; }),
++            "batched L2 normalization validates input before writing output");
++}
++
+ void test_softmax(){std::array<float,3>x{1000,1001,999},y{};inference::softmax_f32(x,y);float d=1+std::exp(-1.F)+std::exp(-2.F);near(y[0],std::exp(-1.F)/d,1e-6F,"softmax 0");near(y[1],1/d,1e-6F,"softmax 1");std::array<float,3>masked{-INFINITY,-INFINITY,-INFINITY};inference::softmax_f32(masked,y);require(y==std::array<float,3>{0,0,0},"all masked row");}
+ 
+ void test_softmax_long_simd_row_and_special_values() {
+@@ -197,4 +340,4 @@ void test_l2_validation_preserves_output() {
+             "L2 normalization validates input before writing output");
+ }
+ }
+-int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
++int main(){try{test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_batched_rms_norm_feature_major_matches_token_reference();test_batched_rms_norm_validation_preserves_output();test_batched_l2_normalize_feature_major_matches_token_reference();test_batched_l2_normalize_validation_preserves_output();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+diff --git a/tests/test_package_runtime.py b/tests/test_package_runtime.py
+index 20ac716..792ab34 100644
+--- a/tests/test_package_runtime.py
++++ b/tests/test_package_runtime.py
+@@ -155,6 +155,61 @@ class RuntimePackageBuilderTests(unittest.TestCase):
+                 self.assertIn("bin/inference_server.exe", archive.namelist())
+                 self.assertIn("bin/d3d11-shader-cache/matmul-q4.bin", archive.namelist())
+ 
++
++    def test_upstream_cpu_package_contains_full_llama_server_not_custom_daemon(self):
++        with tempfile.TemporaryDirectory(prefix="runtime-llama-cpu-package-") as temporary:
++            root = Path(temporary)
++            build = root / "build"
++            output = root / "dist"
++            binary_dir = build / "llama_cpp_bin"
++            binary_dir.mkdir(parents=True)
++            output.mkdir()
++            extension = ".exe" if os.name == "nt" else ""
++            magic = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
++            llama_server = binary_dir / f"llama-server{extension}"
++            llama_server.write_bytes(magic + b"full upstream CPU server fixture")
++
++            def fake_pyinstaller(command, check):
++                self.assertTrue(check)
++                dist_dir = Path(command[command.index("--distpath") + 1])
++                dist_dir.mkdir(parents=True, exist_ok=True)
++                server = dist_dir / f"inference_server{extension}"
++                server.write_bytes(magic + b"packaged API bridge fixture")
++
++            version = "llama.cpu.test.1"
++            argv = [
++                "package_runtime.py",
++                "--build-dir", str(build),
++                "--output-dir", str(output),
++                "--version", version,
++                "--backend", "llama-cpp-cpu",
++                "--llama-server", str(llama_server),
++            ]
++            with (
++                patch.object(sys, "argv", argv),
++                patch.object(package_module.platform, "system", return_value=platform.system()),
++                patch.object(package_module.platform, "machine", return_value=platform.machine()),
++                patch.object(package_module.subprocess, "run", side_effect=fake_pyinstaller),
++            ):
++                self.assertEqual(package_module.main(), 0)
++
++            platform_id = f"{platform.system().casefold()}-x64"
++            package = output / f"package-{platform_id}-{version}"
++            manifest = json.loads((package / "runtime-manifest.json").read_text(encoding="utf-8"))
++            self.assertEqual(manifest["backend"], "llama-cpp-cpu")
++            self.assertEqual(manifest["engine"], "llama.cpp-cpu")
++            self.assertEqual(manifest["model"], "gguf")
++            self.assertEqual(set(manifest["files"]), {
++                f"inference_server{extension}", f"llama-server{extension}"
++            })
++            self.assertFalse((package / "bin" / f"inference_daemon{extension}").exists())
++            readme = (package / "PACKAGE_README.txt").read_text(encoding="utf-8")
++            self.assertIn("--gpu-layers 0", readme)
++            archive_path = output / f"inference-runtime-{platform_id.replace('-x64', '')}-x64-{version}.zip"
++            with zipfile.ZipFile(archive_path) as archive:
++                self.assertIn(f"bin/llama-server{extension}", archive.namelist())
++                self.assertIn(f"bin/inference_server{extension}", archive.namelist())
++
+     def test_failed_pyinstaller_does_not_leave_a_partial_package(self):
+         with tempfile.TemporaryDirectory(prefix="runtime-package-failure-") as temporary:
+             root = Path(temporary)
+diff --git a/tests/test_qwen35_attention.cpp b/tests/test_qwen35_attention.cpp
+index 3e56e86..9423143 100644
+--- a/tests/test_qwen35_attention.cpp
++++ b/tests/test_qwen35_attention.cpp
+@@ -65,6 +65,7 @@ void test_tiled_attention_single_token_decode_matches_scalar_reference() {
+     std::vector<float> keys(context * kv_heads * dimension);
+     std::vector<float> values(context * kv_heads * dimension);
+     std::vector<float> actual(queries.size()), expected(queries.size());
++    std::vector<float> score_scratch(4U * context), probability_scratch(4U * context);
+     for (std::size_t i = 0; i < queries.size(); ++i) {
+         queries[i] = static_cast<float>(
+             static_cast<int>((i * 17U + 3U) % 67U) - 33) * 0.0017F;
+@@ -75,9 +76,12 @@ void test_tiled_attention_single_token_decode_matches_scalar_reference() {
+         values[i] = static_cast<float>(
+             static_cast<int>((i * 23U + 7U) % 83U) - 41) * 0.0011F;
+     }
+-    require(inference::qwen35_attention_prefill_grouped_avx2(
++    require(!inference::qwen35_attention_prefill_grouped_avx2(
+                 queries, keys, values, context, initial, batch, actual),
+-            "AVX2 GQA attention must execute for one-token decode");
++            "prefill tiling must decline batch-one decode to avoid repacking the KV cache");
++    inference::qwen35_attention_decode_grouped_f32(
++        queries, keys, values, context, initial,
++        score_scratch, probability_scratch, actual);
+ 
+     constexpr float scale = 1.0F / 16.0F;
+     for (std::size_t head = 0; head < query_heads; ++head) {
+@@ -112,7 +116,7 @@ void test_tiled_attention_single_token_decode_matches_scalar_reference() {
+     }
+     for (std::size_t i = 0; i < actual.size(); ++i) {
+         require(std::abs(actual[i] - expected[i]) < 2.0e-5F,
+-                "single-token tiled GQA attention matches scalar long-context reference");
++                "cache-resident grouped GQA decode matches scalar long-context reference");
+     }
+ }
+ 
+diff --git a/tests/test_qwen35_recurrent.cpp b/tests/test_qwen35_recurrent.cpp
+index aa61ee9..4299e4f 100644
+--- a/tests/test_qwen35_recurrent.cpp
++++ b/tests/test_qwen35_recurrent.cpp
+@@ -64,7 +64,7 @@ void scalar_gdn_reference(
+ }
+ 
+ void test_gdn_wide_state_matches_scalar_reference() {
+-    constexpr std::size_t heads = 2;
++    constexpr std::size_t heads = 16;
+     constexpr std::size_t dimension = 128;
+     const std::size_t vector_size = heads * dimension;
+     inference::Qwen35GatedDeltaState actual(heads, dimension);
+@@ -238,6 +238,81 @@ void test_gdn_128_tiled_prefill_matches_sequential_tokens() {
+     }
+ }
+ 
++void test_gdn_32row_tiled_prefill_matches_scalar_reference_boundaries() {
++    constexpr std::size_t heads = 16U;
++    constexpr std::size_t dimension = 128U;
++    const std::array<std::size_t, 4> batches{31U, 32U, 33U, 1036U};
++
++    for (const std::size_t batch_size : batches) {
++        const std::size_t feature_count = heads * dimension;
++        const std::size_t activation_count = feature_count * batch_size;
++        const std::size_t gate_count = heads * batch_size;
++        inference::Qwen35GatedDeltaState actual(heads, dimension);
++        inference::Qwen35GatedDeltaState expected(heads, dimension);
++        for (std::size_t i = 0; i < actual.values.size(); ++i) {
++            const int centered = static_cast<int>((i * 7U) % 37U) - 18;
++            actual.values[i] = static_cast<float>(centered) * 0.0006F;
++        }
++        expected.values = actual.values;
++
++        std::vector<float> q(activation_count), k(activation_count), v(activation_count);
++        std::vector<float> gate(gate_count), beta(gate_count);
++        std::vector<float> actual_output(activation_count), expected_output(activation_count);
++        for (std::size_t feature = 0; feature < feature_count; ++feature) {
++            for (std::size_t token = 0; token < batch_size; ++token) {
++                const std::size_t index = feature * batch_size + token;
++                q[index] = static_cast<float>(
++                    static_cast<int>((feature * 7U + token * 3U) % 29U) - 14) * 0.006F;
++                k[index] = static_cast<float>(
++                    static_cast<int>((feature * 5U + token * 11U) % 23U) - 11) * 0.005F;
++                v[index] = static_cast<float>(
++                    static_cast<int>((feature * 13U + token * 2U) % 37U) - 18) * 0.007F;
++            }
++        }
++        for (std::size_t head = 0; head < heads; ++head) {
++            for (std::size_t token = 0; token < batch_size; ++token) {
++                const std::size_t index = head * batch_size + token;
++                gate[index] = static_cast<float>(
++                    static_cast<int>((head * 3U + token) % 7U) - 3) * 0.012F;
++                beta[index] = 0.15F
++                    + static_cast<float>((head * 5U + token * 2U) % 13U) * 0.035F;
++            }
++        }
++
++        inference::qwen35_gated_delta_prefill_f32(
++            q, k, v, gate, beta, batch_size, actual, actual_output);
++
++        std::vector<float> q_token(feature_count), k_token(feature_count), v_token(feature_count);
++        std::vector<float> gate_token(heads), beta_token(heads), output_token(feature_count);
++        for (std::size_t token = 0; token < batch_size; ++token) {
++            for (std::size_t feature = 0; feature < feature_count; ++feature) {
++                q_token[feature] = q[feature * batch_size + token];
++                k_token[feature] = k[feature * batch_size + token];
++                v_token[feature] = v[feature * batch_size + token];
++            }
++            for (std::size_t head = 0; head < heads; ++head) {
++                gate_token[head] = gate[head * batch_size + token];
++                beta_token[head] = beta[head * batch_size + token];
++            }
++            scalar_gdn_reference(
++                q_token, k_token, v_token, gate_token, beta_token,
++                expected, output_token);
++            for (std::size_t feature = 0; feature < feature_count; ++feature) {
++                expected_output[feature * batch_size + token] = output_token[feature];
++            }
++        }
++
++        for (std::size_t i = 0; i < activation_count; ++i) {
++            near(actual_output[i], expected_output[i], 2.5e-4F,
++                 "32-row GDN prefill output matches scalar reference");
++        }
++        for (std::size_t i = 0; i < actual.values.size(); ++i) {
++            near(actual.values[i], expected.values[i], 2.5e-4F,
++                 "32-row GDN prefill state matches scalar reference");
++        }
++    }
++}
++
+ void test_ssm_conv_batch_matches_token_steps() {
+     // Match the Qwen3.5-0.8B model's actual 6,144-channel SSM convolution
+     // and exercise the exact short benchmark prompt length as well as tails.
+@@ -453,4 +528,4 @@ void test_invalid_shapes_are_rejected() {
+     require(rejected,"GDN beta/head count mismatch rejected");
+ }
+ }
+-int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
++int main(){try{test_ssm_conv_silu_prefill_matches_separate_activation();test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_32row_tiled_prefill_matches_scalar_reference_boundaries();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+diff --git a/tools/benchmark_cpu_parity.py b/tools/benchmark_cpu_parity.py
+new file mode 100755
+index 0000000..eca1f71
+--- /dev/null
++++ b/tools/benchmark_cpu_parity.py
+@@ -0,0 +1,192 @@
++#!/usr/bin/env python3
++"""Strict matched-input CPU performance gate for NEW_1 vs its pinned llama.cpp."""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import math
++import pathlib
++import re
++import subprocess
++import sys
++import tempfile
++
++EXPECTED_LLAMA_CPP_COMMIT = "d5805a310531ead22814f7be4c148252bb0bcb4b"
++DEFAULT_PROMPT = (
++    "Measure the complete inference path. Both engines receive the identical token IDs, "
++    "GGUF weights, context limit, CPU worker count, and decode steps."
++)
++
++
++def run(command: list[str]) -> str:
++    try:
++        result = subprocess.run(
++            command,
++            check=True,
++            text=True,
++            encoding="utf-8",
++            errors="replace",
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++        )
++    except subprocess.CalledProcessError as error:
++        output = error.stdout or ""
++        raise RuntimeError(
++            f"Command failed ({error.returncode}): {command[0]}\n{output[-12000:]}"
++        ) from error
++    return result.stdout
++
++
++def parse_value(output: str, key: str, cast=float):
++    match = re.search(rf"^{re.escape(key)}=([^\r\n]+)$", output, re.MULTILINE)
++    if not match:
++        raise RuntimeError(f"Benchmark output is missing {key}.")
++    try:
++        return cast(match.group(1))
++    except (TypeError, ValueError) as error:
++        raise RuntimeError(f"Benchmark emitted invalid {key}: {match.group(1)!r}") from error
++
++
++def median(values: list[float]) -> float:
++    ordered = sorted(values)
++    return ordered[len(ordered) // 2]
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--model", type=pathlib.Path, required=True)
++    parser.add_argument("--custom-exe", type=pathlib.Path, required=True)
++    parser.add_argument("--llama-bench-exe", type=pathlib.Path, required=True)
++    parser.add_argument("--threads", type=int, default=4)
++    parser.add_argument("--short-prompt-repetitions", type=int, default=3)
++    parser.add_argument("--long-prompt-repetitions", type=int, default=23)
++    parser.add_argument("--decode-steps", type=int, default=32)
++    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
++    args = parser.parse_args()
++
++    for label, path in (
++        ("GGUF model", args.model),
++        ("NEW_1 executable", args.custom_exe),
++        ("llama.cpp benchmark executable", args.llama_bench_exe),
++    ):
++        if not path.is_file():
++            raise RuntimeError(f"{label} was not found: {path}")
++    if not 1 <= args.threads <= 64:
++        raise RuntimeError("--threads must be between 1 and 64.")
++    if not 1 <= args.decode_steps <= 4096:
++        raise RuntimeError("--decode-steps must be between 1 and 4096.")
++    if not 1 <= args.short_prompt_repetitions < args.long_prompt_repetitions <= 1024:
++        raise RuntimeError("Prompt repetition counts must satisfy 1 <= short < long <= 1024.")
++
++    digest = hashlib.sha256()
++    with args.model.open("rb") as model_file:
++        for chunk in iter(lambda: model_file.read(1024 * 1024), b""):
++            digest.update(chunk)
++
++    cases: list[dict[str, float | int | str]] = []
++    with tempfile.TemporaryDirectory(prefix="new1-cpu-parity-") as temporary:
++        temp = pathlib.Path(temporary)
++        for label, prompt_repetitions in (
++            ("short", args.short_prompt_repetitions),
++            ("long", args.long_prompt_repetitions),
++        ):
++            print(f"\n=== {label.upper()} PROMPT: {prompt_repetitions} repetitions ===", flush=True)
++            custom_output = run([
++                str(args.custom_exe), str(args.model), args.prompt,
++                str(args.decode_steps), str(prompt_repetitions), str(args.decode_steps),
++            ])
++            token_match = re.search(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", custom_output, re.MULTILINE)
++            if not token_match:
++                raise RuntimeError("NEW_1 did not emit the exact prompt token IDs.")
++            token_ids = token_match.group(1)
++            token_count = len(token_ids.split(","))
++            if token_count + args.decode_steps > 4096:
++                raise RuntimeError("Prompt plus decode exceeds the shared 4096-token context.")
++
++            custom_prefill_ms = parse_value(custom_output, "PREFILL_MS")
++            custom_decode_ms = parse_value(custom_output, "MODEL_DECODE_MS")
++            if parse_value(custom_output, "PROMPT_TOKENS", int) != token_count:
++                raise RuntimeError("NEW_1 token count differs from its captured token-ID list.")
++            if parse_value(custom_output, "DECODE_FORWARD_STEPS", int) != args.decode_steps:
++                raise RuntimeError("NEW_1 did not execute the requested number of decode forwards.")
++            if parse_value(custom_output, "CPU_WORKER_POOL_SIZE", int) != args.threads:
++                raise RuntimeError("NEW_1 did not use the requested CPU worker count.")
++            if parse_value(custom_output, "BENCHMARK_REPETITIONS", int) != 5:
++                raise RuntimeError("NEW_1 must use five timed repetitions.")
++            if parse_value(custom_output, "BENCHMARK_WARMUP_RUNS", int) != 1:
++                raise RuntimeError("NEW_1 must use one warmup run.")
++            if parse_value(custom_output, "VULKAN_MEASURED_MATRIX_CALLS", int) != 0:
++                raise RuntimeError("NEW_1 used a Vulkan matrix call in this CPU-only test.")
++            if parse_value(custom_output, "VULKAN_MEASURED_GRAPH_SUBMISSIONS", int) != 0:
++                raise RuntimeError("NEW_1 used a Vulkan graph submission in this CPU-only test.")
++
++            token_file = temp / f"{label}-matched-token-ids.txt"
++            token_file.write_text(token_ids + "\n", encoding="ascii")
++            llama_output = run([
++                str(args.llama_bench_exe), str(args.model), str(token_file),
++                str(args.threads), str(args.decode_steps), "5",
++            ])
++            commit = parse_value(llama_output, "LLAMA_CPP_COMMIT", str)
++            if commit != EXPECTED_LLAMA_CPP_COMMIT:
++                raise RuntimeError(
++                    f"Reference executable was built from {commit}; expected {EXPECTED_LLAMA_CPP_COMMIT}."
++                )
++            if parse_value(llama_output, "LLAMA_CPP_CPU_THREADS", int) != args.threads:
++                raise RuntimeError("llama.cpp did not use the requested decode thread count.")
++            if parse_value(llama_output, "LLAMA_CPP_CPU_BATCH_THREADS", int) != args.threads:
++                raise RuntimeError("llama.cpp did not use the requested batch thread count.")
++            if parse_value(llama_output, "LLAMA_CPP_WARMUP_RUNS", int) != 1:
++                raise RuntimeError("llama.cpp must use one warmup run.")
++            if parse_value(llama_output, "LLAMA_CPP_MATCHED_REPETITIONS", int) != 5:
++                raise RuntimeError("llama.cpp must use five timed repetitions.")
++            if parse_value(llama_output, "LLAMA_CPP_MATCHED_PROMPT_TOKENS", int) != token_count:
++                raise RuntimeError("llama.cpp did not process the identical prompt token count.")
++            if parse_value(llama_output, "LLAMA_CPP_MATCHED_FORWARD_STEPS", int) != args.decode_steps:
++                raise RuntimeError("llama.cpp did not execute the requested decode forward count.")
++
++            llama_prefill_ms = parse_value(llama_output, "LLAMA_CPP_MATCHED_PREFILL_MS")
++            llama_decode_ms = parse_value(llama_output, "LLAMA_CPP_MATCHED_DECODE_MS")
++            timings = (custom_prefill_ms, custom_decode_ms, llama_prefill_ms, llama_decode_ms)
++            if any(not math.isfinite(value) or value <= 0 for value in timings):
++                raise RuntimeError("A benchmark phase returned a non-positive or invalid duration.")
++
++            cases.append({
++                "label": label,
++                "tokens": token_count,
++                "custom_prefill_ms": custom_prefill_ms,
++                "llama_prefill_ms": llama_prefill_ms,
++                "prefill_percent": llama_prefill_ms * 100.0 / custom_prefill_ms,
++                "custom_decode_ms": custom_decode_ms,
++                "llama_decode_ms": llama_decode_ms,
++                "decode_percent": llama_decode_ms * 100.0 / custom_decode_ms,
++            })
++
++    passed = all(
++        float(case[key]) >= 100.0
++        for case in cases
++        for key in ("prefill_percent", "decode_percent")
++    )
++    print("\n=== CPU PARITY RESULTS ===")
++    print(f"MODEL_SHA256={digest.hexdigest()}")
++    print(f"LLAMA_CPP_COMMIT={EXPECTED_LLAMA_CPP_COMMIT}")
++    print(f"CPU_THREADS={args.threads}")
++    print(f"DECODE_STEPS={args.decode_steps}")
++    for case in cases:
++        prefix = str(case["label"]).upper()
++        print(f"{prefix}_PROMPT_TOKENS={case['tokens']}")
++        print(f"{prefix}_CUSTOM_PREFILL_MS={float(case['custom_prefill_ms']):.3f}")
++        print(f"{prefix}_LLAMA_CPP_PREFILL_MS={float(case['llama_prefill_ms']):.3f}")
++        print(f"{prefix}_PREFILL_PARITY_PERCENT={float(case['prefill_percent']):.2f}")
++        print(f"{prefix}_CUSTOM_DECODE_MS={float(case['custom_decode_ms']):.3f}")
++        print(f"{prefix}_LLAMA_CPP_DECODE_MS={float(case['llama_decode_ms']):.3f}")
++        print(f"{prefix}_DECODE_PARITY_PERCENT={float(case['decode_percent']):.2f}")
++    print("PARITY_GATE=" + ("PASS" if passed else "FAIL"))
++    return 0 if passed else 1
++
++
++if __name__ == "__main__":
++    try:
++        raise SystemExit(main())
++    except Exception as error:
++        print(f"CPU parity benchmark failed: {error}", file=sys.stderr)
++        raise SystemExit(2)
+diff --git a/tools/benchmark_llama_cpp_matched.cpp b/tools/benchmark_llama_cpp_matched.cpp
+index 21ea203..7a93770 100644
+--- a/tools/benchmark_llama_cpp_matched.cpp
++++ b/tools/benchmark_llama_cpp_matched.cpp
+@@ -12,6 +12,9 @@
+ #include <string>
+ #include <string_view>
+ #include <vector>
++#ifndef INFERENCE_LLAMA_CPP_PINNED_COMMIT
++#define INFERENCE_LLAMA_CPP_PINNED_COMMIT "unverified"
++#endif
+ namespace {
+ using Clock=std::chrono::steady_clock;
+ bool number(std::string_view s,std::size_t& n){std::uint64_t v=0;auto[p,e]=std::from_chars(s.data(),s.data()+s.size(),v);if(e!=std::errc{}||p!=s.data()+s.size()||!v||v>std::numeric_limits<std::size_t>::max())return false;n=v;return true;}
+@@ -25,5 +28,5 @@ double decode(llama_context*c,llama_batch_ext*b,const std::vector<llama_token>&v
+ }
+ int main(int argc,char**argv){if(argc!=6){std::cerr<<"Usage: inference-matched-bench model.gguf ids.txt threads steps reps\n";return 2;}std::size_t nt=0,steps=0,reps=0;if(!number(argv[3],nt)||nt>64||!number(argv[4],steps)||steps>4096||!number(argv[5],reps)||reps<3||reps>20){std::cerr<<"Bad benchmark parameters.\n";return 2;}
+ llama_model*m=nullptr;llama_context*c=nullptr;llama_batch_ext*b=nullptr;bool init=false;
+-try{auto v=ids_from_file(argv[2]);if(v.size()+steps>4096)throw std::runtime_error("Prompt plus decode exceeds context.");llama_backend_init();init=true;auto mp=llama_model_default_params();mp.n_gpu_layers=0;m=llama_model_load_from_file(argv[1],mp);if(!m)throw std::runtime_error("Model load failed.");auto vocab=llama_model_get_vocab(m);for(auto x:v)if(x>=llama_vocab_n_tokens(vocab))throw std::runtime_error("Token ID outside vocabulary.");auto cp=llama_context_default_params();cp.n_ctx=4096;cp.n_batch=2048;cp.n_ubatch=512;cp.n_threads=static_cast<int32_t>(nt);cp.n_threads_batch=static_cast<int32_t>(nt);c=llama_init_from_model(m,cp);if(!c)throw std::runtime_error("Context creation failed.");b=llama_batch_ext_init(c);if(!b)throw std::runtime_error("Batch allocation failed.");(void)prefill(c,b,v);(void)decode(c,b,v,steps);std::vector<double>ps,ds;for(std::size_t i=0;i<reps;++i){ps.push_back(prefill(c,b,v));ds.push_back(decode(c,b,v,steps));}auto pb=std::minmax_element(ps.begin(),ps.end()),db=std::minmax_element(ds.begin(),ds.end());double pm=median(ps),dm=median(ds);std::cout<<std::fixed<<std::setprecision(3)<<"LLAMA_CPP_MATCHED_PROMPT_TOKENS="<<v.size()<<'\n'<<"LLAMA_CPP_MATCHED_FORWARD_STEPS="<<steps<<'\n'<<"LLAMA_CPP_MATCHED_REPETITIONS="<<reps<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MS="<<pm<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MIN_MS="<<*pb.first<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MAX_MS="<<*pb.second<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND="<<v.size()*1000.0/pm<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MS="<<dm<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MIN_MS="<<*db.first<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MAX_MS="<<*db.second<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND="<<steps*1000.0/dm<<'\n';
++try{auto v=ids_from_file(argv[2]);if(v.size()+steps>4096)throw std::runtime_error("Prompt plus decode exceeds context.");llama_backend_init();init=true;auto mp=llama_model_default_params();mp.n_gpu_layers=0;m=llama_model_load_from_file(argv[1],mp);if(!m)throw std::runtime_error("Model load failed.");auto vocab=llama_model_get_vocab(m);for(auto x:v)if(x>=llama_vocab_n_tokens(vocab))throw std::runtime_error("Token ID outside vocabulary.");auto cp=llama_context_default_params();cp.n_ctx=4096;cp.n_batch=2048;cp.n_ubatch=512;cp.n_threads=static_cast<int32_t>(nt);cp.n_threads_batch=static_cast<int32_t>(nt);c=llama_init_from_model(m,cp);if(!c)throw std::runtime_error("Context creation failed.");b=llama_batch_ext_init(c);if(!b)throw std::runtime_error("Batch allocation failed.");(void)prefill(c,b,v);(void)decode(c,b,v,steps);std::vector<double>ps,ds;for(std::size_t i=0;i<reps;++i){ps.push_back(prefill(c,b,v));ds.push_back(decode(c,b,v,steps));}auto pb=std::minmax_element(ps.begin(),ps.end()),db=std::minmax_element(ds.begin(),ds.end());double pm=median(ps),dm=median(ds);std::cout<<std::fixed<<std::setprecision(3)<<"LLAMA_CPP_COMMIT="<<INFERENCE_LLAMA_CPP_PINNED_COMMIT<<'\n'<<"LLAMA_CPP_CPU_THREADS="<<llama_n_threads(c)<<'\n'<<"LLAMA_CPP_CPU_BATCH_THREADS="<<llama_n_threads_batch(c)<<'\n'<<"LLAMA_CPP_WARMUP_RUNS=1\n"<<"LLAMA_CPP_MATCHED_PROMPT_TOKENS="<<v.size()<<'\n'<<"LLAMA_CPP_MATCHED_FORWARD_STEPS="<<steps<<'\n'<<"LLAMA_CPP_MATCHED_REPETITIONS="<<reps<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MS="<<pm<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MIN_MS="<<*pb.first<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_MAX_MS="<<*pb.second<<'\n'<<"LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND="<<v.size()*1000.0/pm<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MS="<<dm<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MIN_MS="<<*db.first<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_MAX_MS="<<*db.second<<'\n'<<"LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND="<<steps*1000.0/dm<<'\n';
+ }catch(const std::exception&e){std::cerr<<"Matched benchmark failed: "<<e.what()<<'\n';if(b)llama_batch_ext_free(b);if(c)llama_free(c);if(m)llama_model_free(m);if(init)llama_backend_free();return 1;}llama_batch_ext_free(b);llama_free(c);llama_model_free(m);llama_backend_free();return 0;}
+diff --git a/tools/build_windows_runtime.ps1 b/tools/build_windows_runtime.ps1
+index e75b7b5..4d78832 100644
+--- a/tools/build_windows_runtime.ps1
++++ b/tools/build_windows_runtime.ps1
+@@ -3,6 +3,7 @@ param(
+     [ValidatePattern('^[A-Za-z0-9._-]{1,80}$')]
+     [string]$Version = "0.1.0-preview.9",
+     [string]$OutputDirectory = "",
++    [switch]$UseUpstreamLlamaCppCPU,
+     [ValidateRange(1, 64)]
+     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
+ )
+@@ -37,6 +38,23 @@ if (-not [Environment]::Is64BitOperatingSystem) {
+     throw "A 64-bit Windows operating system is required."
+ }
+ 
++$PinnedLlamaCppCommit = "d5805a310531ead22814f7be4c148252bb0bcb4b"
++if ($UseUpstreamLlamaCppCPU) {
++    $gitCommand = Get-Command git -ErrorAction SilentlyContinue
++    if (-not $gitCommand) {
++        throw "Git is required to initialize the pinned llama.cpp CPU source."
++    }
++    Invoke-Checked "git" @("submodule", "update", "--init", "--recursive", "third_party/llama.cpp") $RepositoryRoot
++    $LlamaSource = Join-Path $RepositoryRoot "third_party/llama.cpp"
++    if (-not (Test-Path (Join-Path $LlamaSource "CMakeLists.txt"))) {
++        throw "The pinned llama.cpp submodule did not initialize correctly."
++    }
++    $LlamaCommit = (& git -C $LlamaSource rev-parse HEAD).Trim()
++    if ($LASTEXITCODE -ne 0 -or $LlamaCommit -ne $PinnedLlamaCppCommit) {
++        throw "llama.cpp submodule commit mismatch. Expected $PinnedLlamaCppCommit, found $LlamaCommit."
++    }
++}
++
+ $cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
+ $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+ if (-not $cmakeCommand) { throw "CMake 3.24+ was not found. Install CMake and reopen this window." }
+@@ -75,15 +93,27 @@ if ($LASTEXITCODE -ne 0) {
+     throw "PyInstaller is still unavailable after dependency installation."
+ }
+ 
+-Invoke-Checked "cmake" @(
++$EnableUpstream = if ($UseUpstreamLlamaCppCPU) { "ON" } else { "OFF" }
++$CMakeArguments = @(
+     "-S", $RepositoryRoot,
+     "-B", $BuildDirectory,
+     "-A", "x64",
+     "-DINFERENCE_ENABLE_VULKAN=OFF",
+     "-DINFERENCE_BUILD_TESTS=ON",
+     "-DINFERENCE_BUILD_RUNTIME=ON",
+-    "-DINFERENCE_BUILD_BENCHMARKS=OFF"
+-) $RepositoryRoot
++    "-DINFERENCE_BUILD_BENCHMARKS=OFF",
++    "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=$EnableUpstream",
++    "-DINFERENCE_LLAMA_CPP_NATIVE=ON",
++    "-DINFERENCE_LLAMA_CPP_CPU_REPACK=ON",
++    "-DINFERENCE_ENABLE_LLAMA_CPP_VULKAN=OFF"
++)
++if ($UseUpstreamLlamaCppCPU) {
++    # Use upstream GGML quantized projections and Gated DeltaNet prefill inside
++    # NEW_1's graph. Unsupported operations retain the native AVX2 fallback.
++    $CMakeArguments += "-DINFERENCE_USE_GGML_CPU_MATMUL=ON"
++    $CMakeArguments += "-DINFERENCE_USE_GGML_CPU_GDN=ON"
++}
++Invoke-Checked "cmake" $CMakeArguments $RepositoryRoot
+ 
+ Invoke-Checked "cmake" @(
+     "--build", $BuildDirectory,
+@@ -91,6 +121,15 @@ Invoke-Checked "cmake" @(
+     "--parallel", "$Jobs"
+ ) $RepositoryRoot
+ 
++if ($UseUpstreamLlamaCppCPU) {
++    Invoke-Checked "cmake" @(
++        "--build", $BuildDirectory,
++        "--config", "Release",
++        "--parallel", "$Jobs",
++        "--target", "inference_llama_cpp_cpu_runtime"
++    ) $RepositoryRoot
++}
++
+ Invoke-Checked "ctest" @(
+     "--test-dir", $BuildDirectory,
+     "-C", "Release",
+@@ -104,6 +143,19 @@ Invoke-Checked $Python @(
+     "--version", $Version
+ ) $RepositoryRoot
+ 
++if ($UseUpstreamLlamaCppCPU) {
++    # Ship a separate full-graph CPU reference runtime alongside the NEW_1
++    # package. The two manifests deliberately identify different engines.
++    $UpstreamVersion = "$Version-llama-cpp"
++    Invoke-Checked $Python @(
++        (Join-Path $RepositoryRoot "tools\package_runtime.py"),
++        "--build-dir", $BuildDirectory,
++        "--output-dir", $OutputDirectory,
++        "--version", $UpstreamVersion,
++        "--backend", "llama-cpp-cpu"
++    ) $RepositoryRoot
++}
++
+ $PackageDirectory = Join-Path $OutputDirectory "package-windows-x64-$Version"
+ $ArchivePath = Join-Path $OutputDirectory "inference-runtime-windows-x64-$Version.zip"
+ $ManifestPath = Join-Path $PackageDirectory "runtime-manifest.json"
+@@ -127,6 +179,28 @@ foreach ($Name in @("inference_daemon.exe", "inference_server.exe")) {
+ 
+ Invoke-Checked (Join-Path $PackageDirectory "bin\inference_server.exe") @("--help") $PackageDirectory
+ 
++if ($UseUpstreamLlamaCppCPU) {
++    $UpstreamPackageDirectory = Join-Path $OutputDirectory "package-windows-x64-$UpstreamVersion"
++    $UpstreamManifestPath = Join-Path $UpstreamPackageDirectory "runtime-manifest.json"
++    if (-not (Test-Path $UpstreamManifestPath)) {
++        throw "The upstream CPU runtime manifest was not produced: $UpstreamManifestPath"
++    }
++    $UpstreamManifest = Get-Content -LiteralPath $UpstreamManifestPath -Raw | ConvertFrom-Json
++    if ($UpstreamManifest.engine -ne "llama.cpp-cpu" -or $UpstreamManifest.backend -ne "llama-cpp-cpu") {
++        throw "The upstream CPU package manifest does not identify the full llama.cpp CPU runtime."
++    }
++    foreach ($Name in @("llama-server.exe", "inference_server.exe")) {
++        $BinaryPath = Join-Path $UpstreamPackageDirectory "bin\$Name"
++        if (-not (Test-Path $BinaryPath)) { throw "Required upstream CPU runtime executable is missing: $BinaryPath" }
++        $Entry = $UpstreamManifest.files.PSObject.Properties[$Name].Value
++        $ActualHash = (Get-FileHash -LiteralPath $BinaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
++        $ActualSize = (Get-Item -LiteralPath $BinaryPath).Length
++        if ($ActualHash -ne $Entry.sha256 -or $ActualSize -ne $Entry.size) {
++            throw "Upstream CPU package manifest verification failed for $Name."
++        }
++    }
++}
++
+ $FakeDaemon = @(
+     (Join-Path $BuildDirectory "Release\inference_fake_daemon.exe"),
+     (Join-Path $BuildDirectory "inference_fake_daemon.exe")
+@@ -145,4 +219,8 @@ Write-Host "Windows inference runtime package created and verified:" -Foreground
+ Write-Host "  Package folder: $PackageDirectory"
+ Write-Host "  ZIP archive:    $ArchivePath"
+ Write-Host "  Build tests:    passed"
+-Write-Host "  Backend:        CPU (Vulkan model execution is not part of this package)"
++Write-Host "  Backend:        NEW_1 CPU (Vulkan model execution is not part of this package)"
++if ($UseUpstreamLlamaCppCPU) {
++    Write-Host "  Reference:      Full upstream llama.cpp CPU package created and hash-verified"
++    Write-Host "  Hybrid kernels: Upstream GGML quantized matmul + Gated DeltaNet enabled"
++}
+diff --git a/tools/package_runtime.py b/tools/package_runtime.py
+index c635db2..44bd275 100644
+--- a/tools/package_runtime.py
++++ b/tools/package_runtime.py
+@@ -34,7 +34,7 @@ def main() -> int:
+     parser.add_argument("--build-dir", type=Path, required=True)
+     parser.add_argument("--output-dir", type=Path, required=True)
+     parser.add_argument("--version", default="0.1.0-preview.1")
+-    parser.add_argument("--backend", choices=("cpu", "d3d11"), default="cpu")
++    parser.add_argument("--backend", choices=("cpu", "llama-cpp-cpu", "d3d11"), default="cpu")
+     parser.add_argument(
+         "--llama-server", type=Path,
+         help="Path to the upstream llama-server executable (required for --backend d3d11).",
+@@ -67,22 +67,26 @@ def main() -> int:
+     daemon_source: Path | None = None
+     llama_server_source: Path | None = None
+ 
+-    if args.backend == "d3d11":
+-        if system != "windows":
++    if args.backend in {"d3d11", "llama-cpp-cpu"}:
++        if args.backend == "d3d11" and system != "windows":
+             raise SystemExit("The D3D11 backend can only be packaged for Windows.")
++        if args.backend == "llama-cpp-cpu" and args.shader_cache is not None:
++            raise SystemExit("A D3D11 shader cache cannot be included in a CPU-only package.")
+         if args.shader_cache is not None and not args.shader_cache.resolve().is_dir():
+             raise SystemExit(f"D3D11 shader cache directory was not found: {args.shader_cache}")
+         if args.llama_server is not None:
+             candidates = [args.llama_server.resolve()]
+         else:
+             candidates = [
+-                build_dir / "llama_cpp_bin" / "llama-server.exe",
+-                build_dir / "llama_cpp_bin" / "Release" / "llama-server.exe",
++                build_dir / "llama_cpp_bin" / f"llama-server{extension}",
++                build_dir / "llama_cpp_bin" / "Release" / f"llama-server{extension}",
+             ]
+         llama_server_source = next((path for path in candidates if path.is_file()), None)
+         if llama_server_source is None:
++            backend_name = "D3D11" if args.backend == "d3d11" else "CPU"
+             raise SystemExit(
+-                "llama-server.exe was not found. Build the D3D11 runtime or pass --llama-server."
++                f"Upstream llama-server was not found for the {backend_name} package. "
++                "Build the full upstream runtime or pass --llama-server."
+             )
+     else:
+         daemon_candidates = [
+@@ -165,6 +169,17 @@ def main() -> int:
+             "uses the Windows graphics driver and does not require the Vulkan SDK.\n"
+             "The d3d11-shader-cache folder contains the release's precompiled GPU shaders.\n"
+         )
++    elif args.backend == "llama-cpp-cpu":
++        package_readme = (
++            "NEW_1 local runtime package (complete upstream llama.cpp CPU runtime)\n"
++            f"Version: {args.version}\n"
++            f"Platform: {system}-{architecture}\n"
++            "Full-graph llama.cpp CPU inference. This uses the same upstream CPU runtime "
++            "as the reference benchmark, not NEW_1's experimental native executor.\n"
++            "Start the local API with:\n"
++            "  bin\\inference_server.exe --llama-server bin\\llama-server" + extension + " "
++            "--model <path-to-model.gguf> --gpu-layers 0 --threads 4 --max-context 4096\n"
++        )
+     else:
+         package_readme = (
+             "Custom Inference Engine runtime package\n"
+@@ -188,11 +203,15 @@ def main() -> int:
+ 
+     manifest = {
+         "format_version": 1,
+-        "engine": "llama.cpp-d3d11" if args.backend == "d3d11" else "custom-inference-engine",
++        "engine": (
++            "llama.cpp-d3d11" if args.backend == "d3d11"
++            else "llama.cpp-cpu" if args.backend == "llama-cpp-cpu"
++            else "custom-inference-engine"
++        ),
+         "version": args.version,
+         "platform": f"{system}-{architecture}",
+         "backend": args.backend,
+-        "model": "gguf" if args.backend == "d3d11" else "qwen3.5-0.8b",
++        "model": "qwen3.5-0.8b" if args.backend == "cpu" else "gguf",
+         "max_context": 32768,
+         "files": files,
+     }
