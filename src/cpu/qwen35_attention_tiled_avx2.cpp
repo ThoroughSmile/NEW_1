@@ -1,3 +1,6 @@
+// The 8x8 AVX2 transpose sequence is adapted from Danmoreng/qwen35-cpu
+// commit 940cb16c11ac15ccf7eda855ae82a24d7cdacf67 (MIT License).
+// License text: THIRD_PARTY_LICENSES/qwen35-cpu-MIT.txt.
 #include "inference/cpu/cpu_thread_pool.hpp"
 #include <immintrin.h>
 #include <algorithm>

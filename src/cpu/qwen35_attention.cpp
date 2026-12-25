@@ -320,10 +320,12 @@ bool qwen35_attention_prefill_grouped_avx2(
     std::span<float> output) {
 #if INFERENCE_HAS_AVX2_KERNEL
     constexpr std::size_t qh=8U, kvh=2U, d=256U;
+    // This specialization is only for the 0.8B GQA geometry. Other valid
+    // model shapes must fall back to the portable implementation.
     if (initial_position > max_context || batch_size > max_context-initial_position
         || queries.size()!=batch_size*qh*d || keys.size()!=max_context*kvh*d
         || values.size()!=keys.size() || output.size()!=queries.size()) {
-        throw std::invalid_argument("Tiled Qwen3.5 attention spans or dimensions are invalid.");
+        return false;
     }
     static const CpuCapabilities caps=detect_cpu_capabilities();
     if (batch_size<16U || caps.avx2!=FeatureSupport::Supported
