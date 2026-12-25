@@ -92,6 +92,8 @@ void report_upstream_kernel_use() noexcept {
     }
 }
 
+} // namespace
+
 bool ggml_cpu_matmul(
     std::span<const std::byte> weights,
     std::uint32_t ggml_type,
