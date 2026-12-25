@@ -1215,18 +1215,16 @@ void q6k_rows_r4_q8k_batched(
         }
 
         for (std::size_t token = 0; token < batch_size; ++token) {
+            const __m256 accumulated =
+                _mm256_loadu_ps(accumulators[token].data());
             const __m128 four_row_result = _mm_add_ps(
-                _mm256_castps256_ps128(
-                    _mm256_loadu_ps(accumulators[token].data())),
-                _mm256_extractf128_ps(
-                    _mm256_loadu_ps(accumulators[token].data()), 1));
-            _mm_storeu_ps(
-                output.data() + (group * 4U) * batch_size + token * 1U,
-                _mm_setr_ps(
-                    _mm_cvtss_f32(four_row_result),
-                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(1,1,1,1))),
-                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(2,2,2,2))),
-                    _mm_cvtss_f32(_mm_shuffle_ps(four_row_result, four_row_result, _MM_SHUFFLE(3,3,3,3))));
+                _mm256_castps256_ps128(accumulated),
+                _mm256_extractf128_ps(accumulated, 1));
+            alignas(16) float row_values[4];
+            _mm_store_ps(row_values, four_row_result);
+            for (std::size_t row = 0; row < 4U; ++row) {
+                output[(group * 4U + row) * batch_size + token] = row_values[row];
+            }
         }
     }
 }
