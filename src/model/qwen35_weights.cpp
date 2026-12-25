@@ -297,6 +297,13 @@ void Qwen35WeightStore::linear_concat(
         return;
     }
 
+    if (first->ggml_type == 12U && second->ggml_type == 12U) {
+        static std::atomic_flag reported_q4_pair = ATOMIC_FLAG_INIT;
+        if (!reported_q4_pair.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_NATIVE_Q4K_FUSED_PAIR=active\\n", stderr);
+        }
+    }
+
     const bool use_tiled_batch = batch_size >= 64U;
     if (input_features % 256U != 0U
         || (!use_tiled_batch && (first_rows % 8U != 0U || second_rows % 8U != 0U))) {

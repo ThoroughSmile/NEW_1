@@ -98,6 +98,8 @@ def main() -> int:
             # Prove the opt-in paths ran, not only that they compiled.
             if "NEW1_NATIVE_Q4K_TILED=active" not in custom_output:
                 raise RuntimeError("NEW_1's native AVX2 Q4_K long-batch kernel was never used.")
+            if "NEW1_NATIVE_Q4K_FUSED_PAIR=active" not in custom_output:
+                raise RuntimeError("NEW_1's fused Q4_K gate/up projection path was never used.")
             # Preserve profiling output in the CI log and parity report artifact.
             for line in custom_output.splitlines():
                 if line.startswith(("KERNEL_PROFILE_", "QWEN_LAYER_PROFILE", "QWEN_FFN_PROFILE", "NEW1_GGML_")):
