@@ -43,13 +43,13 @@ jobs:
           cmake --build build --config Release --parallel 4 --target inference_generate
           if ($LASTEXITCODE -ne 0) { throw "Custom engine build failed." }
 
-      - name: Build and run Gated DeltaNet CPU parity test
+      - name: Build and run Qwen3.5 recurrent, attention and quantized-kernel tests
         shell: pwsh
         run: |
-          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests inference_qwen35_attention_tests
-          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU parity test build failed." }
-          ctest --test-dir build -C Release --output-on-failure -R "^inference_qwen35_(recurrent|attention)_tests$"
-          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU parity tests failed." }
+          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests inference_qwen35_attention_tests inference_qwen35_weights_tests
+          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU test build failed." }
+          ctest --test-dir build -C Release --output-on-failure -R "^inference_qwen35_(recurrent|attention|weights)_tests$"
+          if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU correctness tests failed." }
       - name: Download and verify the matched Qwen3.5 model
         shell: bash
         run: |
