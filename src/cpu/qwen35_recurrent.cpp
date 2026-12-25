@@ -32,12 +32,6 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     std::span<const float> beta,
     Qwen35GatedDeltaState& state,
     std::span<float> output);
-#if INFERENCE_HAS_AVX2_KERNEL
-bool qwen35_gated_delta_prefill_wy_avx2_unchecked(
-    std::span<const float>, std::span<const float>, std::span<const float>,
-    std::span<const float>, std::span<const float>, std::size_t,
-    Qwen35GatedDeltaState&, std::span<float>);
-#endif
 void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     std::span<const float> q,
     std::span<const float> k,
@@ -245,13 +239,6 @@ void qwen35_gated_delta_prefill_f32(
 
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
-    if (capabilities.avx2 == FeatureSupport::Supported
-        && capabilities.fma == FeatureSupport::Supported
-        && state.dimension == 128U && batch_size >= 32U
-        && qwen35_gated_delta_prefill_wy_avx2_unchecked(
-            q, k, v, gate, beta, batch_size, state, output)) {
-        return;
-    }
     if (capabilities.avx2 == FeatureSupport::Supported
         && capabilities.fma == FeatureSupport::Supported
         && state.dimension >= 8U && state.dimension % 8U == 0U) {
