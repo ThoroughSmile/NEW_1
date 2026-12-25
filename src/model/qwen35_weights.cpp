@@ -281,21 +281,10 @@ void Qwen35WeightStore::linear_concat(
     }
 #endif
 
-#if INFERENCE_HAS_GGML_CPU_MATMUL
-    // The AVX2 CPU_REPACK buffer is currently the high-value upstream path
-    // for Q4_K on x86. Keep the already-specialized NEW_1 Q5_K/Q6_K kernels
-    // for batched prompts instead of routing them through the generic GEMM.
-    if (batch_size >= 8U
-        && first->ggml_type == 12U && second->ggml_type == 12U
-        && ggml_cpu_matmul_concat(
-            model_.tensor_payload(*first), first->ggml_type,
-            first_rows,
-            model_.tensor_payload(*second), second->ggml_type,
-            second_rows,
-            input_features, input, batch_size, output, first_output_count, 4)) {
-        return;
-    }
-#endif
+// Q4_K+Q4_K shares the same activation matrix. Keep NEW_1's fused
+    // interleaved-8 pair kernel here: it quantizes the activation batch once
+    // and reuses it for both gate/up projections. Standalone Q4_K projections
+    // still use the upstream CPU_REPACK path in linear().
 
     const bool supported_cpu_pair_types =
         (first->ggml_type == 12U && second->ggml_type == 12U)
