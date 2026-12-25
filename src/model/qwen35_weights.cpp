@@ -2,6 +2,7 @@
 
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/q4k_r4_matmul_avx2.hpp"
 
 #ifndef INFERENCE_HAS_GGML_CPU_MATMUL
 #define INFERENCE_HAS_GGML_CPU_MATMUL 0
@@ -389,6 +390,72 @@ void Qwen35WeightStore::linear_concat(
 
     const auto key = std::make_pair(
         std::string(first_weight_name), std::string(second_weight_name));
+
+    // Q4_K/Q4_K FFN projections dominate prompt prefill. The four-row
+    // R4 panel shares each activation quantization across four output rows,
+    // avoiding the per-row weight unpacking in the generic tiled path.
+    if (batch_size >= 64U && first->ggml_type == 12U && second->ggml_type == 12U
+        && first_rows % 4U == 0U && second_rows % 4U == 0U
+        && input_features % 256U == 0U) {
+        constexpr std::uint64_t max_q4k_r4_cache_bytes =
+            2ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto r4_cached = q4k_interleaved4_pair_cache_.find(key);
+        if (r4_cached == q4k_interleaved4_pair_cache_.end()) {
+            const auto first_payload = model_.tensor_payload(*first);
+            const auto second_payload = model_.tensor_payload(*second);
+            if (first_payload.size() <= std::numeric_limits<std::size_t>::max()
+                    - second_payload.size()
+                && q4k_interleaved4_cached_bytes_ <= max_q4k_r4_cache_bytes
+                && first_payload.size() + second_payload.size()
+                    <= max_q4k_r4_cache_bytes - q4k_interleaved4_cached_bytes_) {
+                std::vector<std::byte> joined(
+                    first_payload.size() + second_payload.size());
+                ggml_q4_k_repack_rows_interleaved4_avx2(
+                    first_payload, first_rows, input_features,
+                    std::span<std::byte>(joined).first(first_payload.size()));
+                ggml_q4_k_repack_rows_interleaved4_avx2(
+                    second_payload, second_rows, input_features,
+                    std::span<std::byte>(joined).subspan(first_payload.size()));
+                auto inserted = q4k_interleaved4_pair_cache_.emplace(
+                    key, std::move(joined));
+                r4_cached = inserted.first;
+                if (inserted.second) {
+                    q4k_interleaved4_cached_bytes_ += r4_cached->second.size();
+                }
+            }
+        }
+        if (r4_cached != q4k_interleaved4_pair_cache_.end()) {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+            const auto r4_started = std::chrono::steady_clock::now();
+#endif
+            ggml_q4_k_matmul_interleaved4_f32_avx2(
+                r4_cached->second, total_rows, input_features,
+                input, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+            const auto r4_elapsed = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(
+                    0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - r4_started).count()));
+            {
+                const std::string first_profile_name(first_weight_name);
+                const std::string second_profile_name(second_weight_name);
+                std::lock_guard lock(kernel_profile_mutex_);
+                const auto first_share = r4_elapsed / 2U;
+                auto& first_profile = kernel_profile_[first_profile_name];
+                first_profile.ggml_type = first->ggml_type;
+                ++first_profile.calls;
+                first_profile.elapsed_nanoseconds += first_share;
+                first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+                auto& second_profile = kernel_profile_[second_profile_name];
+                second_profile.ggml_type = second->ggml_type;
+                ++second_profile.calls;
+                second_profile.elapsed_nanoseconds += r4_elapsed - first_share;
+                second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+            }
+#endif
+            return;
+        }
+    }
 
     if (batch_size >= 64U) {
         constexpr std::uint64_t max_tiled_pair_cache_bytes =
