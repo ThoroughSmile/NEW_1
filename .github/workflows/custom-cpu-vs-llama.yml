@@ -1,4 +1,4 @@
-name: Custom CPU engine vs llama.cpp CPU (isolated GGML test)
+name: Custom CPU engine vs llama.cpp CPU (committed source test)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,6 @@ on:
       - "tools/inference_generate.cpp"
       - "tools/benchmark_cpu_parity_profile.py"
       - "third_party/**"
-      - ".github/ci-test/**"
 
 permissions:
   contents: read
@@ -28,10 +27,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Apply the isolated GGML CPU integration patch
-        shell: bash
-        run: git apply --3way .github/ci-test/NEW_1-performance-integration-and-parity.patch
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
