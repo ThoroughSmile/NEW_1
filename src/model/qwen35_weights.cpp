@@ -1,6 +1,7 @@
 #include "inference/model/qwen35_weights.hpp"
 
 #include "inference/cpu/matmul_f32.hpp"
+#include "inference/cpu/q6k_matvec_avx2.hpp"
 
 #ifndef INFERENCE_HAS_GGML_CPU_MATMUL
 #define INFERENCE_HAS_GGML_CPU_MATMUL 0
@@ -702,6 +703,36 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                // The tied embedding/output projection is repeatedly read at
+                // decode. Repack Q6_K four rows together once, then compute
+                // four logits per AVX2 vector while sharing each Q8_K input.
+                constexpr std::uint64_t max_q6k_r4_cache_bytes =
+                    2ULL * 1024ULL * 1024ULL * 1024ULL;
+                if (output_features % 4U == 0U) {
+                    auto cached = q6k_interleaved4_cache_.find(weight_name);
+                    if (cached == q6k_interleaved4_cache_.end()
+                        && q6k_interleaved4_cached_bytes_ <= max_q6k_r4_cache_bytes
+                        && payload.size() <= max_q6k_r4_cache_bytes
+                            - q6k_interleaved4_cached_bytes_) {
+                        std::vector<std::byte> repacked(payload.size());
+                        ggml_q6_k_repack_rows_interleaved4_avx2(
+                            payload, output_features, input_features, repacked);
+                        auto inserted = q6k_interleaved4_cache_.emplace(
+                            std::string(weight_name), std::move(repacked));
+                        cached = inserted.first;
+                        if (inserted.second) {
+                            q6k_interleaved4_cached_bytes_ += cached->second.size();
+                        }
+                    }
+                    if (cached != q6k_interleaved4_cache_.end()) {
+                        ggml_q6_k_matvec_interleaved4_f32_avx2(
+                            cached->second, output_features, input_features,
+                            input, output);
+                        return;
+                    }
+                }
+                // Non-multiple-of-four tensors or a full repack cache retain
+                // the established single-row AVX2 path.
                 ggml_q6_k_matvec_f32_avx2(
                     payload, output_features, input_features, input, output);
                 return;
