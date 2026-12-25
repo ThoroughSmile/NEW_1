@@ -10,9 +10,11 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1127,12 +1129,13 @@ void unpack_q4k_metadata_panel(
     for (std::size_t row = rows; row < padded_rows; ++row) {
         tile.d[row] = 0.0F;
         tile.dmin[row] = 0.0F;
+        std::fill_n(tile.q + row * TILED_TILE_K, TILED_TILE_K, 0U);
         std::fill_n(tile.scales + row * 8U, 8U, 0);
         std::fill_n(tile.mins + row * 8U, 8U, 0);
     }
 
-    // Keep only the small per-row affine metadata in the worker panel.
-    // The packed 4-bit quant values are consumed directly by the microkernel.
+    // Expand the packed Q4_K nibbles once into this 16x256 worker panel.
+    // The decoded values are reused by every token tile in this projection.
     for (std::size_t row = 0; row < rows; ++row) {
         const std::byte* packed = encoded.data()
             + (row_begin + row) * row_bytes + block_index * 144U;
@@ -1140,6 +1143,8 @@ void unpack_q4k_metadata_panel(
         tile.dmin[row] = half_to_float(read_u16(packed + 2U));
         const auto* packed_scales =
             reinterpret_cast<const std::uint8_t*>(packed + 4U);
+        const auto* packed_quants =
+            reinterpret_cast<const std::uint8_t*>(packed + 16U);
         for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
             std::uint8_t scale = 0;
             std::uint8_t minimum = 0;
@@ -1148,6 +1153,16 @@ void unpack_q4k_metadata_panel(
                 static_cast<std::int32_t>(scale);
             tile.mins[row * 8U + subblock] =
                 static_cast<std::int32_t>(minimum);
+
+            const std::size_t packed_group = (subblock / 2U) * 32U;
+            const bool high_nibble = (subblock & 1U) != 0U;
+            auto* destination = tile.q + row * TILED_TILE_K + subblock * 32U;
+            for (std::size_t i = 0; i < 32U; ++i) {
+                const std::uint8_t value = packed_quants[packed_group + i];
+                destination[i] = high_nibble
+                    ? static_cast<std::uint8_t>(value >> 4U)
+                    : static_cast<std::uint8_t>(value & 0x0fU);
+            }
         }
     }
 }
@@ -1269,6 +1284,12 @@ void tiled_matmul_prepared_impl(
     const std::size_t target_chunks = available_threads * 4U;
     const std::size_t grain_size = std::max<std::size_t>(
         1U, (row_tiles + target_chunks - 1U) / target_chunks);
+    if constexpr (!Q6) {
+        static std::atomic_flag reported_q4_panel = ATOMIC_FLAG_INIT;
+        if (!reported_q4_panel.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_Q4K_DECODED_PANEL=active\\n", stderr);
+        }
+    }
     const auto run = [&](std::size_t begin, std::size_t end) {
         if (scratch.weight_panels.size() < blocks_per_token) {
             scratch.weight_panels.resize(blocks_per_token);
@@ -1316,9 +1337,8 @@ void tiled_matmul_prepared_impl(
                                     weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             } else {
-                                tiled_run_q4k_microtile_4x8_packed_avx2(
-                                    encoded, row_bytes, row_begin, actual_rows,
-                                    block_index, weight_panel, activation_panel,
+                                tiled_run_q4k_microtile_2x4_avx2(
+                                    weight_panel, activation_panel,
                                     i0, j0, workspace.acc, TILED_TILE_ROWS);
                             }
                         }
