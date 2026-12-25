@@ -282,7 +282,11 @@ void Qwen35WeightStore::linear_concat(
 #endif
 
 #if INFERENCE_HAS_GGML_CPU_MATMUL
+    // The AVX2 CPU_REPACK buffer is currently the high-value upstream path
+    // for Q4_K on x86. Keep the already-specialized NEW_1 Q5_K/Q6_K kernels
+    // for batched prompts instead of routing them through the generic GEMM.
     if (batch_size >= 8U
+        && first->ggml_type == 12U && second->ggml_type == 12U
         && ggml_cpu_matmul_concat(
             model_.tensor_payload(*first), first->ggml_type,
             first_rows,
@@ -582,7 +586,7 @@ void Qwen35WeightStore::linear(
 #if INFERENCE_HAS_GGML_CPU_MATMUL
         // For batched prompt projections, use the mature ggml CPU GEMM path.
         // Keep NEW_1's measured AVX2 matvec kernels for single-token decode.
-        if (batch_size >= 8U
+        if (batch_size >= 8U && descriptor->ggml_type == 12U
             && ggml_cpu_matmul(
                 payload, descriptor->ggml_type,
                 input_features, output_features,
