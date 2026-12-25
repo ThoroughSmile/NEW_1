@@ -28,6 +28,8 @@ bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -395,6 +397,17 @@ void qwen35_full_attention_block_step_f32(
     constexpr std::size_t kv_size = kv_heads * head_dimension;
     constexpr std::size_t embedding = 1024;
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_total_started = ProfileClock::now();
+    auto profile_phase_started = profile_total_started;
+    double profile_norm_ms = 0.0;
+    double profile_projection_ms = 0.0;
+    double profile_prepare_ms = 0.0;
+    double profile_attention_ms = 0.0;
+    double profile_output_projection_ms = 0.0;
+#endif
+
     if (hidden.size() != embedding || output.size() != embedding) {
         throw std::invalid_argument("Qwen3.5 attention block hidden/output must match embedding_length.");
     }
@@ -561,6 +574,11 @@ void qwen35_full_attention_block_prefill_f32(
         }
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_norm_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     std::vector<float> qkv_all(qkv_size * batch_size);
     if (weights.has_tensor(name("attn_qkv", "weight"))) {
         weights.linear(name("attn_qkv", "weight"), normalized, batch_size, qkv_all);
@@ -577,6 +595,11 @@ void qwen35_full_attention_block_prefill_f32(
         std::copy(value_all.begin(), value_all.end(),
                   qkv_all.begin() + static_cast<std::ptrdiff_t>((query_gate_size + kv_size) * batch_size));
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_projection_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
 
     const auto& q_norm_weight = weights.tensor(name("attn_q_norm", "weight")).values;
     const auto& k_norm_weight = weights.tensor(name("attn_k_norm", "weight")).values;
@@ -636,6 +659,11 @@ void qwen35_full_attention_block_prefill_f32(
                   gates_batch.begin() + static_cast<std::ptrdiff_t>(token_base));
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_prepare_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     // Four Q heads share each KV head in this Qwen3.5 profile. The grouped
     // kernels share each K/V load across those four heads and process query
     // positions in parallel once the causal cache has been populated.
@@ -713,6 +741,11 @@ void qwen35_full_attention_block_prefill_f32(
         attend_tokens(0U, batch_size);
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_attention_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     for (std::size_t feature = 0; feature < attended_features; ++feature) {
         for (std::size_t token = 0; token < batch_size; ++token) {
             const std::size_t source = token * attended_features + feature;
@@ -724,11 +757,26 @@ void qwen35_full_attention_block_prefill_f32(
 
     std::vector<float> projected(embedding * batch_size);
     weights.linear(name("attn_output", "weight"), gated_all, batch_size, projected);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_output_projection_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     std::vector<float> after_attention(embedding * batch_size);
     for (std::size_t i = 0; i < after_attention.size(); ++i) {
         after_attention[i] = hidden[i] + projected[i];
     }
     run_feed_forward_batch(weights, layer_index, config, after_attention, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    std::fprintf(stderr,
+        "QWEN_LAYER_PROFILE type=full_attention layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f prepare_ms=%.3f attention_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\\n",
+        layer_index, batch_size, profile_norm_ms, profile_projection_ms,
+        profile_prepare_ms, profile_attention_ms, profile_output_projection_ms,
+        profile_ffn_ms,
+        std::chrono::duration<double, std::milli>(ProfileClock::now()-profile_total_started).count());
+#endif
 }
 
 } // namespace inference

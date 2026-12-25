@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -190,6 +192,11 @@ void qwen35_recurrent_block_step_f32(
         return tensor_name(layer_index, base, suffix);
     };
     const auto attn_norm_name = name("attn_norm", "weight");
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_norm_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     const auto fused_projection_name = name("attn_qkv_gate", "weight");
     const auto qkv_projection_name = name("attn_qkv", "weight");
     const auto z_projection_name = name("attn_gate", "weight");
@@ -311,6 +318,17 @@ void qwen35_recurrent_block_prefill_f32(
     Qwen35RecurrentLayerState& state,
     std::span<float> output) {
     require_layer_config(config, layer_index);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_total_started = ProfileClock::now();
+    auto profile_phase_started = profile_total_started;
+    double profile_norm_ms = 0.0;
+    double profile_projection_ms = 0.0;
+    double profile_conv_ms = 0.0;
+    double profile_gdn_ms = 0.0;
+    double profile_post_gdn_ms = 0.0;
+    double profile_output_projection_ms = 0.0;
+#endif
     constexpr std::size_t qkv_size = 6144;
     constexpr std::size_t gate_size = 2048;
     constexpr std::size_t heads = 16;
@@ -438,10 +456,20 @@ void qwen35_recurrent_block_prefill_f32(
             }
         }
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_conv_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
 
     qwen35_gated_delta_prefill_f32(
         q_all, k_all, v_all, gate_all, beta_all,
         batch_size, state.delta, recurrent_output_all);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_gdn_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
 
     // Recurrent state is finished. The remaining per-head normalization and
     // gate application are independent pointwise work over token/head pairs.
@@ -462,14 +490,34 @@ void qwen35_recurrent_block_prefill_f32(
         }
     }
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_post_gdn_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     std::vector<float> projected(embedding * batch_size);
     weights.linear(name("ssm_out", "weight"), gated_all, batch_size, projected);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_output_projection_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    profile_phase_started = ProfileClock::now();
+#endif
     std::vector<float> after_attention(embedding * batch_size);
     for (std::size_t i = 0; i < after_attention.size(); ++i) {
         after_attention[i] = hidden[i] + projected[i];
     }
     run_feed_forward_batch(
         weights, layer_index, config, after_attention, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_phase_started).count();
+    std::fprintf(stderr,
+        "QWEN_LAYER_PROFILE type=recurrent layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f conv_ms=%.3f gdn_ms=%.3f post_gdn_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\\n",
+        layer_index, batch_size, profile_norm_ms, profile_projection_ms,
+        profile_conv_ms, profile_gdn_ms, profile_post_gdn_ms,
+        profile_output_projection_ms, profile_ffn_ms,
+        std::chrono::duration<double, std::milli>(ProfileClock::now()-profile_total_started).count());
+#endif
 }
 
 } // namespace inference
