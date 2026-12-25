@@ -1,6 +1,7 @@
 #include "inference/model/qwen35_weights.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/q4k_r4_matmul_avx2.hpp"
 #include "inference/model/dequantize.hpp"
 
 #include <algorithm>
@@ -185,6 +186,34 @@ inference::GGUFLoadedModel make_q6k_model() {
 
     append_q6k_row(model.tensor_storage, 3);
     append_q6k_row(model.tensor_storage, 5);
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+    return model;
+}
+
+inference::GGUFLoadedModel make_q4k_r4_model() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 8U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64U;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "test.q4.r4.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 12U;
+    weight.offset = 0U;
+    weight.absolute_file_offset = model.file.tensor_data_offset;
+    weight.byte_size = rows * (columns / 256U) * 144U;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q4k_superblock(
+                model.tensor_storage,
+                static_cast<std::uint8_t>(row * 13U + block * 17U + 3U));
+        }
+    }
     model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
     return model;
 }
@@ -648,6 +677,58 @@ void test_q6k_direct_matvec_matches_decoder() {
             "Q6_K projection does not materialize a full FP32 tensor");
 }
 
+
+void test_q4k_r4_batched_prefill_matches_dequantized_reference() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t batch_size = 12U;
+    constexpr std::size_t row_bytes = (columns / 256U) * 144U;
+    const auto model = make_q4k_r4_model();
+    const auto* descriptor = model.find_tensor("test.q4.r4.weight");
+    require(descriptor != nullptr, "Q4_K R4 fixture tensor is present");
+    const auto payload = model.tensor_payload(*descriptor);
+    std::vector<std::byte> repacked(payload.size());
+    inference::ggml_q4_k_repack_rows_interleaved4_avx2(
+        payload, rows, columns, repacked);
+    require(repacked.size() == payload.size(),
+            "Q4_K R4 alternate panel layout preserves the encoded tensor size");
+
+    std::vector<float> input(columns * batch_size);
+    std::uint32_t random = 0x7f4a7c15U;
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            random = random * 1664525U + 1013904223U;
+            const std::int32_t signed_value =
+                static_cast<std::int32_t>((random >> 8U) & 0xffffU) - 32768;
+            input[feature * batch_size + token] =
+                static_cast<float>(signed_value) / 32768.0F;
+        }
+    }
+
+    std::vector<float> output(rows * batch_size);
+    inference::ggml_q4_k_matmul_interleaved4_f32_avx2(
+        repacked, rows, columns, input, batch_size, output);
+
+    std::vector<float> decoded(columns);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto row_payload = payload.subspan(row * row_bytes, row_bytes);
+        inference::dequantize_ggml_to_f32(12U, row_payload, decoded);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            float expected = 0.0F;
+            float absolute_dot_bound = 0.0F;
+            for (std::size_t feature = 0; feature < columns; ++feature) {
+                const float product =
+                    decoded[feature] * input[feature * batch_size + token];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+            const float allowed_error = 0.025F * absolute_dot_bound + 0.05F;
+            require(std::isfinite(output[row * batch_size + token])
+                        && std::abs(output[row * batch_size + token] - expected) <= allowed_error,
+                    "Q4_K R4 batched AVX2 projection matches the dequantized multi-block reference");
+        }
+    }
+}
 
 void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     constexpr std::size_t columns = 512U;
@@ -1787,6 +1868,7 @@ int main() {
         test_q5k_parallel_q8_activation_integer_dot_matches_reference();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q4k_r4_batched_prefill_matches_dequantized_reference();
         test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache();
         test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();
