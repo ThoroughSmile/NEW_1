@@ -3,7 +3,7 @@ name: Controlled Q4_K R4 CPU A/B
 on:
   workflow_dispatch:
   push:
-    branches: [experiment/q4k-r4-native]
+    branches: [experiment/q4k-r4-group-major]
     paths:
       - ".github/workflows/controlled-q4k-r4-ab.yml"
 
@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
-      - name: Checkout Q4_K R4 candidate and pinned ggml source
+      - name: Checkout Q4_K R4 group-major candidate and pinned ggml source
         uses: actions/checkout@v4
         with:
           submodules: recursive

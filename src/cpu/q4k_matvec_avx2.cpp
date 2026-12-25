@@ -2572,41 +2572,55 @@ Q4KR4PreparedPanel q4k_r4_prepare_panel(std::span<const std::byte> panel) noexce
     return prepared;
 }
 
-void q4k_r4_accumulate_token(
+void q4k_r4_accumulate_batch(
     const Q4KR4PreparedPanel& panel,
-    const QuantizedQ8KActivationBlock& activation,
-    __m256& accumulator,
-    std::array<float, 4>& minimum_correction) noexcept {
+    std::span<const QuantizedQ8KActivationBlock> activations,
+    std::size_t blocks_per_row,
+    std::size_t block_index,
+    std::span<std::array<float, 8>> accumulators,
+    std::span<std::array<float, 4>> minimum_totals) noexcept {
+    const std::size_t batch_size = accumulators.size();
     for (std::size_t group = 0; group < 8U; ++group) {
-        const int activation_sum =
-            static_cast<int>(activation.subblock_sums[group * 2U])
-            + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
-        for (std::size_t row = 0; row < 4U; ++row) {
-            minimum_correction[row] +=
-                static_cast<float>(panel.minimum[group][row])
-                * static_cast<float>(activation_sum);
-        }
+        // Load each four-row Q4 panel vector once, then reuse it across the
+        // full token batch. This mirrors IK llama's R4 GEMM loop order.
+        const __m256i qx0 = panel.quants[group][0];
+        const __m256i qx1 = panel.quants[group][1];
+        const __m256i qx2 = panel.quants[group][2];
+        const __m256i qx3 = panel.quants[group][3];
+        const __m256i scales_d = panel.scaled_scales[group];
+        const __m256 row_scale = panel.d4;
+        const std::array<std::uint8_t, 4> group_minimum = panel.minimum[group];
 
-        const __m256i q8 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(
-                activation.values.data() + group * 32U));
-        const __m256i p01 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(
-                panel.quants[group][0], _mm256_shuffle_epi32(q8, 0x00)),
-            _mm256_maddubs_epi16(
-                panel.quants[group][1], _mm256_shuffle_epi32(q8, 0x55)));
-        const __m256i p23 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(
-                panel.quants[group][2], _mm256_shuffle_epi32(q8, 0xaa)),
-            _mm256_maddubs_epi16(
-                panel.quants[group][3], _mm256_shuffle_epi32(q8, 0xff)));
-        const __m256i dot_pairs = _mm256_add_epi16(p01, p23);
-        const __m256i scaled_dots = _mm256_madd_epi16(
-            panel.scaled_scales[group], dot_pairs);
-        const __m256 contribution = _mm256_mul_ps(
-            panel.d4, _mm256_set1_ps(activation.scale));
-        accumulator = _mm256_fmadd_ps(
-            contribution, _mm256_cvtepi32_ps(scaled_dots), accumulator);
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const auto& activation =
+                activations[token * blocks_per_row + block_index];
+            const int activation_sum =
+                static_cast<int>(activation.subblock_sums[group * 2U])
+                + static_cast<int>(activation.subblock_sums[group * 2U + 1U]);
+            for (std::size_t row = 0; row < 4U; ++row) {
+                minimum_totals[token][row] +=
+                    static_cast<float>(group_minimum[row])
+                    * static_cast<float>(activation_sum);
+            }
+
+            const __m256i q8 = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(
+                    activation.values.data() + group * 32U));
+            const __m256i p01 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
+                _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
+            const __m256i p23 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
+                _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
+            const __m256i dot_pairs = _mm256_add_epi16(p01, p23);
+            const __m256i scaled_dots = _mm256_madd_epi16(scales_d, dot_pairs);
+            const __m256 contribution = _mm256_mul_ps(
+                row_scale, _mm256_set1_ps(activation.scale));
+            __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
+            accumulator = _mm256_fmadd_ps(
+                contribution, _mm256_cvtepi32_ps(scaled_dots), accumulator);
+            _mm256_storeu_ps(accumulators[token].data(), accumulator);
+        }
     }
 }
 
@@ -2644,18 +2658,10 @@ void q4k_r4_rows(
                 panel_group_offset + block * kQ4KR4BlockBytes,
                 kQ4KR4BlockBytes);
             const auto prepared = q4k_r4_prepare_panel(panel);
-            for (std::size_t token = 0; token < batch_size; ++token) {
-                const auto& activation = activations[token * blocks_per_row + block];
-                __m256 accumulator = _mm256_loadu_ps(accumulators[token].data());
-                std::array<float, 4> min_correction{};
-                q4k_r4_accumulate_token(
-                    prepared, activation, accumulator, min_correction);
-                _mm256_storeu_ps(accumulators[token].data(), accumulator);
-                for (std::size_t row = 0; row < 4U; ++row) {
-                    minimum_totals[token][row] +=
-                        prepared.dmin[row] * activation.scale * min_correction[row];
-                }
-            }
+            q4k_r4_accumulate_batch(
+                prepared, activations, blocks_per_row, block,
+                accumulators, minimum_totals);
+
         }
 
         for (std::size_t token = 0; token < batch_size; ++token) {
