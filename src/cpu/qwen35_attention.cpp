@@ -150,7 +150,13 @@ void run_feed_forward(
 }
 
 void run_feed_forward_batch(
-    Qwen35WeightStore& weights,#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    Qwen35WeightStore& weights,
+    std::size_t layer_index,
+    const Qwen35Config& config,
+    std::span<const float> residual,
+    std::size_t batch_size,
+    std::span<float> output) {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
     using FfnProfileClock = std::chrono::steady_clock;
     const auto ffn_total_started = FfnProfileClock::now();
     auto ffn_phase_started = ffn_total_started;
@@ -159,12 +165,6 @@ void run_feed_forward_batch(
     double ffn_swiglu_ms = 0.0;
     double ffn_down_ms = 0.0;
 #endif
-
-    std::size_t layer_index,
-    const Qwen35Config& config,
-    std::span<const float> residual,
-    std::size_t batch_size,
-    std::span<float> output) {
     const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
     if (batch_size == 0 || embedding > std::numeric_limits<std::size_t>::max() / batch_size
