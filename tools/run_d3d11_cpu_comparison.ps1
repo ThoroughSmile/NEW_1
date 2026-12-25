@@ -120,7 +120,8 @@ try {
     New-Item -ItemType Directory -Force -Path $modelDirectory | Out-Null
     $modelName = "Qwen3.5-0.8B.Q4_K_M.gguf"
     $modelPath = Join-Path $modelDirectory $modelName
-    $modelUrl = "https://huggingface.co/mradermacher/Qwen3.5-0.8B-GGUF/resolve/main/$modelName?download=true"
+    $modelUrl = "https://huggingface.co/mradermacher/Qwen3.5-0.8B-GGUF/resolve/main/$modelName"
+    $expectedModelSha256 = "2c49cd8cb9c15a451dd6087b8ae9676f1fc2556501bb0717cc1ba3fcae413c27"
     Write-Host "Downloading the Qwen3.5 0.8B Q4_K_M test model..."
     & curl.exe -fL --retry 3 --retry-delay 2 --connect-timeout 30 -o $modelPath $modelUrl
     if ($LASTEXITCODE -ne 0) { throw "Could not download the Qwen3.5 GGUF test model." }
@@ -130,6 +131,9 @@ try {
     Write-Summary "Model: $modelName"
     Write-Summary "Model bytes: $($modelInfo.Length)"
     Write-Summary "Model SHA-256: $modelSha256"
+    if ($modelSha256 -ne $expectedModelSha256) {
+        throw "Qwen3.5 test model SHA-256 mismatch. Expected $expectedModelSha256; received $modelSha256."
+    }
 
     # Prefer physical D3D11 hardware when exposed by the runner; otherwise
     # explicitly test the WARP software adapter and label the result accordingly.
