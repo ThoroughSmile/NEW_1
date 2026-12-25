@@ -390,13 +390,6 @@ void qwen35_ssm_conv_prefill_f32(
     }
 
     require_finite(input, "SSM convolution prefill input");
-    // The prompt caller reuses its projected QKV storage as convolution
-    // output. Keep the original raw input for later causal windows and history.
-    std::vector<float> input_copy;
-    if (input.data() == output.data()) {
-        input_copy.assign(input.begin(), input.end());
-        input = input_copy;
-    }
 #if INFERENCE_HAS_AVX2_KERNEL
     static const CpuCapabilities capabilities = detect_cpu_capabilities();
     if (capabilities.avx2 == FeatureSupport::Supported

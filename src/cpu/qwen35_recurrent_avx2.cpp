@@ -414,11 +414,14 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
     Qwen35ConvState& state,
     std::span<float> output) {
     constexpr std::size_t history_size = 3U;
+    constexpr std::size_t token_tile = 8U;
     const std::size_t channels = state.channels;
+    const bool in_place = input.data() == output.data();
+
     auto& pool = CpuThreadPool::instance();
     pool.parallel_for(channels, 8U, [&](std::size_t begin, std::size_t end) {
         for (std::size_t channel = begin; channel < end; ++channel) {
-            const float old_history[history_size] = {
+            float carry[history_size] = {
                 state.values[channel],
                 state.values[channels + channel],
                 state.values[2U * channels + channel]
@@ -430,60 +433,112 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
             const float weight3 = weights[3U * channels];
             const std::size_t offset = channel * batch_size;
 
-            // The first three prompt positions draw their older taps from
-            // the incoming history. Once position 3 is reached, all four
-            // taps are contiguous in the prompt's channel-major time row.
-            const std::size_t prefix_tokens = std::min(batch_size, history_size);
-            for (std::size_t token = 0; token < prefix_tokens; ++token) {
-                const float tap0 = old_history[token];
-                const float tap1 = token + 1U < history_size
-                    ? old_history[token + 1U] : input[offset + token - 2U];
-                const float tap2 = token + 2U < history_size
-                    ? old_history[token + 2U] : input[offset + token - 1U];
-                float sum = 0.0F;
-                sum += tap0 * weight0;
-                sum += tap1 * weight1;
-                sum += tap2 * weight2;
-                sum += input[offset + token] * weight3;
-                output[offset + token] = sum;
+            if (in_place) {
+                // Three prior inputs plus the next eight raw samples form an
+                // 11-float window. Copy the next tile before writing outputs,
+                // then retain its last three raw values for the next tile.
+                alignas(32) float rolling[history_size + token_tile];
+                const __m256 w0 = _mm256_set1_ps(weight0);
+                const __m256 w1 = _mm256_set1_ps(weight1);
+                const __m256 w2 = _mm256_set1_ps(weight2);
+                const __m256 w3 = _mm256_set1_ps(weight3);
+                for (std::size_t token = 0; token + token_tile <= batch_size;
+                     token += token_tile) {
+                    rolling[0] = carry[0];
+                    rolling[1] = carry[1];
+                    rolling[2] = carry[2];
+                    for (std::size_t i = 0; i < token_tile; ++i) {
+                        rolling[history_size + i] = input[offset + token + i];
+                    }
+
+                    const __m256 x0 = _mm256_loadu_ps(rolling + 0U);
+                    const __m256 x1 = _mm256_loadu_ps(rolling + 1U);
+                    const __m256 x2 = _mm256_loadu_ps(rolling + 2U);
+                    const __m256 x3 = _mm256_loadu_ps(rolling + 3U);
+                    __m256 sum = _mm256_mul_ps(x0, w0);
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
+                    _mm256_storeu_ps(output.data() + offset + token, sum);
+
+                    carry[0] = rolling[history_size + 5U];
+                    carry[1] = rolling[history_size + 6U];
+                    carry[2] = rolling[history_size + 7U];
+                }
+
+                // Scalar tail, reading each raw input before overwriting it.
+                const std::size_t tail_start = (batch_size / token_tile) * token_tile;
+                for (std::size_t token = tail_start; token < batch_size; ++token) {
+                    const float current = input[offset + token];
+                    float sum = 0.0F;
+                    sum += carry[0] * weight0;
+                    sum += carry[1] * weight1;
+                    sum += carry[2] * weight2;
+                    sum += current * weight3;
+                    output[offset + token] = sum;
+                    carry[0] = carry[1];
+                    carry[1] = carry[2];
+                    carry[2] = current;
+                }
+            } else {
+                // Out-of-place path: the original input remains available for
+                // shifted AVX2 windows across all prompt tokens.
+                const std::size_t prefix_tokens = std::min(batch_size, history_size);
+                for (std::size_t token = 0; token < prefix_tokens; ++token) {
+                    const float tap0 = carry[token];
+                    const float tap1 = token + 1U < history_size
+                        ? carry[token + 1U] : input[offset + token - 2U];
+                    const float tap2 = token + 2U < history_size
+                        ? carry[token + 2U] : input[offset + token - 1U];
+                    float sum = 0.0F;
+                    sum += tap0 * weight0;
+                    sum += tap1 * weight1;
+                    sum += tap2 * weight2;
+                    sum += input[offset + token] * weight3;
+                    output[offset + token] = sum;
+                }
+
+                std::size_t token = history_size;
+                const __m256 w0 = _mm256_set1_ps(weight0);
+                const __m256 w1 = _mm256_set1_ps(weight1);
+                const __m256 w2 = _mm256_set1_ps(weight2);
+                const __m256 w3 = _mm256_set1_ps(weight3);
+                for (; token + 7U < batch_size; token += token_tile) {
+                    const __m256 x0 = _mm256_loadu_ps(input.data() + offset + token - 3U);
+                    const __m256 x1 = _mm256_loadu_ps(input.data() + offset + token - 2U);
+                    const __m256 x2 = _mm256_loadu_ps(input.data() + offset + token - 1U);
+                    const __m256 x3 = _mm256_loadu_ps(input.data() + offset + token);
+                    __m256 sum = _mm256_mul_ps(x0, w0);
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
+                    sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
+                    _mm256_storeu_ps(output.data() + offset + token, sum);
+                }
+                for (; token < batch_size; ++token) {
+                    float sum = 0.0F;
+                    sum += input[offset + token - 3U] * weight0;
+                    sum += input[offset + token - 2U] * weight1;
+                    sum += input[offset + token - 1U] * weight2;
+                    sum += input[offset + token] * weight3;
+                    output[offset + token] = sum;
+                }
+
+                const std::size_t saved_count = std::min(batch_size, history_size);
+                const std::size_t input_start = batch_size - saved_count;
+                float input_tail[history_size]{};
+                for (std::size_t i = 0; i < saved_count; ++i) {
+                    input_tail[history_size - saved_count + i] =
+                        input[offset + input_start + i];
+                }
+                const std::size_t retained_old = history_size - saved_count;
+                for (std::size_t row = 0; row < history_size; ++row) {
+                    carry[row] =
+                        row < retained_old ? carry[row + saved_count] : input_tail[row];
+                }
             }
 
-            std::size_t token = history_size;
-            const __m256 w0 = _mm256_set1_ps(weight0);
-            const __m256 w1 = _mm256_set1_ps(weight1);
-            const __m256 w2 = _mm256_set1_ps(weight2);
-            const __m256 w3 = _mm256_set1_ps(weight3);
-            for (; token + 7U < batch_size; token += 8U) {
-                const __m256 x0 = _mm256_loadu_ps(input.data() + offset + token - 3U);
-                const __m256 x1 = _mm256_loadu_ps(input.data() + offset + token - 2U);
-                const __m256 x2 = _mm256_loadu_ps(input.data() + offset + token - 1U);
-                const __m256 x3 = _mm256_loadu_ps(input.data() + offset + token);
-                __m256 sum = _mm256_mul_ps(x0, w0);
-                sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
-                sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
-                sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
-                _mm256_storeu_ps(output.data() + offset + token, sum);
-            }
-            for (; token < batch_size; ++token) {
-                float sum = 0.0F;
-                sum += input[offset + token - 3U] * weight0;
-                sum += input[offset + token - 2U] * weight1;
-                sum += input[offset + token - 1U] * weight2;
-                sum += input[offset + token] * weight3;
-                output[offset + token] = sum;
-            }
-
-            const std::size_t saved_count = std::min(batch_size, history_size);
-            const std::size_t input_start = batch_size - saved_count;
-            float input_tail[history_size]{};
-            for (std::size_t i = 0; i < saved_count; ++i) {
-                input_tail[history_size - saved_count + i] =
-                    input[offset + input_start + i];
-            }
-            const std::size_t retained_old = history_size - saved_count;
             for (std::size_t row = 0; row < history_size; ++row) {
-                state.values[row * channels + channel] =
-                    row < retained_old ? old_history[row + saved_count] : input_tail[row];
+                state.values[row * channels + channel] = carry[row];
             }
         }
     });
