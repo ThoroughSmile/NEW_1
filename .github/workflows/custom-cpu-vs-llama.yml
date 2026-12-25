@@ -79,20 +79,39 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
-          import re
           from pathlib import Path
 
           p = Path("src/cpu/operators_f32.cpp")
           source = p.read_text(encoding="utf-8")
+          newline = chr(10)
           if "#include <atomic>" not in source:
-              source = source.replace("#include <algorithm>", "#include <algorithm>\\n#include <atomic>", 1)
-          if '#include "inference/cpu/cpu_thread_pool.hpp"' not in source:
+              source = source.replace("#include <algorithm>", "#include <algorithm>" + newline + "#include <atomic>", 1)
+          thread_pool_include = '#include "inference/cpu/cpu_thread_pool.hpp"'
+          if thread_pool_include not in source:
               anchor = '#include "inference/cpu/cpu_features.hpp"'
               if anchor not in source:
                   raise SystemExit("SwiGLU thread-pool include anchor not found")
-              source = source.replace(anchor, anchor + "\\n#include \\"inference/cpu/cpu_thread_pool.hpp\\"", 1)
+              source = source.replace(anchor, anchor + newline + thread_pool_include, 1)
 
-          pattern = r"void swiglu_f32\\(.*?^\\}"
+          fn_start = source.find("void swiglu_f32(")
+          if fn_start < 0:
+              raise SystemExit("swiglu_f32 function not found")
+          brace_start = source.find("{", fn_start)
+          if brace_start < 0:
+              raise SystemExit("swiglu_f32 opening brace not found")
+          depth = 0
+          fn_end = -1
+          for position in range(brace_start, len(source)):
+              if source[position] == "{":
+                  depth += 1
+              elif source[position] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      fn_end = position + 1
+                      break
+          if fn_end < 0:
+              raise SystemExit("swiglu_f32 closing brace not found")
+
           replacement = r'''void swiglu_f32(std::span<const float> gate, std::span<const float> up, std::span<float> output) {
               require_equal_sizes(gate.size(), up.size(), "SwiGLU up");
               require_equal_sizes(gate.size(), output.size(), "SwiGLU output");
@@ -144,15 +163,13 @@ jobs:
               require_finite(up, "SwiGLU up");
               for (std::size_t i = 0; i < gate.size(); ++i) output[i] = (gate[i] * sigmoid_value(gate[i])) * up[i];
           }'''
-          updated, count = re.subn(pattern, lambda _: replacement, source, count=1, flags=re.MULTILINE | re.DOTALL)
-          if count != 1:
-              raise SystemExit("Could not locate complete swiglu_f32 function after native optimization patch")
-          p.write_text(updated, encoding="utf-8")
+          source = source[:fn_start] + replacement + source[fn_end:]
+          p.write_text(source, encoding="utf-8")
 
           p = Path("tests/test_operators_f32.cpp")
           tests = p.read_text(encoding="utf-8")
           if "#include <vector>" not in tests:
-              tests = tests.replace("#include <string>", "#include <string>\\n#include <vector>", 1)
+              tests = tests.replace("#include <string>", "#include <string>" + newline + "#include <vector>", 1)
           test_fn = r'''
           void test_swiglu_large_prompt_parallel_and_in_place() {
               constexpr std::size_t count = 131073U;
@@ -163,9 +180,8 @@ jobs:
               }
               inference::swiglu_f32(gate, up, output);
               for (std::size_t i = 0; i < count; ++i) {
-                  const float e = std::exp(-gate[i]);
                   const float sigmoid = gate[i] >= 0.0F
-                      ? 1.0F / (1.0F + e)
+                      ? 1.0F / (1.0F + std::exp(-gate[i]))
                       : std::exp(gate[i]) / (1.0F + std::exp(gate[i]));
                   near(output[i], (gate[i] * sigmoid) * up[i], 2.0e-5F,
                        "large prompt SwiGLU agrees with scalar reference");
@@ -190,14 +206,13 @@ jobs:
               main = tests.find("int main(){")
               if main < 0:
                   raise SystemExit("Could not find operator test main")
-              tests = tests[:main] + test_fn + "\\n" + tests[main:]
-              main = tests.find("int main(){try{")
-              if main < 0:
-                  raise SystemExit("Could not find operator test try block")
+              tests = tests[:main] + test_fn + newline + tests[main:]
               marker = "int main(){try{"
+              if marker not in tests:
+                  raise SystemExit("Could not find operator test try block")
               tests = tests.replace(marker, marker + "test_swiglu_large_prompt_parallel_and_in_place();", 1)
           p.write_text(tests, encoding="utf-8")
-          print("Applied parallel SwiGLU + pre-validation and large/in-place/invalid-input regression tests.")
+          print("Applied parallel SwiGLU + pre-validation and large/in-place/invalid-input tests.")
           PY
 
       - name: Build the NEW_1 custom CPU engine
