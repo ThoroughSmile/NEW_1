@@ -1084,8 +1084,10 @@ void q6k_rows_r4_q8k_batched(
     const __m256i scale_shuffle =
         _mm256_load_si256(reinterpret_cast<const __m256i*>(shuffle_bytes));
 
+    // Allocate worker-local token accumulators once, then reuse them for
+    // every four-row weight group instead of allocating once per group.
+    std::vector<std::array<float, 8>> accumulators(batch_size);
     for (std::size_t group = group_begin; group < group_end; ++group) {
-        std::vector<std::array<float, 8>> accumulators(batch_size);
         for (auto& accumulator : accumulators) accumulator.fill(0.0F);
         const std::size_t group_offset = group * r4_group_bytes;
 
