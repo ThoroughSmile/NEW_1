@@ -435,10 +435,15 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
             // taps are contiguous in the prompt's channel-major time row.
             const std::size_t prefix_tokens = std::min(batch_size, history_size);
             for (std::size_t token = 0; token < prefix_tokens; ++token) {
+                const float tap0 = old_history[token];
+                const float tap1 = token + 1U < history_size
+                    ? old_history[token + 1U] : input[offset + token - 2U];
+                const float tap2 = token + 2U < history_size
+                    ? old_history[token + 2U] : input[offset + token - 1U];
                 float sum = 0.0F;
-                sum += old_history[token] * weight0;
-                sum += old_history[token + 1U] * weight1;
-                sum += old_history[token + 2U] * weight2;
+                sum += tap0 * weight0;
+                sum += tap1 * weight1;
+                sum += tap2 * weight2;
                 sum += input[offset + token] * weight3;
                 output[offset + token] = sum;
             }
