@@ -43,6 +43,58 @@ bool valid_shape(
         && payload.size() == row_bytes * rows;
 }
 
+// NEW_1 stores activations as [feature][token], while ggml matrix operations
+// consume [token][feature]. Tile both directions so each source and destination
+// working set remains cache-local instead of performing full-matrix strided
+// reads/writes for every projection.
+constexpr std::size_t kTransposeTile = 32U;
+
+void transpose_feature_major_to_token_major(
+    std::span<const float> source,
+    std::span<float> destination,
+    std::size_t features,
+    std::size_t tokens) {
+    for (std::size_t feature_begin = 0; feature_begin < features;
+         feature_begin += kTransposeTile) {
+        const std::size_t feature_end =
+            feature_begin + std::min(kTransposeTile, features - feature_begin);
+        for (std::size_t token_begin = 0; token_begin < tokens;
+             token_begin += kTransposeTile) {
+            const std::size_t token_end =
+                token_begin + std::min(kTransposeTile, tokens - token_begin);
+            for (std::size_t feature = feature_begin; feature < feature_end; ++feature) {
+                const float* input_row = source.data() + feature * tokens;
+                for (std::size_t token = token_begin; token < token_end; ++token) {
+                    destination[token * features + feature] = input_row[token];
+                }
+            }
+        }
+    }
+}
+
+void transpose_token_major_to_feature_major(
+    std::span<const float> source,
+    std::span<float> destination,
+    std::size_t features,
+    std::size_t tokens) {
+    for (std::size_t token_begin = 0; token_begin < tokens;
+         token_begin += kTransposeTile) {
+        const std::size_t token_end =
+            token_begin + std::min(kTransposeTile, tokens - token_begin);
+        for (std::size_t feature_begin = 0; feature_begin < features;
+             feature_begin += kTransposeTile) {
+            const std::size_t feature_end =
+                feature_begin + std::min(kTransposeTile, features - feature_begin);
+            for (std::size_t token = token_begin; token < token_end; ++token) {
+                const float* input_row = source.data() + token * features;
+                for (std::size_t feature = feature_begin; feature < feature_end; ++feature) {
+                    destination[feature * tokens + token] = input_row[feature];
+                }
+            }
+        }
+    }
+}
+
 struct UpstreamCpuExecutor {
     ggml_threadpool* threadpool{nullptr};
     ggml_context* context{nullptr};
@@ -299,12 +351,8 @@ bool ggml_cpu_matmul(
         // [K, N] tensors store each token's K features contiguously.
         auto& ggml_input = executor.input_scratch;
         ggml_input.resize(input.size());
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            for (std::size_t feature = 0; feature < input_features; ++feature) {
-                ggml_input[token * input_features + feature] =
-                    input[feature * batch_size + token];
-            }
-        }
+        transpose_feature_major_to_token_major(
+            input, ggml_input, input_features, batch_size);
         activation->data = ggml_input.data();
 
         auto* projected = ggml_mul_mat(ctx, weight, activation);
@@ -321,12 +369,8 @@ bool ggml_cpu_matmul(
 
         // ggml output is token-major/row-inner; transpose back to NEW_1's
         // feature-major/token-inner activation layout.
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            for (std::size_t row = 0; row < output_features; ++row) {
-                output[row * batch_size + token] =
-                    result[token * output_features + row];
-            }
-        }
+        transpose_token_major_to_feature_major(
+            result, output, output_features, batch_size);
         report_upstream_kernel_use();
         return true;
     } catch (...) {
@@ -384,12 +428,8 @@ bool ggml_cpu_matmul_concat(
 
         auto& ggml_input = executor.input_scratch;
         ggml_input.resize(input.size());
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            for (std::size_t feature = 0; feature < input_features; ++feature) {
-                ggml_input[token * input_features + feature] =
-                    input[feature * batch_size + token];
-            }
-        }
+        transpose_feature_major_to_token_major(
+            input, ggml_input, input_features, batch_size);
         activation->data = ggml_input.data();
         first_weight->data = const_cast<std::byte*>(first_weights.data());
         second_weight->data = const_cast<std::byte*>(second_weights.data());
@@ -412,16 +452,11 @@ bool ggml_cpu_matmul_concat(
 
         if (!compute_graph(executor, graph)) return false;
 
-        for (std::size_t token = 0; token < batch_size; ++token) {
-            for (std::size_t row = 0; row < first_rows; ++row) {
-                output[row * batch_size + token] =
-                    first_result[token * first_rows + row];
-            }
-            for (std::size_t row = 0; row < second_rows; ++row) {
-                output[first_output_count + row * batch_size + token] =
-                    second_result[token * second_rows + row];
-            }
-        }
+        transpose_token_major_to_feature_major(
+            first_result, output.first(first_output_count), first_rows, batch_size);
+        transpose_token_major_to_feature_major(
+            second_result, output.subspan(first_output_count),
+            second_rows, batch_size);
         report_upstream_kernel_use();
         return true;
     } catch (...) {
