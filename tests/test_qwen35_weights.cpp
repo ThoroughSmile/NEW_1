@@ -1633,15 +1633,18 @@ void test_q4k_concatenated_projection_matches_two_linear_calls() {
     require(fused_weights.decoded_bytes() == 0U,
             "concatenated Q4_K projections keep both weights quantized");
     const auto capabilities = inference::detect_cpu_capabilities();
-    if (fused_weights.upstream_ggml_cpu_matmul_enabled() && batch_size >= 8U) {
-        require(fused_weights.q4k_interleaved8_cached_bytes() == 0U,
-                "upstream ggml batched GEMM does not populate the custom Q4_K repacking cache");
-    } else if (capabilities.avx2 == inference::FeatureSupport::Supported
-               && capabilities.fma == inference::FeatureSupport::Supported
-               && capabilities.f16c == inference::FeatureSupport::Supported) {
-        require(fused_weights.q4k_interleaved8_cached_bytes()
-                    == model.tensor_storage.size(),
-                "joined Q4_K projection weights are repacked once and cached together");
+    if (capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported) {
+        if (batch_size >= 64U) {
+            require(fused_weights.q4k_tiled_pair_cached_bytes()
+                        == model.tensor_storage.size(),
+                    "long-batch fused Q4_K projections cache one joined tiled payload");
+        } else {
+            require(fused_weights.q4k_interleaved8_cached_bytes()
+                        == model.tensor_storage.size(),
+                    "medium-batch fused Q4_K projections cache one joined interleaved payload");
+        }
     }
 }
 

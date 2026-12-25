@@ -69,6 +69,9 @@ public:
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
         return q4k_interleaved8_cached_bytes_;
     }
+    [[nodiscard]] std::uint64_t q4k_tiled_pair_cached_bytes() const noexcept {
+        return q4k_tiled_pair_cached_bytes_;
+    }
     [[nodiscard]] std::uint64_t q6k_interleaved4_cached_bytes() const noexcept {
         return q6k_interleaved4_cached_bytes_;
     }
