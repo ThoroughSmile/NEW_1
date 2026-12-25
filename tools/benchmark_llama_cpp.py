@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse,os,pathlib,subprocess,sys
 from typing import Sequence
 REPO="https://github.com/ggml-org/llama.cpp.git"
-SHA="d0a75b311e636c2aee571ba7ef0b555a60370523"
+SHA="d5805a310531ead22814f7be4c148252bb0bcb4b"
 def run(cmd:Sequence[str],cwd:pathlib.Path|None=None)->str:
     shown=" ".join(f'"{x}"' if " " in x else x for x in cmd);print("RUN: "+shown,flush=True)
     p=subprocess.run(list(cmd),cwd=str(cwd) if cwd else None,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,check=False)
