@@ -1,6 +1,13 @@
 #include "inference/model/qwen35_weights.hpp"
 
 #include "inference/cpu/matmul_f32.hpp"
+
+#ifndef INFERENCE_HAS_GGML_CPU_MATMUL
+#define INFERENCE_HAS_GGML_CPU_MATMUL 0
+#endif
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+#include "inference/cpu/ggml_cpu_matmul.hpp"
+#endif
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/model/dequantize.hpp"
 #include "inference/vulkan/ggml_vulkan_linear.hpp"
@@ -261,6 +268,18 @@ void Qwen35WeightStore::linear_concat(
         && batch_size >= vulkan_linear_backend_->minimum_batch_size()
         && vulkan_linear_backend_->try_linear_concat(
             first_weight_name, second_weight_name, input, batch_size, output)) {
+        return;
+    }
+#endif
+
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+    if (batch_size >= 8U
+        && ggml_cpu_matmul_concat(
+            model_.tensor_payload(*first), first->ggml_type,
+            first_rows,
+            model_.tensor_payload(*second), second->ggml_type,
+            second_rows,
+            input_features, input, batch_size, output, first_output_count, 4)) {
         return;
     }
 #endif
@@ -547,6 +566,18 @@ void Qwen35WeightStore::linear(
             && batch_size >= vulkan_linear_backend_->minimum_batch_size()
             && vulkan_linear_backend_->try_linear(
                 weight_name, input, batch_size, output)) {
+            return;
+        }
+#endif
+
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+        // For batched prompt projections, use the mature ggml CPU GEMM path.
+        // Keep NEW_1's measured AVX2 matvec kernels for single-token decode.
+        if (batch_size >= 8U
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
             return;
         }
 #endif

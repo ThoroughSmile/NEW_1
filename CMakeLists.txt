@@ -13,6 +13,7 @@ option(INFERENCE_BUILD_RUNTIME "Build the native model-inference runtime and CLI
 option(INFERENCE_ENABLE_VULKAN "Build the Vulkan discovery backend when the SDK is available" ON)
 option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x86" ON)
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
+option(INFERENCE_USE_GGML_CPU_MATMUL "Use upstream ggml CPU kernels for batched quantized projections in the custom Qwen3.5 graph" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build a complete upstream llama.cpp runtime" OFF)
 option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for AMD Radeon / Intel GPU execution" OFF)
 option(INFERENCE_LLAMA_CPP_D3D11 "Use the pinned Direct3D 11 llama.cpp backend on Windows instead of Vulkan" OFF)
@@ -576,4 +577,22 @@ if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
                     llama-bench)
         endif()
     endif()
+endif()
+
+
+# Optional upstream CPU matrix kernels inside NEW_1's own Qwen3.5 graph.
+# The model graph, recurrent state, sampling, tokenizer and server remain NEW_1;
+# ggml supplies the optimized quantized CPU MUL_MAT implementation.
+if(INFERENCE_USE_GGML_CPU_MATMUL)
+    if(NOT INFERENCE_BUILD_LLAMA_CPP_BACKEND OR NOT TARGET ggml-cpu)
+        message(FATAL_ERROR
+            "INFERENCE_USE_GGML_CPU_MATMUL requires INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON with the CPU backend enabled")
+    endif()
+    target_sources(inference_core PRIVATE src/cpu/ggml_cpu_matmul.cpp)
+    target_include_directories(inference_core PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
+    target_link_libraries(inference_core PRIVATE ggml ggml-cpu)
+    target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_CPU_MATMUL=1)
+else()
+    target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_GGML_CPU_MATMUL=0)
 endif()
