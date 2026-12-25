@@ -413,5 +413,4 @@ void test_invalid_shapes_are_rejected() {
     require(rejected,"GDN beta/head count mismatch rejected");
 }
 }
-int main(){
-    test_ssm_conv_batch_matches_token_steps();try{test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_ssm_conv_batch_matches_token_steps();test_gdn_parallel_prefill_matches_sequential_tokens();test_gdn_128_tiled_prefill_matches_sequential_tokens();test_gdn_single_head_update_and_decay();test_gdn_wide_state_matches_scalar_reference();test_gdn_head_independence_and_reset();test_causal_depthwise_convolution_state();test_wide_ssm_convolution_matches_scalar_reference();test_invalid_shapes_are_rejected();std::cout<<"Qwen3.5 recurrent operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -423,40 +423,58 @@ void qwen35_ssm_conv_prefill_f32_avx2_unchecked(
                 state.values[channels + channel],
                 state.values[2U * channels + channel]
             };
+            const float* weights = packed_kernel_weights.data() + channel;
+            const float weight0 = weights[0U * channels];
+            const float weight1 = weights[1U * channels];
+            const float weight2 = weights[2U * channels];
+            const float weight3 = weights[3U * channels];
+            const std::size_t offset = channel * batch_size;
+
+            // The first three prompt positions draw their older taps from
+            // the incoming history. Once position 3 is reached, all four
+            // taps are contiguous in the prompt's channel-major time row.
+            const std::size_t prefix_tokens = std::min(batch_size, history_size);
+            for (std::size_t token = 0; token < prefix_tokens; ++token) {
+                float sum = 0.0F;
+                sum += old_history[token] * weight0;
+                sum += old_history[token + 1U] * weight1;
+                sum += old_history[token + 2U] * weight2;
+                sum += input[offset + token] * weight3;
+                output[offset + token] = sum;
+            }
+
+            std::size_t token = history_size;
+            const __m256 w0 = _mm256_set1_ps(weight0);
+            const __m256 w1 = _mm256_set1_ps(weight1);
+            const __m256 w2 = _mm256_set1_ps(weight2);
+            const __m256 w3 = _mm256_set1_ps(weight3);
+            for (; token + 7U < batch_size; token += 8U) {
+                const __m256 x0 = _mm256_loadu_ps(input.data() + offset + token - 3U);
+                const __m256 x1 = _mm256_loadu_ps(input.data() + offset + token - 2U);
+                const __m256 x2 = _mm256_loadu_ps(input.data() + offset + token - 1U);
+                const __m256 x3 = _mm256_loadu_ps(input.data() + offset + token);
+                __m256 sum = _mm256_mul_ps(x0, w0);
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(x1, w1));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(x2, w2));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(x3, w3));
+                _mm256_storeu_ps(output.data() + offset + token, sum);
+            }
+            for (; token < batch_size; ++token) {
+                float sum = 0.0F;
+                sum += input[offset + token - 3U] * weight0;
+                sum += input[offset + token - 2U] * weight1;
+                sum += input[offset + token - 1U] * weight2;
+                sum += input[offset + token] * weight3;
+                output[offset + token] = sum;
+            }
 
             const std::size_t saved_count = std::min(batch_size, history_size);
             const std::size_t input_start = batch_size - saved_count;
             float input_tail[history_size]{};
             for (std::size_t i = 0; i < saved_count; ++i) {
                 input_tail[history_size - saved_count + i] =
-                    input[channel * batch_size + input_start + i];
+                    input[offset + input_start + i];
             }
-
-            const float* weights = packed_kernel_weights.data() + channel;
-            const float weight0 = weights[0U * channels];
-            const float weight1 = weights[1U * channels];
-            const float weight2 = weights[2U * channels];
-            const float weight3 = weights[3U * channels];
-            float prefix = 0.0F;
-            prefix += old_history[0] * weight0;
-            prefix += old_history[1] * weight1;
-            prefix += old_history[2] * weight2;
-
-            const std::size_t offset = channel * batch_size;
-            const __m256 prefix_vector = _mm256_set1_ps(prefix);
-            const __m256 final_weight = _mm256_set1_ps(weight3);
-            std::size_t token = 0;
-            for (; token + 7U < batch_size; token += 8U) {
-                const __m256 current = _mm256_loadu_ps(input.data() + offset + token);
-                const __m256 product = _mm256_mul_ps(current, final_weight);
-                _mm256_storeu_ps(
-                    output.data() + offset + token,
-                    _mm256_add_ps(prefix_vector, product));
-            }
-            for (; token < batch_size; ++token) {
-                output[offset + token] = prefix + input[offset + token] * weight3;
-            }
-
             const std::size_t retained_old = history_size - saved_count;
             for (std::size_t row = 0; row < history_size; ++row) {
                 state.values[row * channels + channel] =
