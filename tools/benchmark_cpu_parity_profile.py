@@ -102,7 +102,7 @@ def main() -> int:
                 raise RuntimeError("Upstream GGML Gated DeltaNet prefill was never used.")
             # Preserve profiling output in the CI log and parity report artifact.
             for line in custom_output.splitlines():
-                if line.startswith(("KERNEL_PROFILE_", "FFN_PROFILE_", "GDN_PROFILE_", "NEW1_GGML_")):
+                if line.startswith(("KERNEL_PROFILE_", "QWEN_LAYER_PROFILE", "QWEN_FFN_PROFILE", "NEW1_GGML_")):
                     print(f"{label}_{line}", flush=True)
             token_match = re.search(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", custom_output, re.MULTILINE)
             if not token_match:
