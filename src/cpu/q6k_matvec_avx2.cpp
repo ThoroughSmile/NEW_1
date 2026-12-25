@@ -1350,4 +1350,67 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
     }
 }
 
+
+void ggml_q6_k_matmul_interleaved4_f32_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U || columns % 256U != 0U
+        || batch_size < 8U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q6_K_R4 batched matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(14U, rows * columns);
+    if (!required || repacked.size() != *required) {
+        throw std::invalid_argument("Q6_K_R4 batched matrix payload size is invalid.");
+    }
+
+    const std::size_t blocks_per_row = columns / 256U;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+        throw std::invalid_argument("Q6_K_R4 activation count overflows size_t.");
+    }
+    const std::size_t activation_count = batch_size * blocks_per_row;
+    std::vector<QuantizedQ8KBlock> activations(activation_count);
+    std::vector<float> activation_column(columns);
+    for (std::size_t token = 0; token < batch_size; ++token) {
+        for (std::size_t feature = 0; feature < columns; ++feature) {
+            const float value = input[feature * batch_size + token];
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Q6_K_R4 batched input contains a non-finite activation.");
+            }
+            activation_column[feature] = value;
+        }
+        const auto packed = quantize_q8k(activation_column);
+        std::copy(
+            packed.begin(), packed.end(),
+            activations.begin() + static_cast<std::ptrdiff_t>(token * blocks_per_row));
+    }
+
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t groups = rows / 4U;
+    const std::size_t operations = rows * columns;
+    if (pool.concurrency() > 1U && operations >= 750'000U
+        && groups >= pool.concurrency() * 2U) {
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (groups + pool.concurrency() * 4U - 1U)
+                / (pool.concurrency() * 4U));
+        pool.parallel_for(groups, grain, [&](std::size_t begin, std::size_t end) {
+            q6k_rows_r4_q8k_batched(
+                repacked, rows, columns, activations,
+                batch_size, output, begin, end);
+        });
+    } else {
+        q6k_rows_r4_q8k_batched(
+            repacked, rows, columns, activations,
+            batch_size, output, 0U, groups);
+    }
+}
+
 } // namespace inference
