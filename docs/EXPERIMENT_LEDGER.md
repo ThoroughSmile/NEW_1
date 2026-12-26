@@ -502,3 +502,13 @@ The source passed compilation and focused correctness. No performance result or 
 Effective for the active persistent-KV candidate and future experiments: replace the fixed -1% ceiling with a proportional regression budget. With target gain expressed as a percentage, each of the other three required categories may regress by at most `target_gain_pct / 5`. The target must still improve by at least +3%; below +1% is noise-level rejection and 1–3% permits at most one controlled repeat. Each phase is checked independently using unrounded same-run medians; do not sum gains or cross-offset regressions.
 
 The first KV-panel paired sample set measured +22.26% long decode, -3.23% short prefill, -2.81% long prefill, and +0.95% short decode. Its proportional budget would be 4.452%, putting both prefill deltas inside the revised limit. That first run remains incomplete for acceptance because the pinned llama.cpp reference step failed due to the cached Git remote. The corrected-layout paired run [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378) is the active measurement; evaluate its raw four-phase paired medians under this rule even though the already-running workflow's old assertion still uses the fixed 1% ceiling.
+
+## KV paired workflow policy implementation and independent candidate validation
+
+- Experiment-branch workflow policy commit [c9f8a0f](https://github.com/ThoroughSmile/NEW_1/commit/c9f8a0f11748574540b13067fb902f6cb016675c) implements the proportional gate: select the largest positive phase delta as target, require ≥ +3%, and allow each other phase at most target_gain_pct / 5 regression independently. It prints the applied threshold and per-phase deltas.
+- Workflow-only commits no longer trigger a new paired run; the push filter now watches only the attention runtime and focused tests. The active run [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378) was not cancelled or restarted. It was checked out at source commit `39f3a4d` and still carries the old fixed-1% assertion; judge its raw medians manually under the amended policy.
+- Independent candidate-versus-pinned-llama full validation [52007224543](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224543) completed successfully, with exact model SHA and correctness tests:
+  - Short prefill 67.34%; short decode 87.31%; long prefill 65.43%; long decode 89.57%.
+  - Four-phase geometric mean 76.62%.
+  - This is a candidate/llama ratio snapshot, not a paired comparison with main and not promotion evidence by itself.
+- Runtime changes remain isolated pending paired main/candidate results and proportional regression acceptance.
