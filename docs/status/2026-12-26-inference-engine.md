@@ -292,3 +292,10 @@ The backend-enabled full run [51922679546](https://github.com/ThoroughSmile/NEW_
 The isolated batch-one Q6_K output-head graph route was rejected by paired run [51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625): -8.95% decode. It will not be retested.
 
 The next investigation bypasses the per-token ggml graph completely and calls the pinned Q6_K×Q8_K AVX2 dot function directly for each output row, with one shared activation quantization and NEW_1's persistent row scheduler. The native R4 kernel remains the fallback. Its single paired acceptance test requires +3% decode and no worse than -1% prefill. Exact hypothesis, fingerprints, and no-repeat rules are in the experiment ledger.
+
+
+## Direct Q6_K output-head vecdot — validation in progress
+
+Candidate commit `9b5ae01` adds a separate opt-in direct AVX2 Q6_K × Q8_K row-dot path for `token_embd.weight` at batch size one. It quantizes the activation once, then calls the pinned ggml row-dot directly across output rows using NEW_1's worker pool. It does not enable ggml graph projection or alter prefill. The native R4 implementation remains the fallback.
+
+Full validation: [51924080096](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080096). Paired main-vs-candidate: [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194). Both are currently building. The acceptance gate remains +3% decode and no worse than -1% prefill; no promotion before the paired test passes.

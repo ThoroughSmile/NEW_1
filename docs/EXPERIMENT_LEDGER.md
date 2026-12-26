@@ -200,3 +200,14 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Quantified hypothesis: remove at least 2.95 ms per decode token relative to the rejected graph-wrapper candidate, reaching at least 44.61 tok/s (3% above same-config main at 43.313 tok/s) while not regressing prefill by more than 1%. This is a hard gate; the direct single-row kernel may still be slower than the existing four-row R4 path.
 - Correctness risks: matching Q8_K scale/rounding, correct `block_q6_K` row stride, parallel writes without overlap, preserving non-finite input rejection, and ensuring AVX2 instructions are never called on CPUs without AVX2/FMA/F16C. The direct dot API comes from the repository's pinned llama.cpp submodule `d0a75b311e636c2aee571ba7ef0b555a60370523`.
 - Validation: focused dequantized-reference fixture, Release build and five targeted suites, then exactly one paired main-vs-candidate short-decode benchmark. Reject below +1%; pass requires +3% decode and no worse than -1% prefill. No grain-size or parameter tuning branches after a failed result.
+
+
+### EXP-2026-12-26-Q6K-OUTPUT-HEAD-DIRECT-VECDOT — implementation checkpoint
+
+- Candidate branch/commit: `experiment/q6k-output-head-direct-vecdot-20261226` / `9b5ae01aaa9f92a00b1d10e337a6bfaf0529fee9`.
+- Model SHA-256: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+- The candidate enables only `INFERENCE_USE_GGML_CPU_Q6K_DIRECT=ON`; upstream graph projection and GDN flags remain OFF. It links the pinned static ggml CPU library and calls `quantize_row_q8_K` + `ggml_vec_dot_q6_K_q8_K` directly for the tied batch-one Q6_K output head, distributing output rows with NEW_1's persistent pool. Other projections/prefill retain current mainline paths.
+- Focused test fixture: 2,048 input features × 64 Q6_K rows, eight quantization blocks per row; checks AVX2 dispatch, repeatable output, output-head routing without the R4 repack cache, and agreement with a dequantized reference.
+- Full build/correctness/model/end-to-end run: [51924080096](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080096).
+- Authoritative paired main-vs-candidate run: [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194). Control and candidate use Release, AVX2/FMA/F16C, four workers, same model/prompt IDs, and both have broad ggml matmul/GDN disabled. Candidate marker `NEW1_GGML_Q6K_DIRECT_DOT=active` is mandatory for a valid measurement.
+- At this checkpoint both jobs were still in their build steps; no result is claimed. Do not rerun either run ID unless it completes with an infrastructure failure before a usable measurement.
