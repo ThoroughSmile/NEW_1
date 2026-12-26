@@ -1,0 +1,192 @@
+name: Paired main vs mixed Q4K Q6K decode scheduler
+
+on:
+  push:
+    branches: [experiment/mixed-q4k-q6k-decode-scheduler-20261226]
+    paths:
+      - ".github/workflows/mixed-q4k-q6k-decode-paired.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixed-q4k-q6k-paired-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paired-measured-candidate:
+    runs-on: windows-2022
+    timeout-minutes: 65
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: \${{ github.sha }}
+          path: candidate
+          submodules: recursive
+
+      - name: Checkout current main control
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: control
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore pinned llama.cpp build cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+
+      - name: Build main and candidate with identical AVX2 settings
+        shell: pwsh
+        run: |
+          $flags = @(
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_ENABLE_AVX2=ON",
+            "-DINFERENCE_BUILD_TESTS=OFF",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF"
+          )
+          cmake -S control -B control/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Current-main configure failed." }
+          cmake --build control/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Current-main build failed." }
+          cmake -S candidate -B candidate/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Candidate configure failed." }
+          cmake --build candidate/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Candidate build failed." }
+
+      - name: Download and verify exact Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$MODEL" \
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          path = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          digest = hashlib.sha256()
+          with path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+
+      - name: Run matched main and candidate short decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short.log
+          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short.log
+          python - <<'PY'
+          import pathlib, re
+          def last(path, pattern):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(pattern, text, re.M)
+              if not values:
+                  raise SystemExit(f"{path}: required benchmark field missing")
+              return values[-1]
+          control_ids = last("control-short.log", r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          candidate_ids = last("candidate-short.log", r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          if control_ids != candidate_ids:
+              raise SystemExit("Main and candidate prompt token IDs differ")
+          pathlib.Path("short_token_ids.txt").write_text(control_ids + "\n", encoding="utf-8")
+          print(f"MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+          PY
+
+      - name: Benchmark pinned llama.cpp on identical prompt tokens
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          LLAMA_ARGS=()
+          if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+            LLAMA_ARGS+=(--reuse-existing)
+          fi
+          python candidate/tools/benchmark_llama_cpp.py \
+            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file short_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 \
+            "\${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
+
+      - name: Compare paired throughput and enforce candidate gate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          def metric(path, key):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", text, re.M)
+              if not found:
+                  raise SystemExit(f"{path}: missing {key}")
+              return float(found[-1])
+          prompt = int(metric("control-short.log", "PROMPT_TOKENS"))
+          for path, key in (("candidate-short.log", "PROMPT_TOKENS"),
+                            ("short-llama_cpp.log", "LLAMA_CPP_MATCHED_PROMPT_TOKENS")):
+              if int(metric(path, key)) != prompt:
+                  raise SystemExit(f"{path}: prompt token count mismatch")
+          for path in ("control-short.log", "candidate-short.log"):
+              if int(metric(path, "CPU_WORKER_POOL_SIZE")) != 4:
+                  raise SystemExit(f"{path}: expected four CPU workers")
+              if int(metric(path, "DECODE_FORWARD_STEPS")) != 32:
+                  raise SystemExit(f"{path}: expected exactly 32 decode steps")
+          main_decode = metric("control-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          candidate_decode = metric("candidate-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          llama_decode = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+          main_prefill = prompt * 1000.0 / metric("control-short.log", "PREFILL_MS")
+          candidate_prefill = prompt * 1000.0 / metric("candidate-short.log", "PREFILL_MS")
+          llama_prefill = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+          print("## Paired mixed Q4_K/Q6_K decode candidate")
+          print("")
+          print("Same Windows runner, same verified model, identical prompt token IDs, four CPU workers, and one pinned llama.cpp reference.")
+          print("")
+          print("| Engine | Prefill | vs llama.cpp | Decode | vs llama.cpp | vs main |")
+          print("|---|---:|---:|---:|---:|---:|")
+          print(f"| current main | {main_prefill:.2f} t/s | {main_prefill/llama_prefill*100:.2f}% | {main_decode:.3f} t/s | {main_decode/llama_decode*100:.2f}% | 100.00% |")
+          print(f"| candidate | {candidate_prefill:.2f} t/s | {candidate_prefill/llama_prefill*100:.2f}% | {candidate_decode:.3f} t/s | {candidate_decode/llama_decode*100:.2f}% | {candidate_decode/main_decode*100:.2f}% |")
+          print("")
+          decode_gain = candidate_decode / main_decode - 1.0
+          prefill_change = candidate_prefill / main_prefill - 1.0
+          print(f"SHORT_DECODE_GAIN_VS_MAIN={decode_gain*100:+.2f}%")
+          print(f"SHORT_PREFILL_CHANGE_VS_MAIN={prefill_change*100:+.2f}%")
+          if decode_gain >= 0.03 and prefill_change >= -0.01:
+              print("RESULT=PASS_MIXED_Q4K_Q6K_SHORT_DECODE_GATE")
+          elif decode_gain < 0.01:
+              print("RESULT=REJECT_MIXED_Q4K_Q6K_DECODE_GAIN_BELOW_1_PERCENT")
+              raise SystemExit("Candidate failed the minimum decode gain threshold.")
+          else:
+              print("RESULT=FAIL_MIXED_Q4K_Q6K_ACCEPTANCE_GATE")
+              raise SystemExit("Candidate failed the paired acceptance gate.")
+          PY
+
+      - name: Upload paired comparison logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed-q4k-q6k-decode-main-candidate-paired
+          path: |
+            control-short.log
+            candidate-short.log
+            short-llama_cpp.log
+            short_token_ids.txt
+          if-no-files-found: error
+          retention-days: 30
