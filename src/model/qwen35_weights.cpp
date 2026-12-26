@@ -762,7 +762,7 @@ void Qwen35WeightStore::linear(
                         if (weight_name == "token_embd.weight") {
                             static std::atomic_flag reported_aligned_r4 = ATOMIC_FLAG_INIT;
                             if (!reported_aligned_r4.test_and_set(std::memory_order_relaxed)) {
-                                std::fputs("NEW1_Q6K_R4_ALIGNED=active\\n", stderr);
+                                std::fputs("NEW1_Q6K_R4_ALIGNED=active\n", stderr);
                             }
                         }
                         ggml_q6_k_matvec_interleaved4_f32_avx2(
