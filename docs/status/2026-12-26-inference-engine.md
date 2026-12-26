@@ -385,3 +385,26 @@ The candidate compiled and passed all five correctness suites, including its 65,
 The Q4_K AVX2 panel-unpack change is the latest validated runtime promotion. Parallel SwiGLU was fully tested and rejected (+0.23% short and +0.48% long prefill). Historical Q6_K output-head variants are closed, and prior Q4_K direct-panel variants regressed long prefill. The old Q6_K “parallel activation pack” branch had explicitly reverted its panel-pack regression, so it is not a new candidate.
 
 I am refreshing the projection profile on current main after the Q4_K promotion. This is a profile-only run to identify the next dominant Q4_K/Q6_K kernel stage; no code change or benchmark result is claimed by this step.
+
+
+## Current-main projection profile — completed
+
+Profile run [51929120357](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929120357) completed on the promoted runtime, Windows Release/AVX2, four workers and five measured repetitions. Artifact: `17904428407`.
+
+| Metric | Result |
+|---|---:|
+| 140-token prefill | 1,048.988 ms |
+| Total profiled projections | 643.965 ms (61.39%) |
+| Q4_K projection time | 356.580 ms |
+| Q6_K projection time | 191.804 ms |
+| Q5_K projection time | 43.969 ms |
+| Q8_0 projection time | 43.448 ms |
+| Nine-step decode projection sum | 179.541 ms |
+| Q6_K decode projection time | 96.985 ms |
+| Tied output-head Q6_K | 54.227 ms / nine calls |
+
+The Q6_K output-head decode path remains the single largest decode projection, but all recent R4/R8/activation-layout variants failed the paired gate; that investigation stays closed. The next, separate prefill target is the Q6_K tiled panel loader’s scalar +128 bias-correction reduction. Across the model’s 1,644,544 Q6_K blocks, its 16×16 scalar sum loop performs approximately 421 million integer additions per prompt. An exact AVX2 pairwise reduction can replace those sums without changing quantization or floating-point math.
+
+## Next experiment — Q6_K AVX2 panel bias-sum reduction
+
+Candidate `EXP-2026-12-26-Q6K-PANEL-BIAS-SUM-AVX2` will vectorize only the Q6_K panel bias-correction sums in `unpack_q6k_panel`. It will sum two adjacent 16-value subblocks per 32-byte AVX2 load and retain exact integer results. The Q6_K tiled prefill path represents 18.3% of measured prefill time (191.8 ms of 1,049 ms). The target is at least +3% end-to-end prefill, with less than 1% decode regression; the existing Q6_K R4 decode path remains unchanged. The detailed arithmetic and kill threshold are in the experiment ledger.
