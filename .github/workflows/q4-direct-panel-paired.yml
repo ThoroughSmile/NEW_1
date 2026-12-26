@@ -87,30 +87,55 @@ jobs:
           print(f"MODEL_SHA256={actual}")
           PY
 
-      - name: Run matched short-prompt main and Q4_K 4x4 direct-panel
+      - name: Run repeated matched short- and long-prompt main/candidate pairs
         shell: bash
         run: |
           set -euo pipefail
           MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short.log
-          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short.log
+          CONTROL="./control/build/Release/inference_generate.exe"
+          CANDIDATE="./candidate/build/Release/inference_generate.exe"
+
+          # Alternate execution order to reduce systematic ordering effects.
+          "$CONTROL" "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short-a.log
+          "$CANDIDATE" "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short-a.log
+          "$CANDIDATE" "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short-b.log
+          "$CONTROL" "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short-b.log
+
+          "$CONTROL" "$MODEL" "Hello" 32 1024 32 2>&1 | tee control-long-a.log
+          "$CANDIDATE" "$MODEL" "Hello" 32 1024 32 2>&1 | tee candidate-long-a.log
+          "$CANDIDATE" "$MODEL" "Hello" 32 1024 32 2>&1 | tee candidate-long-b.log
+          "$CONTROL" "$MODEL" "Hello" 32 1024 32 2>&1 | tee control-long-b.log
+
           python - <<'PY'
-          import pathlib, re
-          def last(path, pattern):
+          import pathlib
+          import re
+
+          def field(path: str, key: str) -> str:
               text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              values = re.findall(pattern, text, re.M)
+              values = re.findall(rf"^{re.escape(key)}=(.*)$", text, re.M)
               if not values:
-                  raise SystemExit(f"{path}: required benchmark field missing")
+                  raise SystemExit(f"{path}: missing {key}")
               return values[-1]
-          control_ids = last("control-short.log", r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          candidate_ids = last("candidate-short.log", r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          if control_ids != candidate_ids:
-              raise SystemExit("Main and Q4_K 4x4 direct-panel prompt token IDs differ")
-          pathlib.Path("short_token_ids.txt").write_text(control_ids + "\n", encoding="utf-8")
-          print(f"MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+
+          for context in ("short", "long"):
+              names = (
+                  f"control-{context}-a.log",
+                  f"candidate-{context}-a.log",
+                  f"candidate-{context}-b.log",
+                  f"control-{context}-b.log",
+              )
+              ids = [field(name, "PROMPT_TOKEN_IDS") for name in names]
+              if len(set(ids)) != 1:
+                  raise SystemExit(f"{context}: prompt token IDs differ across paired repeats")
+              token_count = field(names[0], "PROMPT_TOKENS")
+              if any(field(name, "PROMPT_TOKENS") != token_count for name in names[1:]):
+                  raise SystemExit(f"{context}: prompt token counts differ")
+              pathlib.Path(f"{context}-token-ids.txt").write_text(ids[0] + "\n", encoding="utf-8")
+              print(f"{context.upper()}_PROMPT_TOKEN_IDS_MATCH=1")
+              print(f"{context.upper()}_PROMPT_TOKENS={token_count}")
           PY
 
-      - name: Benchmark pinned llama.cpp on the exact same prompt tokens
+      - name: Benchmark pinned llama.cpp on both exact prompt-token sequences
         shell: bash
         run: |
           set -euo pipefail
@@ -120,59 +145,83 @@ jobs:
           if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
             LLAMA_ARGS+=(--reuse-existing)
           fi
-          python candidate/tools/benchmark_llama_cpp.py \
-            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
-            --work-dir llama-cpp-baseline \
-            --token-ids-file short_token_ids.txt \
-            --threads 4 \
-            --generation-tokens 32 \
-            --repetitions 5 \
-            "${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
+          for context in short long; do
+            python candidate/tools/benchmark_llama_cpp.py \
+              --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+              --work-dir llama-cpp-baseline \
+              --token-ids-file "${context}-token-ids.txt" \
+              --threads 4 \
+              --generation-tokens 32 \
+              --repetitions 5 \
+              "${LLAMA_ARGS[@]}" 2>&1 | tee "${context}-llama_cpp.log"
+          done
 
-      - name: Compare paired throughput
+      - name: Compare repeated paired throughput
         shell: bash
         run: |
           python - <<'PY'
-          import pathlib, re
-          def metric(path, key):
+          import pathlib
+          import re
+          import statistics
+
+          def metric(path: str, key: str) -> float:
               text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
               found = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", text, re.M)
               if not found:
                   raise SystemExit(f"{path}: missing {key}")
               return float(found[-1])
-          prompt = int(metric("control-short.log", "PROMPT_TOKENS"))
-          for path in ("candidate-short.log", "short-llama_cpp.log"):
-              key = "PROMPT_TOKENS" if path == "candidate-short.log" else "LLAMA_CPP_MATCHED_PROMPT_TOKENS"
-              if int(metric(path, key)) != prompt:
-                  raise SystemExit(f"{path}: prompt token count mismatch")
-          for path in ("control-short.log", "candidate-short.log"):
-              if int(metric(path, "CPU_WORKER_POOL_SIZE")) != 4:
-                  raise SystemExit(f"{path}: custom engine did not use four workers")
-              if int(metric(path, "DECODE_FORWARD_STEPS")) != 32:
-                  raise SystemExit(f"{path}: expected exactly 32 decode steps")
-          main_decode = metric("control-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
-          candidate_decode = metric("candidate-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
-          llama_decode = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
-          main_prefill = prompt * 1000.0 / metric("control-short.log", "PREFILL_MS")
-          candidate_prefill = prompt * 1000.0 / metric("candidate-short.log", "PREFILL_MS")
-          llama_prefill = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
-          print("## Paired historical-candidate CPU A/B")
+
+          print("## Paired Q4_K 4x4 direct-panel vs current main")
           print("")
-          print("Same Windows runner, same verified model, identical prompt token IDs, four CPU workers, and one pinned llama.cpp reference.")
+          print("Same Windows runner, same verified Qwen GGUF, identical prompt token IDs, four CPU workers, AVX2/FMA, two alternating custom runs per engine/context, and five llama.cpp repetitions.")
           print("")
-          print("| Engine | Prefill | vs llama.cpp | Decode | vs llama.cpp | vs main |")
-          print("|---|---:|---:|---:|---:|---:|")
-          print(f"| current main | {main_prefill:.2f} t/s | {main_prefill/llama_prefill*100:.2f}% | {main_decode:.3f} t/s | {main_decode/llama_decode*100:.2f}% | 100.00% |")
-          print(f"| Q4_K 4x4 direct-panel | {candidate_prefill:.2f} t/s | {candidate_prefill/llama_prefill*100:.2f}% | {candidate_decode:.3f} t/s | {candidate_decode/llama_decode*100:.2f}% | {candidate_decode/main_decode*100:.2f}% |")
-          print("")
-          print(f"Q4 direct-panel short-decode gain vs main: {(candidate_decode/main_decode-1)*100:+.2f}%")
-          print("")
-          if candidate_decode <= main_decode:
-              print("RESULT=Q4_DIRECT_PANEL_NOT_FASTER_THAN_MAIN")
-          elif candidate_decode < llama_decode:
-              print("RESULT=Q4_DIRECT_PANEL_IMPROVES_MAIN_BUT_REMAINS_BELOW_LLAMA_CPP")
-          else:
-              print("RESULT=Q4_DIRECT_PANEL_MATCHES_OR_EXCEEDS_LLAMA_CPP")
+          print("| Context | Engine | Prefill | vs llama.cpp | Decode | vs llama.cpp | vs main |")
+          print("|---|---|---:|---:|---:|---:|---:|")
+
+          for context in ("short", "long"):
+              main_logs = [f"control-{context}-a.log", f"control-{context}-b.log"]
+              candidate_logs = [f"candidate-{context}-a.log", f"candidate-{context}-b.log"]
+              llama_log = f"{context}-llama_cpp.log"
+
+              prompt_tokens = int(metric(main_logs[0], "PROMPT_TOKENS"))
+              for path in main_logs + candidate_logs:
+                  if int(metric(path, "PROMPT_TOKENS")) != prompt_tokens:
+                      raise SystemExit(f"{context}: {path} prompt length mismatch")
+                  if int(metric(path, "CPU_WORKER_POOL_SIZE")) != 4:
+                      raise SystemExit(f"{path}: custom engine did not use four workers")
+                  if int(metric(path, "DECODE_FORWARD_STEPS")) != 32:
+                      raise SystemExit(f"{path}: expected 32 decode steps")
+
+              llama_prompt_key = "LLAMA_CPP_MATCHED_PROMPT_TOKENS"
+              if int(metric(llama_log, llama_prompt_key)) != prompt_tokens:
+                  raise SystemExit(f"{context}: llama.cpp prompt length mismatch")
+
+              main_decode = statistics.median(
+                  metric(path, "MODEL_DECODE_TOKENS_PER_SECOND") for path in main_logs
+              )
+              candidate_decode = statistics.median(
+                  metric(path, "MODEL_DECODE_TOKENS_PER_SECOND") for path in candidate_logs
+              )
+              llama_decode = metric(llama_log, "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+
+              main_prefill = statistics.median(
+                  prompt_tokens * 1000.0 / metric(path, "PREFILL_MS") for path in main_logs
+              )
+              candidate_prefill = statistics.median(
+                  prompt_tokens * 1000.0 / metric(path, "PREFILL_MS") for path in candidate_logs
+              )
+              llama_prefill = metric(llama_log, "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+
+              print(f"| {context} | current main | {main_prefill:.2f} t/s | {main_prefill/llama_prefill*100:.2f}% | {main_decode:.3f} t/s | {main_decode/llama_decode*100:.2f}% | 100.00% |")
+              print(f"| {context} | Q4_K 4x4 direct-panel | {candidate_prefill:.2f} t/s | {candidate_prefill/llama_prefill*100:.2f}% | {candidate_decode:.3f} t/s | {candidate_decode/llama_decode*100:.2f}% | {candidate_decode/main_decode*100:.2f}% |")
+              print(f"{context.upper()}_DIRECT_PANEL_SHORT_OR_LONG_DECODE_GAIN={(candidate_decode/main_decode-1)*100:+.2f}%")
+              print("")
+
+              if candidate_decode < main_decode * 1.03:
+                  print(f"{context.upper()}_3_PERCENT_DECODE_GATE=FAIL")
+              else:
+                  print(f"{context.upper()}_3_PERCENT_DECODE_GATE=PASS")
+
           PY
 
       - name: Upload paired comparison logs
