@@ -8,6 +8,7 @@
 // Each decoded 256-weight block is reused across up to 256 prompt tokens.
 #include "inference/model/dequantize.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1354,6 +1355,78 @@ void unpack_q6k_panel(
     }
 }
 
+
+std::vector<tiled_tile_src1> quantize_swiglu_feature_major(
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::size_t columns) {
+    if (batch_size < 64U || columns == 0U || columns % TILED_TILE_K != 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / columns
+        || gate.size() != columns * batch_size || up.size() != gate.size()) {
+        throw std::invalid_argument("Tiled SwiGLU activation dimensions are invalid.");
+    }
+    const std::size_t blocks_per_token = columns / TILED_TILE_K;
+    const std::size_t token_tiles =
+        (batch_size + TILED_TILE_ROWS - 1U) / TILED_TILE_ROWS;
+    if (token_tiles > std::numeric_limits<std::size_t>::max() / blocks_per_token) {
+        throw std::invalid_argument("Tiled SwiGLU panel count overflows size_t.");
+    }
+
+    std::vector<tiled_tile_src1> panels(token_tiles * blocks_per_token);
+    for (auto& panel : panels) std::memset(&panel, 0, sizeof(panel));
+
+    alignas(32) std::array<float, 1024> gate_tile{};
+    alignas(32) std::array<float, 1024> up_tile{};
+    alignas(32) std::array<float, TILED_TILE_K> activated{};
+    for (std::size_t token_start = 0; token_start < batch_size; token_start += 4U) {
+        const std::size_t actual_tokens =
+            std::min<std::size_t>(4U, batch_size - token_start);
+        for (std::size_t block_index = 0;
+             block_index < blocks_per_token; ++block_index) {
+            const std::size_t feature_start = block_index * TILED_TILE_K;
+            if (actual_tokens == 4U) {
+                transpose_feature_major_x4(
+                    gate, batch_size, token_start, feature_start, gate_tile.data());
+                transpose_feature_major_x4(
+                    up, batch_size, token_start, feature_start, up_tile.data());
+            } else {
+                for (std::size_t token = 0; token < actual_tokens; ++token) {
+                    for (std::size_t feature = 0; feature < TILED_TILE_K; ++feature) {
+                        const std::size_t source =
+                            (feature_start + feature) * batch_size + token_start + token;
+                        gate_tile[token * TILED_TILE_K + feature] = gate[source];
+                        up_tile[token * TILED_TILE_K + feature] = up[source];
+                    }
+                }
+            }
+            for (std::size_t token = 0; token < actual_tokens; ++token) {
+                const std::size_t global_token = token_start + token;
+                const std::size_t token_tile = global_token / TILED_TILE_ROWS;
+                const std::size_t local_token = global_token % TILED_TILE_ROWS;
+                auto& panel = panels[token_tile * blocks_per_token + block_index];
+                swiglu_f32(
+                    std::span<const float>(
+                        gate_tile.data() + token * TILED_TILE_K, TILED_TILE_K),
+                    std::span<const float>(
+                        up_tile.data() + token * TILED_TILE_K, TILED_TILE_K),
+                    std::span<float>(activated));
+                const Q8KActivationBlock block = quantize_q8k_block(activated);
+                panel.d[local_token] = block.scale;
+                std::memcpy(
+                    panel.q + local_token * TILED_TILE_K,
+                    block.values.data(), TILED_TILE_K);
+                for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
+                    panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
+                        static_cast<std::int32_t>(block.sums[subblock * 2U])
+                        + static_cast<std::int32_t>(block.sums[subblock * 2U + 1U]);
+                }
+            }
+        }
+    }
+    return panels;
+}
+
 template <bool Q6>
 void tiled_matmul_prepared_impl(
     std::span<const std::byte> encoded,
@@ -1547,6 +1620,25 @@ void ggml_q4_k_matmul_tiled_avx2(
     std::size_t batch_size,
     std::span<float> output) {
     tiled_matmul_impl<false>(encoded, rows, columns, input, batch_size, output);
+}
+
+void ggml_q4_k_matmul_swiglu_tiled_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (rows == 0U || batch_size < 64U
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Tiled SwiGLU Q4_K output dimensions are invalid.");
+    }
+    const auto panels =
+        quantize_swiglu_feature_major(gate, up, batch_size, columns);
+    tiled_matmul_prepared_impl<false>(
+        encoded, rows, columns, batch_size, output, panels);
 }
 
 void ggml_q6_k_matmul_tiled_avx2(

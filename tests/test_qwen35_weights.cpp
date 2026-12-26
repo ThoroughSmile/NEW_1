@@ -2,6 +2,7 @@
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
 #include "inference/model/dequantize.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1836,6 +1837,31 @@ void test_rejects_bad_tensor_rank_and_batch_sizes() {
     require(rejected, "non-matrix projection weights are rejected");
 }
 
+
+void test_q4k_swiglu_tiled_fusion_matches_materialized_path() {
+    auto model = make_q4k_model();
+    inference::Qwen35WeightStore weights(model);
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t rows = 2U;
+    constexpr std::size_t batch_size = 64U;
+    std::vector<float> gate(columns * batch_size);
+    std::vector<float> up(columns * batch_size);
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        gate[i] = std::sin(static_cast<float>(i) * 0.013F) * 1.5F;
+        up[i] = std::cos(static_cast<float>(i) * 0.007F) * 0.75F;
+    }
+    std::vector<float> activated(gate.size());
+    inference::swiglu_f32(gate, up, activated);
+    std::vector<float> reference(rows * batch_size);
+    std::vector<float> fused(rows * batch_size);
+    weights.linear("test.q4.weight", activated, batch_size, reference);
+    weights.linear_swiglu("test.q4.weight", gate, up, batch_size, fused);
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        require(std::abs(reference[i] - fused[i]) < 1.0e-4F,
+                "streamed Q4_K SwiGLU GEMM matches materialized activation path");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1859,7 +1885,8 @@ int main() {
         test_q4k_concatenated_long_batch_matches_two_linear_calls();
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q6k_tiled_prefill_odd_row_tails_match_dequantized_reference();
-        test_q4k_interleaved_batched_gemm_matches_existing_path();test_q4k_concatenated_projection_matches_two_linear_calls();
+        test_q4k_interleaved_batched_gemm_matches_existing_path();
+        test_q4k_swiglu_tiled_fusion_matches_materialized_path();test_q4k_concatenated_projection_matches_two_linear_calls();
         test_q6k_same_type_concat_keeps_vulkan_dispatch_eligible();
         test_q5k_q6k_projections_use_bounded_scratch();
         test_linear_projection_uses_gguf_weight_layout();

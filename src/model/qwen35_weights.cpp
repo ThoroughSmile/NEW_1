@@ -2,6 +2,7 @@
 
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #ifndef INFERENCE_HAS_GGML_CPU_MATMUL
 #define INFERENCE_HAS_GGML_CPU_MATMUL 0
@@ -187,6 +188,84 @@ std::span<const float> Qwen35WeightStore::embedding_row(std::uint32_t token_id) 
         static_cast<std::uint64_t>(token_id) * embedding_length);
     return std::span<const float>(
         embedding.values.data() + offset, static_cast<std::size_t>(embedding_length));
+}
+
+
+void Qwen35WeightStore::linear_swiglu(
+    std::string_view weight_name,
+    std::span<float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (batch_size == 0U) {
+        if (!gate.empty() || !up.empty() || !output.empty()) {
+            throw std::invalid_argument("A zero-sized SwiGLU linear batch must be empty.");
+        }
+        return;
+    }
+
+    const auto fallback = [&]() {
+        swiglu_f32(gate, up, gate);
+        linear(weight_name, gate, batch_size, output);
+    };
+    const auto* descriptor = model_.find_tensor(weight_name);
+    if (batch_size < 64U || !descriptor || descriptor->dimensions.size() != 2U
+        || descriptor->ggml_type != 12U
+        || descriptor->dimensions[0] > std::numeric_limits<std::size_t>::max()
+        || descriptor->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+        fallback();
+        return;
+    }
+
+    const std::size_t input_features =
+        static_cast<std::size_t>(descriptor->dimensions[0]);
+    const std::size_t output_features =
+        static_cast<std::size_t>(descriptor->dimensions[1]);
+    if (input_features == 0U || output_features == 0U
+        || input_features % 256U != 0U
+        || batch_size > std::numeric_limits<std::size_t>::max() / input_features
+        || batch_size > std::numeric_limits<std::size_t>::max() / output_features
+        || gate.size() != input_features * batch_size
+        || up.size() != gate.size()
+        || output.size() != output_features * batch_size) {
+        throw std::invalid_argument("SwiGLU Q4_K linear dimensions do not match the weight tensor.");
+    }
+
+#if INFERENCE_HAS_GGML_VULKAN
+    if (vulkan_linear_backend_
+        && batch_size >= vulkan_linear_backend_->minimum_batch_size()) {
+        fallback();
+        return;
+    }
+#endif
+
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 == FeatureSupport::Supported
+        && capabilities.fma == FeatureSupport::Supported
+        && capabilities.f16c == FeatureSupport::Supported) {
+        const auto payload = model_.tensor_payload(*descriptor);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto started = std::chrono::steady_clock::now();
+#endif
+        ggml_q4_k_matmul_swiglu_tiled_avx2(
+            payload, output_features, input_features, gate, up, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - started).count()));
+        std::lock_guard lock(kernel_profile_mutex_);
+        auto& profile = kernel_profile_[std::string(weight_name)];
+        profile.ggml_type = descriptor->ggml_type;
+        ++profile.calls;
+        profile.elapsed_nanoseconds += elapsed;
+        profile.logical_encoded_bytes += descriptor->byte_size.value_or(0U);
+#endif
+        return;
+    }
+#endif
+    fallback();
 }
 
 void Qwen35WeightStore::linear_concat(

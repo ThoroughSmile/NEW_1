@@ -162,8 +162,7 @@ void run_feed_forward_batch(
     auto ffn_phase_started = ffn_total_started;
     double ffn_norm_ms = 0.0;
     double ffn_gate_up_ms = 0.0;
-    double ffn_swiglu_ms = 0.0;
-    double ffn_down_ms = 0.0;
+    double ffn_swiglu_down_ms = 0.0;
 #endif
     const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
@@ -196,16 +195,10 @@ void run_feed_forward_batch(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
-    swiglu_f32(gate, up, gate);
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-    ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
-        FfnProfileClock::now() - ffn_phase_started).count();
-    ffn_phase_started = FfnProfileClock::now();
-#endif
     std::vector<float> down(embedding * batch_size);
-    weights.linear(name("ffn_down", "weight"), gate, batch_size, down);
+    weights.linear_swiglu(name("ffn_down", "weight"), gate, up, batch_size, down);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
-    ffn_down_ms = std::chrono::duration<double, std::milli>(
+    ffn_swiglu_down_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
@@ -216,9 +209,9 @@ void run_feed_forward_batch(
     const double ffn_total_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_total_started).count();
     std::fprintf(stderr,
-        "QWEN_FFN_PROFILE layer=%zu batch=%zu norm_ms=%.3f gate_up_ms=%.3f swiglu_ms=%.3f down_ms=%.3f residual_ms=%.3f total_ms=%.3f\n",
+        "QWEN_FFN_PROFILE layer=%zu batch=%zu norm_ms=%.3f gate_up_ms=%.3f swiglu_down_ms=%.3f residual_ms=%.3f total_ms=%.3f\n",
         layer_index, batch_size, ffn_norm_ms, ffn_gate_up_ms,
-        ffn_swiglu_ms, ffn_down_ms, ffn_residual_ms, ffn_total_ms);
+        ffn_swiglu_down_ms, ffn_residual_ms, ffn_total_ms);
 #endif
 }
 

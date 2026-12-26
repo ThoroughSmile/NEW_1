@@ -57,6 +57,15 @@ public:
         std::size_t batch_size,
         std::span<float> output);
 
+    // Large-batch Q4_K down projections stream SwiGLU into Q8_K panels.
+    // gate is scratch and may be overwritten by the materialized fallback.
+    void linear_swiglu(
+        std::string_view weight_name,
+        std::span<float> gate,
+        std::span<const float> up,
+        std::size_t batch_size,
+        std::span<float> output);
+
     // Concatenate two projections of the same activation batch. Q4_K pairs
     // use one tiled GEMM; mixed Q4_K/Q6_K pairs share one Q8_K activation pack.
     // output stores [first projection rows, then second projection rows].
