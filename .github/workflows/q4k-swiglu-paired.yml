@@ -175,6 +175,88 @@ jobs:
               print("RESULT=HISTORICAL_CANDIDATE_MATCHES_OR_EXCEEDS_LLAMA_CPP")
           PY
 
+
+      - name: Run matched long-prefill main and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee control-long.log
+          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee candidate-long.log
+          python - <<'PY'
+          import pathlib, re
+          def token_ids(path):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", text, re.M)
+              if not values:
+                  raise SystemExit(f"{path}: prompt token IDs missing")
+              return values[-1]
+          main_ids = token_ids("control-long.log")
+          candidate_ids = token_ids("candidate-long.log")
+          if main_ids != candidate_ids:
+              raise SystemExit("Long-prompt token IDs differ between main and candidate")
+          pathlib.Path("long_token_ids.txt").write_text(main_ids + "\\n", encoding="utf-8")
+          print(f"LONG_MATCHED_PROMPT_TOKENS={len(main_ids.split(','))}")
+          PY
+
+      - name: Benchmark pinned llama.cpp on the same long prompt tokens
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLAMA_ARGS=()
+          if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+            LLAMA_ARGS+=(--reuse-existing)
+          fi
+          python candidate/tools/benchmark_llama_cpp.py \\
+            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \\
+            --work-dir llama-cpp-baseline \\
+            --token-ids-file long_token_ids.txt \\
+            --threads 4 \\
+            --generation-tokens 32 \\
+            --repetitions 5 \\
+            "${LLAMA_ARGS[@]}" 2>&1 | tee long-llama_cpp.log
+
+      - name: Compare paired long-prefill throughput
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          def metric(path, key):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", text, re.M)
+              if not found:
+                  raise SystemExit(f"{path}: missing {key}")
+              return float(found[-1])
+          prompt = int(metric("control-long.log", "PROMPT_TOKENS"))
+          for path, key in (("candidate-long.log", "PROMPT_TOKENS"),
+                            ("long-llama_cpp.log", "LLAMA_CPP_MATCHED_PROMPT_TOKENS")):
+              if int(metric(path, key)) != prompt:
+                  raise SystemExit(f"{path}: long prompt token count mismatch")
+          for path in ("control-long.log", "candidate-long.log"):
+              if int(metric(path, "CPU_WORKER_POOL_SIZE")) != 4:
+                  raise SystemExit(f"{path}: expected four CPU workers")
+              if int(metric(path, "DECODE_FORWARD_STEPS")) != 32:
+                  raise SystemExit(f"{path}: expected exactly 32 decode steps")
+          main_prefill = prompt * 1000.0 / metric("control-long.log", "PREFILL_MS")
+          candidate_prefill = prompt * 1000.0 / metric("candidate-long.log", "PREFILL_MS")
+          llama_prefill = metric("long-llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+          main_decode = metric("control-long.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          candidate_decode = metric("candidate-long.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          llama_decode = metric("long-llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+          print("## Paired long-prefill CPU A/B")
+          print("")
+          print("| Engine | Prefill | vs llama.cpp | Decode | vs llama.cpp | vs main |")
+          print("|---|---:|---:|---:|---:|---:|")
+          print(f"| current main | {main_prefill:.2f} t/s | {main_prefill/llama_prefill*100:.2f}% | {main_decode:.3f} t/s | {main_decode/llama_decode*100:.2f}% | 100.00% |")
+          print(f"| SwiGLU streaming candidate | {candidate_prefill:.2f} t/s | {candidate_prefill/llama_prefill*100:.2f}% | {candidate_decode:.3f} t/s | {candidate_decode/llama_decode*100:.2f}% | {candidate_prefill/main_prefill*100:.2f}% prefill |")
+          print("")
+          print(f"LONG_PREFILL_GAIN_VS_MAIN={(candidate_prefill/main_prefill-1)*100:+.2f}%")
+          if candidate_prefill >= main_prefill * 1.03 and candidate_decode >= main_decode * 0.99:
+              print("RESULT=PASS_LONG_PREFILL_GATE")
+          else:
+              print("RESULT=FAIL_LONG_PREFILL_GATE")
+          PY
+
       - name: Upload paired comparison logs
         uses: actions/upload-artifact@v4
         with:
