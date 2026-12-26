@@ -152,3 +152,17 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - WARP vs CPU throughput: prefill 6.00 vs 158.44 tok/s; decode 0.46 vs 44.43 tok/s. These are software-renderer timings and are not an estimate of the Radeon R7 M460.
 - D3D11 MUL_MAT backend ops correctness tests were explicitly not run because WARP is software-only.
 - Decision: bridge and software backend smoke path pass. No physical Radeon validation, no GPU speedup claim, and no inference-performance promotion. The only valid target-hardware conclusion is still pending a machine with the R7 M460.
+
+
+### EXP-2026-12-26-Q6K-OUTPUT-HEAD-GGML-BATCH1 — active candidate
+
+- Experiment branch: `experiment/q6k-output-head-ggml-batch1-20261226`
+- Candidate source/test/workflow commit: `792b430ddbe4c09662ca51ae527985e463397242`
+- Scope: only `token_embd.weight` when it is Q6_K and `batch_size == 1`. It attempts the existing upstream ggml CPU backend's zero-copy Q6_K matvec; on any unsupported/error return the current native Q6_K R4 path remains the fallback. Every layer projection, Q4_K decode, and all prefill projections retain the existing native path in the candidate's added dispatch.
+- Baseline opportunity: the mainline profile [51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257) reports Q6_K `token_embd.weight` at 52.524 ms across nine decode calls (26.25% of measured total decode projection time). Estimated vocabulary/output tensor size is approximately 199 MiB.
+- Model SHA-256: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+- Focused test: a Q6_K token-embedding fixture checks the batch-one output against dequantized reference, repeatability, and that no FP32 model tensor is cached.
+- Full candidate build/correctness/end-to-end comparison: [run 51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546). This branch enables the upstream CPU backend so the isolated candidate can compile and run. This full run's independent candidate-vs-llama ratios are diagnostic only, because the upstream backend is also enabled for prefill paths in this build configuration.
+- Authoritative same-config paired main-vs-candidate benchmark: [run 51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625). Both control and candidate build with `INFERENCE_USE_GGML_CPU_MATMUL=ON`, identical Release/AVX2 settings, same verified model and prompt IDs, four workers, and 32 decode steps. The benchmark checks that the candidate emits `NEW1_GGML_Q6K_OUTPUT_HEAD=active`; no speedup is accepted unless that marker appears.
+- Promotion/kill gate: at least +3% short-decode throughput vs same-config current main and no worse than -1% short-prefill. Below +1% is immediate rejection; 1–3% receives at most one controlled repeat. Correctness and model-hash verification must pass. No runtime changes are promoted to main by this experiment until all gates pass.
+- Do not rerun either run ID if it completes successfully or yields a valid performance result. If one fails, inspect the failed job logs and correct only the demonstrated failure before any new test.
