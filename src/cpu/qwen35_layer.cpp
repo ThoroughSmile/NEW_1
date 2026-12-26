@@ -208,6 +208,19 @@ void qwen35_recurrent_block_step_f32(
     Qwen35RecurrentLayerState& state,
     std::span<float> output) {
     require_layer_config(config, layer_index);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using StepProfileClock = std::chrono::steady_clock;
+    const auto step_profile_total_started = StepProfileClock::now();
+    auto step_profile_phase_started = step_profile_total_started;
+    double step_profile_norm_ms = 0.0;
+    double step_profile_projection_ms = 0.0;
+    double step_profile_conv_ms = 0.0;
+    double step_profile_beta_alpha_projection_ms = 0.0;
+    double step_profile_prepare_ms = 0.0;
+    double step_profile_gdn_ms = 0.0;
+    double step_profile_post_gdn_ms = 0.0;
+    double step_profile_output_projection_ms = 0.0;
+#endif
     const auto embedding = static_cast<std::size_t>(config.embedding_length);
     constexpr std::size_t qkv_size = 6144;
     constexpr std::size_t gate_size = 2048;
@@ -240,6 +253,11 @@ void qwen35_recurrent_block_step_f32(
     const auto& attention_norm = weights.tensor(attn_norm_name).values;
     auto& normalized = state.normalized;
     rms_norm_f32(hidden, attention_norm, static_cast<float>(1.0e-6), normalized);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_norm_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& qkv = state.qkv;
     auto& z = state.z;
@@ -260,11 +278,21 @@ void qwen35_recurrent_block_step_f32(
         std::copy_n(state.fused.begin() + static_cast<std::ptrdiff_t>(qkv_size),
                     gate_size, z.begin());
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_projection_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     const auto& convolution = weights.tensor(conv_name).values;
     auto& convolved = state.convolved;
     qwen35_ssm_conv_step_f32(qkv, convolution, state.convolution, convolved);
     silu_f32(convolved, convolved);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_conv_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& beta_alpha = state.beta_alpha;
     if (weights.has_tensor(beta_alpha_name)) {
@@ -274,6 +302,11 @@ void qwen35_recurrent_block_step_f32(
         // Concatenating them avoids a second GPU graph submission and upload.
         weights.linear_concat(beta_name, alpha_name, normalized, 1, beta_alpha);
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_beta_alpha_projection_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     const auto& dt_bias = weights.tensor(dt_bias_name).values;
     const auto& a = weights.tensor(a_name).values;
@@ -307,9 +340,19 @@ void qwen35_recurrent_block_step_f32(
         gate[head] = qwen35_ssm_decay_gate_f32(
             beta_alpha[heads + head], dt_bias[head], a[head]);
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_prepare_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& recurrent_output = state.recurrent_output;
     qwen35_gated_delta_step_f32(q, k, v, gate, beta, state.delta, recurrent_output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_gdn_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     const auto& recurrent_norm = weights.tensor(norm_name).values;
     if (recurrent_norm.size() != head_dimension || z.size() != recurrent_output.size()) {
@@ -328,12 +371,37 @@ void qwen35_recurrent_block_step_f32(
             gated[offset + i] = normalized_head[i] * gated_head[i];
         }
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_post_gdn_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& projected = state.projected;
     weights.linear(output_name, gated, 1, projected);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_output_projection_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
     auto& after_attention = state.after_attention;
     add_residual(hidden, projected, after_attention);
     run_feed_forward(weights, layer_index, config, after_attention, output, state.feed_forward);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const double step_profile_ffn_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    std::fprintf(stderr,
+        "QWEN_LAYER_STEP_PROFILE type=recurrent layer=%zu batch=1 "
+        "norm_ms=%.3f projection_ms=%.3f conv_ms=%.3f beta_alpha_projection_ms=%.3f "
+        "prepare_ms=%.3f gdn_ms=%.3f post_gdn_ms=%.3f output_projection_ms=%.3f "
+        "ffn_ms=%.3f total_ms=%.3f\n",
+        layer_index, step_profile_norm_ms, step_profile_projection_ms,
+        step_profile_conv_ms, step_profile_beta_alpha_projection_ms,
+        step_profile_prepare_ms, step_profile_gdn_ms, step_profile_post_gdn_ms,
+        step_profile_output_projection_ms, step_profile_ffn_ms,
+        std::chrono::duration<double, std::milli>(
+            StepProfileClock::now() - step_profile_total_started).count());
+#endif
 }
 
 
