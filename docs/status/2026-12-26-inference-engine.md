@@ -45,3 +45,18 @@ The most relevant per-tensor readings were also worse on the candidate: token_em
 ## Next experiment
 
 Commit c7e4c23 on experiment/q6k-r4-twoacc-20261226 replaces the indexed four-element vector array with two named vector accumulators and a predictable even/odd group split. The Windows matched acceptance run is [51906564741](https://github.com/ThoroughSmile/NEW_1/actions/runs/51906564741). It remains experimental until the correctness suites and full-model ratios complete.
+
+## Paired A/B: two named Q6_K R4 accumulators
+
+To remove hosted-runner variance from the two-accumulator candidate result, workflow [51907391506](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907391506) built current main and the experimental candidate in separate build directories on the same Windows runner, loaded the same SHA-256 verified model, verified identical prompt token IDs, and benchmarked both against the same pinned llama.cpp run.
+
+| Engine | Short prefill | vs llama.cpp | Short decode | vs llama.cpp |
+|---|---:|---:|---:|---:|
+| Main control | 131.42 t/s | 60.27% | 44.276 t/s | 87.66% |
+| Two-accumulator candidate | 132.30 t/s | 60.67% | 44.460 t/s | 88.02% |
+
+**Paired short-decode gain: +0.42%.** This is not a material optimization and remains well below the 100% target. Decision: reject the two-accumulator change; do not merge commit c7e4c23. Preserve main's original Q6_K R4 implementation.
+
+## Next direction
+
+Stop iterating on the Q6_K R4 accumulator chain. The paired test showed that the hand-scheduled two-chain variant is effectively neutral. The next work should target a larger layer-execution scheduling bottleneck, especially recurrent Gated DeltaNet decode: compare the current per-head scheduling against the existing independent four-row tile scheduling experiment, with a fresh matched full-model benchmark on current main as the control.
