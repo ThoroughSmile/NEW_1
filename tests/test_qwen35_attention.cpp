@@ -336,9 +336,12 @@ void test_zero_weights_preserve_residual_and_cache_position(){
  inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
  for(std::size_t i=0;i<x.size();++i)require(std::abs(x[i]-y[i])<1e-5F,"zero attention/FFN weights preserve residual");
  require(state.position==1,"full-attention cache advances by one token");
+ require(state.packed_key_cache.valid,"first decode token initializes persistent K panels");
  require(weights.cached_tensor_count()==9,"only the current attention block tensors are materialized");
  inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
  require(state.position==2,"second token extends the same sequence cache");
+ state.reset();
+ require(state.position==0&&!state.packed_key_cache.valid,"sequence reset invalidates persistent K panels");
 }
 void test_cache_limit_and_layer_validation(){
  auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(1);
