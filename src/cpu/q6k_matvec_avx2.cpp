@@ -909,8 +909,7 @@ void q6k_rows_r4_q8k(
     constexpr std::size_t block_elements = 256U;
     constexpr std::size_t source_block_bytes = 210U;
     const std::size_t blocks_per_row = columns / block_elements;
-    const std::size_t source_row_bytes = blocks_per_row * source_block_bytes;
-    const std::size_t r4_group_bytes = source_row_bytes * 4U;
+    const std::size_t r4_group_bytes = blocks_per_row * q6k_r4_block_bytes;
     const std::size_t expected_groups = rows / 4U;
     if (group_begin > group_end || group_end > expected_groups
         || activations.size() != blocks_per_row) {
@@ -1056,6 +1055,27 @@ void q6k_rows_r4_q8k(
 
 } // namespace
 
+std::size_t ggml_q6_k_interleaved4_repacked_size(
+    std::size_t rows,
+    std::size_t columns) noexcept {
+    constexpr std::size_t block_elements = 256U;
+    constexpr std::size_t packed_block_bytes = 864U;
+    if (rows == 0U || rows % 4U != 0U
+        || columns == 0U || columns % block_elements != 0U) {
+        return 0U;
+    }
+    const std::size_t blocks_per_row = columns / block_elements;
+    const std::size_t groups = rows / 4U;
+    if (groups > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+        return 0U;
+    }
+    const std::size_t packed_blocks = groups * blocks_per_row;
+    if (packed_blocks > std::numeric_limits<std::size_t>::max() / packed_block_bytes) {
+        return 0U;
+    }
+    return packed_blocks * packed_block_bytes;
+}
+
 void ggml_q6_k_repack_rows_interleaved4_avx2(
     std::span<const std::byte> encoded,
     std::size_t rows,
@@ -1067,22 +1087,18 @@ void ggml_q6_k_repack_rows_interleaved4_avx2(
         throw std::invalid_argument("Q6_K_R4 repack dimensions are invalid.");
     }
     const std::size_t blocks_per_row = columns / 256U;
-    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / source_block_bytes
-        || rows > std::numeric_limits<std::size_t>::max()
-            / (blocks_per_row * source_block_bytes)) {
-        throw std::invalid_argument("Q6_K_R4 repack size overflows size_t.");
+    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / source_block_bytes) {
+        throw std::invalid_argument("Q6_K_R4 source row size overflows size_t.");
     }
     const std::size_t row_bytes = blocks_per_row * source_block_bytes;
     if (rows > std::numeric_limits<std::size_t>::max() / row_bytes) {
         throw std::invalid_argument("Q6_K_R4 source size overflows size_t.");
     }
     const std::size_t required_source = rows * row_bytes;
-    const std::size_t output_blocks = (rows / 4U) * blocks_per_row;
-    if (output_blocks > std::numeric_limits<std::size_t>::max() / q6k_r4_block_bytes) {
-        throw std::invalid_argument("Q6_K_R4 packed size overflows size_t.");
-    }
-    const std::size_t required_repacked = output_blocks * q6k_r4_block_bytes;
-    if (encoded.size() != required_source || repacked.size() != required_repacked
+    const std::size_t required_repacked =
+        ggml_q6_k_interleaved4_repacked_size(rows, columns);
+    if (required_repacked == 0U || encoded.size() != required_source
+        || repacked.size() != required_repacked
         || (reinterpret_cast<std::uintptr_t>(repacked.data()) & 31U) != 0U) {
         throw std::invalid_argument("Q6_K_R4 repack spans do not match aligned tensor dimensions.");
     }
@@ -1163,15 +1179,9 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
         || input.size() != columns || output.size() != rows) {
         throw std::invalid_argument("Q6_K_R4 matrix-vector dimensions are invalid.");
     }
-    const std::size_t blocks_per_row = columns / 256U;
-    const std::size_t groups = rows / 4U;
-    if (groups > std::numeric_limits<std::size_t>::max() / blocks_per_row
-        || groups * blocks_per_row
-            > std::numeric_limits<std::size_t>::max() / q6k_r4_block_bytes) {
-        throw std::invalid_argument("Q6_K_R4 matrix-vector payload size overflows size_t.");
-    }
-    const std::size_t required = groups * blocks_per_row * q6k_r4_block_bytes;
-    if (repacked.size() != required
+    const std::size_t required =
+        ggml_q6_k_interleaved4_repacked_size(rows, columns);
+    if (required == 0U || repacked.size() != required
         || (reinterpret_cast<std::uintptr_t>(repacked.data()) & 31U) != 0U) {
         throw std::invalid_argument("Q6_K_R4 matrix-vector payload is not correctly aligned.");
     }
