@@ -1277,16 +1277,19 @@ void unpack_q4k_metadata_panel(
                 static_cast<std::int32_t>(scale);
             tile.mins[row * 8U + subblock] =
                 static_cast<std::int32_t>(minimum);
+        }
 
-            const std::size_t packed_group = (subblock / 2U) * 32U;
-            const bool high_nibble = (subblock & 1U) != 0U;
-            auto* destination = tile.q + row * TILED_TILE_K + subblock * 32U;
-            for (std::size_t i = 0; i < 32U; ++i) {
-                const std::uint8_t value = packed_quants[packed_group + i];
-                destination[i] = high_nibble
-                    ? static_cast<std::uint8_t>(value >> 4U)
-                    : static_cast<std::uint8_t>(value & 0x0fU);
-            }
+        // Each 32-byte Q4_K packed group stores 32 low-nibble values and
+        // 32 high-nibble values for adjacent 32-value subblocks. Expand both
+        // with one AVX2 load and two vector stores instead of 64 scalar
+        // byte loads/shifts/stores in the nested subblock loop.
+        for (std::size_t pair = 0; pair < 4U; ++pair) {
+            auto* low = tile.q + row * TILED_TILE_K + pair * 64U;
+            auto* high = low + 32U;
+            tiled_unpk_nib4_avx2(
+                packed_quants + pair * 32U,
+                low,
+                high);
         }
     }
 }
