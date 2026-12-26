@@ -573,25 +573,6 @@ void Qwen35WeightStore::linear(
 
         const auto payload = model_.tensor_payload(*descriptor);
 
-#if INFERENCE_HAS_GGML_CPU_MATMUL
-        // Isolate the largest decode projection: token_embd.weight is the
-        // Q6_K vocabulary matrix and dominates measured single-token output
-        // projection time. Test ggml's AVX2 CPU kernel for this matrix only;
-        // all other single-token projections retain NEW_1's native kernels.
-        if (batch_size == 1U && descriptor->ggml_type == 14U
-            && weight_name == "token_embd.weight"
-            && ggml_cpu_matmul(
-                payload, descriptor->ggml_type,
-                input_features, output_features,
-                input, batch_size, output, 4)) {
-            static std::atomic_flag reported_q6_output_head = ATOMIC_FLAG_INIT;
-            if (!reported_q6_output_head.test_and_set(std::memory_order_relaxed)) {
-                std::fputs("NEW1_GGML_Q6K_OUTPUT_HEAD=active\n", stderr);
-            }
-            return;
-        }
-#endif
-
 #if INFERENCE_HAS_GGML_VULKAN
         if (vulkan_linear_backend_
             && batch_size >= vulkan_linear_backend_->minimum_batch_size()
@@ -754,6 +735,19 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
+                // A/B path: test the standard row-wise AVX2 Q6_K matvec on
+                // the vocabulary/output head against the cached four-row R4 path.
+                // All other Q6_K projections keep the established R4 kernel.
+                if (weight_name == "token_embd.weight") {
+                    ggml_q6_k_matvec_f32_avx2(
+                        payload, output_features, input_features, input, output);
+                    static std::atomic_flag reported_standard_head = ATOMIC_FLAG_INIT;
+                    if (!reported_standard_head.test_and_set(std::memory_order_relaxed)) {
+                        std::fputs("NEW1_Q6K_OUTPUT_HEAD_STANDARD=active\n", stderr);
+                    }
+                    return;
+                }
+
                 // The tied embedding/output projection is repeatedly read at
                 // decode. Repack Q6_K four rows together once, then compute
                 // four logits per AVX2 vector while sharing each Q8_K input.
