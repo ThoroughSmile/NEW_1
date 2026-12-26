@@ -332,7 +332,7 @@ void q6k_rows_q8k(
 
             const __m128i scales = _mm_loadu_si128(
                 reinterpret_cast<const __m128i*>(packed.data() + 192U));
-            const __m256i activation_sums = _mm256_loadu_si256(
+            const __m256i activation_sums = _mm256_load_si256(
                 reinterpret_cast<const __m256i*>(activation.sums.data()));
             const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
             const __m256i offset_correction = _mm256_slli_epi32(
@@ -496,14 +496,14 @@ void q6k_rows_q8k_batched(
                 __m256i integer_sum = _mm256_setzero_si256();
                 for (std::size_t piece = 0; piece < 8U; ++piece) {
                     const auto* q8 = activation.values.data() + piece * 32U;
-                    const __m256i x = _mm256_loadu_si256(
+                    const __m256i x = _mm256_load_si256(
                         reinterpret_cast<const __m256i*>(q8));
                     const __m256i dot = _mm256_maddubs_epi16(q_values[piece], x);
                     const __m256i scaled = _mm256_madd_epi16(scale_values[piece], dot);
                     integer_sum = _mm256_add_epi32(integer_sum, scaled);
                 }
 
-                const __m256i activation_sums = _mm256_loadu_si256(
+                const __m256i activation_sums = _mm256_load_si256(
                     reinterpret_cast<const __m256i*>(activation.sums.data()));
                 const __m256i correction_scales = _mm256_cvtepi8_epi16(scales);
                 const __m256i correction = _mm256_slli_epi32(
@@ -981,7 +981,7 @@ void q6k_rows_r4_q8k(
 
             // Q6_K stores unsigned 0..63 values. Correct the -32 offset
             // before accumulating the four output rows in SIMD lanes.
-            const __m256i activation_sums = _mm256_loadu_si256(
+            const __m256i activation_sums = _mm256_load_si256(
                 reinterpret_cast<const __m256i*>(activation.sums.data()));
             __m256i offset_sum = _mm256_setzero_si256();
             offset_sum = _mm256_add_epi32(
@@ -1023,7 +1023,7 @@ void q6k_rows_r4_q8k(
                     _mm256_and_si256(_mm256_srli_epi16(low2, 4), low_nibble),
                     _mm256_and_si256(scale_nibble, _mm256_srli_epi16(high, 2)));
 
-                const __m256i q8 = _mm256_loadu_si256(
+                const __m256i q8 = _mm256_load_si256(
                     reinterpret_cast<const __m256i*>(
                         activation.values.data() + group32 * 32U));
                 const __m256i p01 = _mm256_add_epi16(
