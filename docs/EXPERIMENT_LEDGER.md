@@ -1,0 +1,69 @@
+# NEW_1 inference experiment ledger
+
+**Purpose:** append-only decision record to prevent repeated benchmarks and rejected implementation variants.
+
+## Repeat-prevention rules
+
+1. Every run is keyed by: base runtime commit, candidate runtime commit, model SHA-256, benchmark prompt/token-ID SHA-256 and token count, build flags, thread count, and benchmark phase.
+2. Before launching a benchmark, search this ledger and GitHub Actions history for an identical key. Reuse a completed result instead of rerunning it.
+3. A failed workflow is rerun only when the failure prevented the specific acceptance measurement and the candidate remains eligible. A candidate rejected by a valid paired measurement is not rerun merely to fix unrelated workflow steps.
+4. A candidate is eligible for promotion only after correctness tests pass and a same-run paired A/B records at least +3% in its declared end-to-end target category with no worse than -1% in any other required category. Gains below 1% are rejected. A 1–3% result gets at most one controlled repeat.
+5. Record negative results as closed investigations. Reopening requires new profile evidence or a materially different architecture, not a new branch name or small parameter change.
+6. Keep CPU-only and GPU measurements separate. Hosted runners are screening; the laptop remains the final CPU/GPU acceptance target.
+7. Do not rerun tests already proven by the same source/runtime commit and exact test configuration unless source, compiler/build settings, test harness, or target environment materially changed.
+
+## Protected baseline and current best
+
+- Repository: `ThoroughSmile/NEW_1`
+- Main HEAD when this ledger was created: `fd0663608be442bc6c7aa12a5bf2fda0979ee6de`
+- Protected runtime-code baseline: `4d8e78e0a7e1f47d674b55018f027146ec1fd1f3`
+- Mainline comparison run: [51851654545](https://github.com/ThoroughSmile/NEW_1/actions/runs/51851654545)
+- Mainline result in the status report: 72.79% geometric-mean performance vs pinned llama.cpp; short decode 88.1%. No category has reached 100%.
+- Latest full profile of current main: [51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257), profile commit `84783b537d378e7c8d4e24301c2f91ddbb8d6cfc`.
+- Profile model SHA-256: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526` (Qwen3.5 0.8B Q4_K_M).
+- Profile build: Windows hosted runner, Release, AVX2 enabled, four CPU workers, Vulkan disabled, five measured repetitions after warmup.
+
+### Mainline profile facts (run 51901523257)
+
+| Phase | Profiled projection time | Breakdown |
+|---|---:|---|
+| 140-token prefill | 862.898 ms of 1,352.133 ms (63.82%) | Q4_K 510.967 ms; Q6_K 235.673 ms; Q5_K 54.238 ms; Q8_0 53.199 ms; F32 8.820 ms |
+| Nine-step decode profile | 200.104 ms total | Q6_K 100.754 ms (50.35%); Q4_K 78.401 ms (39.18%); Q5_K 9.866 ms; Q8_0 9.622 ms; F32 1.462 ms |
+
+Q4_K + Q6_K account for 89.53% of measured decode projection time. The single largest tensor was tied output head `token_embd.weight` (Q6_K): 52.524 ms over nine calls, 26.25% of all measured decode projection time. The rest of the profile is distributed across Q6_K attention QKV, Q4_K/Q6_K FFN and attention projections. These are profiling totals, not isolated causal estimates or DRAM bandwidth measurements.
+
+## Closed experiments
+
+### EXP-2026-12-26-Q4K-SWIGLU-STREAM — rejected
+
+- Branch: `experiment/q4k-swiglu-stream-20261226`
+- Runtime candidate: `65c4bc68342d948cdf0cb7b8bf0765b9f340a9d3`
+- Base: current main runtime code; model SHA-256 as above.
+- Change: stream SwiGLU activations into Q4_K prefill activation panels rather than materializing the complete activated gate matrix and repacking it.
+- Correctness/build: [run 51914963427](https://github.com/ThoroughSmile/NEW_1/actions/runs/51914963427) passed Windows Release build, five targeted Qwen3.5 correctness suites, exact model SHA verification, and completed the independent end-to-end benchmark.
+- Paired short A/B: [run 51915031529](https://github.com/ThoroughSmile/NEW_1/actions/runs/51915031529). 140-token prompt, 4 workers, five repetitions. Main prefill 1,071.623 ms vs candidate 1,076.905 ms (-0.49% throughput); main decode 44.519 tok/s vs candidate 43.981 tok/s (-1.21%). **Rejected.**
+- Additional paired run: [run 51915626819](https://github.com/ThoroughSmile/NEW_1/actions/runs/51915626819). Identical model and 4-worker Release/AVX2 configuration. Short prefill was 1,383.306 ms main vs 1,342.339 ms candidate (+3.05% candidate throughput), but this conflicts with the earlier paired short-prefill result; short decode was 27.605 vs 27.518 tok/s (-0.32%). Not a repeatable improvement.
+- Long pair in run 51915626819: 1,036 prompt tokens; main prefill 10,408.952 ms, candidate 10,357.094 ms (+0.50% throughput); main decode 20.182 tok/s, candidate 19.942 tok/s (-1.19%). The pinned llama.cpp long step did not run because the workflow command had over-escaped shell line continuations, causing argparse to report required flags missing. Custom main/candidate values were still paired on the same runner and the candidate misses the prefill gain gate and decode non-regression gate.
+- Decision: **reject and close**. Do not rerun this candidate or fix its benchmark workflow for another attempt. Keep all code off main. The independent full run's cross-run ratios are not used as a paired speedup claim.
+
+### EXP-2026-12-26-GDN-PRESCALED-KEY — rejected
+
+- Branch: `experiment/gdn-serial-prescaled-key-step-20261226`
+- Runtime candidate: `d68d055a57449c5771b7bc29340e7ffb7248ddd3`
+- Pair-workflow commit: `763fdb1d841e4c799ec04655c8ac877757fc8ed2`
+- Change: replace the current four-row Gated DeltaNet decode-step with the historical pre-scaled-key serial state-column implementation; no other layer, quantized projection, or state representation changes.
+- Correctness/full-model run: [51913288890](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913288890) passed Windows Release build, the five targeted recurrent/attention/weight/layer/CPU-operator suites, model hash verification, and four-phase matched benchmark.
+- Independent four-phase ratios in run 51913288890: short prefill 59.19%, short decode 87.07%, long prefill 62.05%, long decode 71.37% vs pinned llama.cpp. Geometric mean approximately 68.5%. (Separate-run ratios; diagnostic, not the paired A/B decision.)
+- Same-run paired comparison: [51913315670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913315670), same model hash/token IDs, four workers, short 140-token prompt. Main decode 29.925 tok/s vs candidate 29.144 tok/s (-2.61%); main prefill 1,399.292 ms vs candidate 1,402.306 ms (candidate throughput -0.21%). Pinned llama.cpp measured 34.579 decode tok/s and 158.572 prefill tok/s.
+- Decision: **reject and close**. Do not merge or retest the serial GDN path.
+
+## Incomplete / invalid measurements
+
+- Run [51915626819](https://github.com/ThoroughSmile/NEW_1/actions/runs/51915626819), step 12 (long llama.cpp benchmark), was invalid due to malformed shell continuation/argument parsing. The custom-engine paired long timings are valid for candidate-vs-main, but no llama.cpp long-prefill ratio exists from this run.
+- Because EXP-2026-12-26-Q4K-SWIGLU-STREAM is rejected on its paired candidate-vs-main thresholds, the invalid reference step does not justify rerunning the workflow. A future, genuinely different candidate can use a corrected workflow.
+
+## Next experiment selection
+
+Do not continue Q6_K R4 accumulator/layout/output-row variations already rejected in the dated status report. Do not continue GDN task-granularity variations or pre-scaled-key serial recurrence. Do not reopen the SwiGLU panel-copy path.
+
+The next candidate must be selected from the measured Q4_K/Q6_K projection workload and be architecturally different from those closed investigations. Before coding, document the predicted end-to-end upside, expected category, target-hardware compatibility, correctness risks, and a kill threshold. Benchmark only after a substantive implementation exists.
