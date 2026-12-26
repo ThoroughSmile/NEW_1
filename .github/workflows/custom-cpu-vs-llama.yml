@@ -90,6 +90,10 @@ jobs:
               echo "${label}: Q6_K R4 output-head kernel did not activate" >&2
               exit 1
             fi
+            if ! grep -Fq "NEW1_Q6K_R4_BROADCASTS=active" "${label}_custom.log"; then
+              echo "${label}: projection-wide Q8_K activation broadcasts did not activate" >&2
+              exit 1
+            fi
 
             if ! grep -Fq "NEW1_SWIGLU_PARALLEL=active" "${label}_custom.log"; then
               echo "${label}: batch SwiGLU parallel path did not activate" >&2

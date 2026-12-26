@@ -766,6 +766,12 @@ void Qwen35WeightStore::linear(
                         ggml_q6_k_matvec_interleaved4_f32_avx2(
                             cached->second, output_features, input_features,
                             input, output);
+                        if (weight_name == "token_embd.weight") {
+                            static std::atomic_flag reported_r4_broadcasts = ATOMIC_FLAG_INIT;
+                            if (!reported_r4_broadcasts.test_and_set(std::memory_order_relaxed)) {
+                                std::fputs("NEW1_Q6K_R4_BROADCASTS=active\\n", stderr);
+                            }
+                        }
                         return;
                     }
                 }
