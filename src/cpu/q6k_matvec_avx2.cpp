@@ -1355,8 +1355,29 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
     }
     const auto activations = quantize_q8k(input);
     auto& pool = CpuThreadPool::instance();
-    const std::size_t groups = rows / 4U;
     const std::size_t operations = rows * columns;
+
+    // The paired R8 kernel is used when all output rows can be processed as
+    // adjacent R4 groups. It reuses each Q8 vector across both groups.
+    if (rows % 8U == 0U) {
+        const std::size_t pairs = rows / 8U;
+        if (pool.concurrency() > 1U && operations >= 750'000U
+            && pairs >= pool.concurrency() * 2U) {
+            const std::size_t grain = std::max<std::size_t>(
+                1U, (pairs + pool.concurrency() * 4U - 1U)
+                    / (pool.concurrency() * 4U));
+            pool.parallel_for(pairs, grain, [&](std::size_t begin, std::size_t end) {
+                q6k_rows_r8_paired_q8k(
+                    repacked, rows, columns, activations, output, begin, end);
+            });
+        } else {
+            q6k_rows_r8_paired_q8k(
+                repacked, rows, columns, activations, output, 0U, pairs);
+        }
+        return;
+    }
+
+    const std::size_t groups = rows / 4U;
     if (pool.concurrency() > 1U && operations >= 750'000U
         && groups >= pool.concurrency() * 2U) {
         const std::size_t grain = std::max<std::size_t>(
