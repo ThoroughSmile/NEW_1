@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -146,6 +147,63 @@ void test_q6_k_superblock() {
     }
 }
 
+void test_q4k_4x8_panel_matches_existing_interleaved_kernel() {
+    constexpr std::size_t rows = 16U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t batch = 8U;
+    constexpr std::size_t row_bytes = (columns / 256U) * 144U;
+    constexpr std::size_t blocks = columns / 256U;
+
+    std::vector<std::byte> encoded(rows * row_bytes);
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks; ++block) {
+            const std::size_t offset = row * row_bytes + block * 144U;
+            put_u16(encoded, offset, static_cast<std::uint16_t>(0x3c00U + (row % 4U) * 0x40U));
+            put_u16(encoded, offset + 2U, static_cast<std::uint16_t>(0x3800U + (row % 3U) * 0x40U));
+            for (std::size_t i = 0; i < 12U; ++i) {
+                encoded[offset + 4U + i] =
+                    static_cast<std::byte>((i * 37U + row * 23U + block * 11U) & 0xffU);
+            }
+            for (std::size_t i = 0; i < 128U; ++i) {
+                encoded[offset + 16U + i] =
+                    static_cast<std::byte>((i * 17U + row * 31U + block * 13U) & 0xffU);
+            }
+        }
+    }
+
+    std::vector<std::byte> interleaved(encoded.size());
+    inference::ggml_q4_k_repack_rows_interleaved8_avx2(
+        encoded, rows, columns, interleaved);
+    constexpr std::size_t meta_bytes_per_group_block = 448U;
+    std::vector<std::byte> meta(
+        (rows / 8U) * blocks * meta_bytes_per_group_block);
+    inference::ggml_q4_k_build_interleaved8_meta_avx2(
+        encoded, rows, columns, meta);
+
+    std::vector<float> input(columns * batch);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch; ++token) {
+            input[feature * batch + token] =
+                std::sin(static_cast<float>(feature * 3U + token * 7U) * 0.013F)
+                + std::cos(static_cast<float>(feature + token * 11U) * 0.007F);
+        }
+    }
+
+    std::vector<float> reference(rows * batch);
+    std::vector<float> candidate(rows * batch);
+    inference::ggml_q4_k_matmul_interleaved8_f32_avx2(
+        interleaved, rows, columns, input, batch, reference);
+    inference::ggml_q4_k_matmul_interleaved8_4x8_f32_avx2(
+        interleaved, meta, rows, columns, input, batch, candidate);
+
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        require(std::isfinite(candidate[i]), "Q4_K 4x8 panel output must be finite");
+        const float tolerance = 0.01F + std::abs(reference[i]) * 0.002F;
+        require(std::abs(candidate[i] - reference[i]) <= tolerance,
+                "Q4_K 4x8 panel must match the existing interleaved AVX2 kernel");
+    }
+}
+
 void test_rejects_invalid_shapes_and_payload_sizes() {
     require(inference::ggml_storage_size_bytes(12, 256) == 144, "Q4_K storage size");
     require(inference::ggml_storage_size_bytes(13, 256) == 176, "Q5_K storage size");
@@ -183,6 +241,7 @@ int main() {
         test_q4_and_q5_32_element_blocks();
         test_q4_k_and_q5_k_superblocks();
         test_q6_k_superblock();
+        test_q4k_4x8_panel_matches_existing_interleaved_kernel();
         test_rejects_invalid_shapes_and_payload_sizes();
         std::cout << "All GGML dequantization tests passed.\n";
         return 0;
