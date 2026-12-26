@@ -782,3 +782,12 @@ Existing code has a separately gated path under `INFERENCE_USE_GGML_CPU_GDN`. It
 **Kill/promotion gate:** one same-run five-sample paired A/B for 140- and 1,036-token prompts. Select the largest positive of the four phase changes as target; require at least +3%. Sum negative changes across all three other categories; that combined loss must not exceed target_gain_pct / 5. A target below +1% rejects immediately; +1–3% permits at most one controlled repeat. If this one backend-selection experiment misses, keep the flag OFF and close it; no backend, thread-count, scheduling, or kernel parameter sweep is authorized.
 
 The candidate branch and paired workflow are isolated. Main retains the default OFF setting and the accepted persistent KV implementation.
+
+
+### Upstream GDN backend paired validation — launched
+
+- Candidate branch: `experiment/upstream-ggml-gdn-prefill-20261226`, workflow commit [5e0551f](https://github.com/ThoroughSmile/NEW_1/commit/5e0551f37f6c541b859a6e1ca8532c946d4024b6).
+- Paired validation run: [52014209951](https://github.com/ThoroughSmile/NEW_1/actions/runs/52014209951).
+- Current state at this report update: both source checkouts, cache restore and dual CMake configuration completed; the Release control/candidate build plus candidate test compilation is active. No performance samples or pass/fail decision exist yet.
+- Control: main source, `INFERENCE_USE_GGML_CPU_GDN=OFF`. Candidate: same source, `INFERENCE_USE_GGML_CPU_GDN=ON`. Candidate correctness suites and activation marker are mandatory before timing. The experiment workflow applies the shared aggregate regression budget.
+- Do not repeat or create another GDN/backend variant while run 52014209951 is active. Main retains GDN OFF; candidate remains isolated.

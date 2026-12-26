@@ -556,3 +556,10 @@ The first KV-panel paired sample set measured +22.26% long decode, -3.23% short 
 - Hypothesis: upstream CPU GDN must save at least ~229 ms net over the 664.973 ms main GDN stage at long context to reach the +3% whole-prefill gate. Layout conversion overhead is included in the candidate result; no assumed gross-kernel speedup is accepted.
 - Kill gate: one same-run five-sample main/candidate A/B at short and long prompt length, plus pinned llama.cpp references. Target is the largest positive phase change, must be ≥+3%; summed negative changes in the other three phases must not exceed target_gain_pct/5. Below +1% closes immediately; +1–3% permits one controlled repeat only. No thread-count or backend parameter sweep.
 - Decision pending paired result. Do not change main's default GDN OFF setting unless the candidate meets correctness, activation and combined-regression requirements.
+
+
+### EXP-2026-12-26-UPSTREAM-GGML-GDN-PREFILL — paired workflow launched
+
+- Paired workflow commit [5e0551f](https://github.com/ThoroughSmile/NEW_1/commit/5e0551f37f6c541b859a6e1ca8532c946d4024b6) on isolated branch `experiment/upstream-ggml-gdn-prefill-20261226`.
+- Run [52014209951](https://github.com/ThoroughSmile/NEW_1/actions/runs/52014209951) has checked out candidate and main control, restored pinned llama.cpp cache, and completed both CMake configurations. The Release builds and candidate correctness tests are active. No timing samples, activation verification or performance conclusion yet.
+- Main is not modified by this experiment. Candidate differs only in `INFERENCE_USE_GGML_CPU_GDN=ON`; main control is OFF. Keep this one run as the only authorized measurement for this hypothesis; do not launch duplicates or parameter variants.
