@@ -5,6 +5,11 @@
 
 namespace inference {
 
+// Return the byte count of the aligned R4 packed layout, or zero for invalid/overflowing dimensions.
+[[nodiscard]] std::size_t ggml_q6_k_interleaved4_repacked_size(
+    std::size_t rows,
+    std::size_t columns) noexcept;
+
 // Repack regular GGUF Q6_K rows into IK's four-row interleaved R4 layout.
 // The packed representation is the same total size as the source tensor.
 void ggml_q6_k_repack_rows_interleaved4_avx2(
