@@ -1376,6 +1376,15 @@ void tiled_matmul_prepared_impl(
         throw std::invalid_argument("Tiled Q4_K/Q6_K weight payload size is invalid.");
     }
 
+    if constexpr (Q6) {
+        // This is the actual large-batch Q6_K 4x8 AVX2 tiled kernel used by
+        // model projections (including the fused Q4_K/Q6_K path).
+        static std::atomic_flag reported_q6_tiled = ATOMIC_FLAG_INIT;
+        if (!reported_q6_tiled.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_NATIVE_Q6K_TILED=active\\n", stderr);
+        }
+    }
+
     const std::size_t row_bytes = *ggml_storage_size_bytes(ggml_type, columns);
     const std::size_t blocks_per_token = columns / TILED_TILE_K;
     // Schedule one 16-row microtile per task. The previous 256-row
