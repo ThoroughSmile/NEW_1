@@ -620,3 +620,17 @@ The long-decode result is a substantial positive signal and clears the +3% targe
 The workflow then failed before running pinned llama.cpp because `tools/benchmark_llama_cpp.py` attempted `git remote add origin` in a cached `llama-cpp-baseline/llama.cpp` checkout where `origin` already existed (`error: remote origin already exists`). This is a benchmark setup defect, not a candidate build or correctness failure. As a result, this run produced no same-run llama.cpp ratios and the artifact-upload step was skipped. Do not describe the +22.26% as a gain versus llama.cpp.
 
 **Next action:** treat this as a promising but unaccepted KV architecture. Preserve the current samples, investigate the consistent prefill slowdown before changing runtime code, and make the benchmark helper idempotent before any further full comparison. Do not create tile-width, panel-width, softmax or scheduling variants. Candidate remains isolated; no runtime change was promoted.
+
+
+## KV prefill-regression follow-up — state layout correction in paired test
+
+The first KV-panel A/B showed long decode +22.26% versus main while short/long prefill were -3.23%/-2.81%. Code-path inspection showed the persistent cache is only read on single-token decode; prefill only invalidated the cache. The cache metadata had also been inserted between the existing KV buffers and the pre-existing prefill scratch members in `Qwen35FullAttentionLayerState`.
+
+One narrow follow-up was made: move the decode-only cache member to the end of the state object, preserving the offsets of all existing scratch members. No prefill arithmetic, attention kernel, cache format, panel width, task scheduling or quantized projection code changed. This is a layout-preservation hypothesis, not a proven cause of the prefill regression.
+
+The paired workflow was also corrected to remove an existing cached Git `origin` before the benchmark helper reinitializes the pinned llama.cpp checkout. This addresses the setup failure in run [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513).
+
+- Candidate commit: [39f3a4d](https://github.com/ThoroughSmile/NEW_1/commit/39f3a4dc4413aa80fad1b5e64fab5a253d83d385).
+- Paired validation: [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378), currently in progress.
+- One generic push workflow [52007224543](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224543) also started due repository-wide source triggers. No further candidate commits are planned before this paired result.
+- Current decision remains **not promoted**. Await the corrected paired medians; do not infer that moving the member fixed prefill performance until the results show it.
