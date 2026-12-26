@@ -89,52 +89,68 @@ jobs:
           print(f"MODEL_SHA256={actual}")
           PY
 
-      - name: Run paired short prefill and decode
+      - name: Run three matched short prompt pairs
         shell: bash
         run: |
           set -euo pipefail
           MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short.log
-          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short.log
+          for repetition in 1 2 3; do
+            if [[ "$repetition" == "2" ]]; then order=(candidate control); else order=(control candidate); fi
+            for engine in "\${order[@]}"; do
+              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 128 32 2>&1 | tee "$engine-short-r\${repetition}.log"
+            done
+          done
           python - <<'PY'
-          import pathlib, re
-          def last(path, pattern):
-              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-              found = re.findall(pattern, text, re.M)
-              if not found: raise SystemExit(f"{path}: missing {pattern}")
-              return found[-1]
-          control_ids=last("control-short.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          candidate_ids=last("candidate-short.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          if control_ids != candidate_ids: raise SystemExit("Short prompt token IDs differ")
-          candidate_log=pathlib.Path("candidate-short.log").read_text(encoding="utf-8",errors="replace")
-          if "NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active" not in candidate_log:
-              raise SystemExit("Candidate Q6_K AVX2 panel bias-sum path did not activate")
-          pathlib.Path("short_token_ids.txt").write_text(control_ids+"\n",encoding="utf-8")
-          print(f"SHORT_MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+          import pathlib,re
+          def last(path,pattern):
+              text=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
+              values=re.findall(pattern,text,re.M)
+              if not values: raise SystemExit(f"{path}: missing {pattern}")
+              return values[-1]
+          expected=None
+          for engine in ("control","candidate"):
+              for repetition in (1,2,3):
+                  path=f"{engine}-short-r{repetition}.log"
+                  ids=last(path,r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+                  if expected is None: expected=ids
+                  if ids!=expected: raise SystemExit(f"{path}: prompt IDs differ")
+                  log=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
+                  if engine=="candidate" and "NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active" not in log:
+                      raise SystemExit(f"{path}: Q6K bias-sum SIMD marker absent")
+          pathlib.Path("short_token_ids.txt").write_text(expected+"\n",encoding="utf-8")
+          print(f"SHORT_MATCHED_PROMPT_TOKENS={len(expected.split(','))}")
           PY
 
-      - name: Run paired long prefill and decode
+      - name: Run three matched long prompt pairs
         shell: bash
         run: |
           set -euo pipefail
           MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee control-long.log
-          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee candidate-long.log
+          for repetition in 1 2 3; do
+            if [[ "$repetition" == "2" ]]; then order=(candidate control); else order=(control candidate); fi
+            for engine in "\${order[@]}"; do
+              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 1024 32 2>&1 | tee "$engine-long-r\${repetition}.log"
+            done
+          done
           python - <<'PY'
-          import pathlib, re
-          def last(path, pattern):
+          import pathlib,re
+          def last(path,pattern):
               text=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
-              found=re.findall(pattern,text,re.M)
-              if not found: raise SystemExit(f"{path}: missing {pattern}")
-              return found[-1]
-          control_ids=last("control-long.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          candidate_ids=last("candidate-long.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
-          if control_ids != candidate_ids: raise SystemExit("Long prompt token IDs differ")
-          candidate_log=pathlib.Path("candidate-long.log").read_text(encoding="utf-8",errors="replace")
-          if "NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active" not in candidate_log:
-              raise SystemExit("Candidate Q6_K AVX2 panel bias-sum path did not activate on long prompt")
-          pathlib.Path("long_token_ids.txt").write_text(control_ids+"\n",encoding="utf-8")
-          print(f"LONG_MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+              values=re.findall(pattern,text,re.M)
+              if not values: raise SystemExit(f"{path}: missing {pattern}")
+              return values[-1]
+          expected=None
+          for engine in ("control","candidate"):
+              for repetition in (1,2,3):
+                  path=f"{engine}-long-r{repetition}.log"
+                  ids=last(path,r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+                  if expected is None: expected=ids
+                  if ids!=expected: raise SystemExit(f"{path}: prompt IDs differ")
+                  log=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
+                  if engine=="candidate" and "NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active" not in log:
+                      raise SystemExit(f"{path}: Q6K bias-sum SIMD marker absent")
+          pathlib.Path("long_token_ids.txt").write_text(expected+"\n",encoding="utf-8")
+          print(f"LONG_MATCHED_PROMPT_TOKENS={len(expected.split(','))}")
           PY
 
       - name: Benchmark pinned llama.cpp on exact short and long token IDs
@@ -160,63 +176,74 @@ jobs:
             --threads 4 --generation-tokens 32 --repetitions 5 --reuse-existing \
             2>&1 | tee long-llama_cpp.log
 
-      - name: Compare throughput and enforce Q6K bias-sum gate
+      - name: Compare median throughput and enforce Q6K bias-sum gate
         shell: bash
         run: |
           python - <<'PY'
-          import pathlib,re
+          import pathlib,re,statistics
           def metric(path,key):
               text=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
               values=re.findall(rf"^{re.escape(key)}=([0-9.]+)$",text,re.M)
               if not values: raise SystemExit(f"{path}: missing {key}")
               return float(values[-1])
           def compare(phase):
-              main_path=f"control-{phase}.log"
-              candidate_path=f"candidate-{phase}.log"
-              prompt=int(metric(main_path,"PROMPT_TOKENS"))
-              if int(metric(candidate_path,"PROMPT_TOKENS")) != prompt:
-                  raise SystemExit(f"{candidate_path}: prompt count mismatch")
-              if int(metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PROMPT_TOKENS")) != prompt:
-                  raise SystemExit(f"{phase}: llama.cpp prompt count mismatch")
-              for path in (main_path,candidate_path):
-                  if int(metric(path,"CPU_WORKER_POOL_SIZE")) != 4: raise SystemExit(f"{path}: worker count mismatch")
-                  if int(metric(path,"DECODE_FORWARD_STEPS")) != 32: raise SystemExit(f"{path}: decode step mismatch")
-              main_prefill=prompt*1000.0/metric(main_path,"PREFILL_MS")
-              candidate_prefill=prompt*1000.0/metric(candidate_path,"PREFILL_MS")
-              llama_prefill=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
-              main_decode=metric(main_path,"MODEL_DECODE_TOKENS_PER_SECOND")
-              candidate_decode=metric(candidate_path,"MODEL_DECODE_TOKENS_PER_SECOND")
-              llama_decode=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
-              print(f"{phase.upper()}_MAIN_PREFILL={main_prefill:.2f}")
-              print(f"{phase.upper()}_CANDIDATE_PREFILL={candidate_prefill:.2f}")
-              print(f"{phase.upper()}_LLAMA_PREFILL={llama_prefill:.2f}")
-              print(f"{phase.upper()}_PREFILL_GAIN={(candidate_prefill/main_prefill-1)*100:+.2f}%")
-              print(f"{phase.upper()}_DECODE_CHANGE={(candidate_decode/main_decode-1)*100:+.2f}%")
-              return candidate_prefill/main_prefill-1.0,candidate_decode/main_decode-1.0
+              main_prefill=[]; candidate_prefill=[]
+              main_decode=[]; candidate_decode=[]
+              prompt=None
+              for repetition in (1,2,3):
+                  for engine in ("control","candidate"):
+                      path=f"{engine}-{phase}-r{repetition}.log"
+                      n=int(metric(path,"PROMPT_TOKENS"))
+                      if prompt is None: prompt=n
+                      if n!=prompt: raise SystemExit(f"{path}: prompt count mismatch")
+                      if int(metric(path,"CPU_WORKER_POOL_SIZE"))!=4:
+                          raise SystemExit(f"{path}: worker count mismatch")
+                      if int(metric(path,"DECODE_FORWARD_STEPS"))!=32:
+                          raise SystemExit(f"{path}: decode step mismatch")
+                      prefill=n*1000.0/metric(path,"PREFILL_MS")
+                      decode=metric(path,"MODEL_DECODE_TOKENS_PER_SECOND")
+                      if engine=="control":
+                          main_prefill.append(prefill); main_decode.append(decode)
+                      else:
+                          candidate_prefill.append(prefill); candidate_decode.append(decode)
+              if int(metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PROMPT_TOKENS"))!=prompt:
+                  raise SystemExit(f"{phase}: llama prompt count mismatch")
+              mpre=statistics.median(main_prefill)
+              cpre=statistics.median(candidate_prefill)
+              mdec=statistics.median(main_decode)
+              cdec=statistics.median(candidate_decode)
+              llama_pre=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+              llama_dec=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+              print(f"{phase.upper()}_MAIN_PREFILL_SAMPLES={','.join(f'{x:.2f}' for x in main_prefill)}")
+              print(f"{phase.upper()}_CANDIDATE_PREFILL_SAMPLES={','.join(f'{x:.2f}' for x in candidate_prefill)}")
+              print(f"{phase.upper()}_MAIN_PREFILL_MEDIAN={mpre:.2f}")
+              print(f"{phase.upper()}_CANDIDATE_PREFILL_MEDIAN={cpre:.2f}")
+              print(f"{phase.upper()}_LLAMA_PREFILL={llama_pre:.2f}")
+              print(f"{phase.upper()}_PREFILL_GAIN={(cpre/mpre-1)*100:+.2f}%")
+              print(f"{phase.upper()}_DECODE_CHANGE={(cdec/mdec-1)*100:+.2f}%")
+              print(f"{phase.upper()}_LLAMA_DECODE={llama_dec:.2f}")
+              return cpre/mpre-1.0,cdec/mdec-1.0
           short=compare("short")
           long=compare("long")
           best=max(short[0],long[0])
           if best>=0.03 and min(short[0],long[0])>=-0.01 and min(short[1],long[1])>=-0.01:
               print("RESULT=PASS_Q6K_PANEL_BIAS_SUM_GATE")
-          elif best<0.01:
-              print("RESULT=REJECT_Q6K_PANEL_BIAS_SUM_GAIN_BELOW_1_PERCENT")
-              raise SystemExit("Q6_K panel bias-sum prefill gain below the 1% kill threshold.")
           else:
-              print("RESULT=FAIL_Q6K_PANEL_BIAS_SUM_ACCEPTANCE_GATE")
-              raise SystemExit("Q6_K panel bias-sum candidate failed its acceptance gate.")
+              print("RESULT=REJECT_Q6K_PANEL_BIAS_SUM_AFTER_SINGLE_REPEAT")
+              raise SystemExit("The single controlled repeat did not meet the Q6K bias-sum acceptance gate.")
           PY
 
-      - name: Upload paired Q6K bias-sum logs
+      - name: Upload repeated paired Q6K bias-sum logs
         uses: actions/upload-artifact@v4
         with:
-          name: q6k-panel-bias-sum-avx2-main-candidate-paired
+          name: q6k-panel-bias-sum-avx2-controlled-repeat
           path: |
-            control-short.log
-            candidate-short.log
+            control-short-r*.log
+            candidate-short-r*.log
             short-llama_cpp.log
             short_token_ids.txt
-            control-long.log
-            candidate-long.log
+            control-long-r*.log
+            candidate-long-r*.log
             long-llama_cpp.log
             long_token_ids.txt
           if-no-files-found: error
