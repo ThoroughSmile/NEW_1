@@ -270,3 +270,16 @@ The candidate regressed **2.69% in prefill and 4.93% in decode** relative to mai
 ## D3D11 Windows bridge validation — December 26, 2026
 
 The new D3D11 bridge startup/fallback tests passed. The hosted benchmark completed, but the runner exposed only Microsoft Hyper-V video and software WARP. It did not expose a physical GPU. WARP prefill/decode were 6.00/0.46 tok/s versus 158.44/44.43 tok/s on CPU; these figures do not predict R7 M460 performance. Physical-GPU operator correctness was skipped by the workflow as designed. No target Radeon performance claim is made. See [docs/HARDWARE_GPU_EXECUTION.md](../HARDWARE_GPU_EXECUTION.md) and [the experiment ledger](../EXPERIMENT_LEDGER.md).
+
+
+## Q6_K output-head substitution — final result and rejection
+
+The isolated ggml batch-one output-head route passed the Release build and all five targeted correctness suites. Its marker confirmed the new path actually executed. The same-run paired benchmark [51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625) rejected it:
+
+| Engine | Prefill | Decode |
+|---|---:|---:|
+| current main | 119.64 tok/s | 43.313 tok/s |
+| Q6_K output-head candidate | 122.74 tok/s | 39.436 tok/s |
+| pinned llama.cpp | 216.72 tok/s | 51.106 tok/s |
+
+The candidate gained 2.60% prefill but lost 8.95% decode relative to main. It is rejected, remains off main, and will not be retested as-is. This closes the upstream Q6_K batch-one substitution hypothesis. Full details and model/prompt fingerprints are in [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md).

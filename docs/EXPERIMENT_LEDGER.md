@@ -166,3 +166,18 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Authoritative same-config paired main-vs-candidate benchmark: [run 51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625). Both control and candidate build with `INFERENCE_USE_GGML_CPU_MATMUL=ON`, identical Release/AVX2 settings, same verified model and prompt IDs, four workers, and 32 decode steps. The benchmark checks that the candidate emits `NEW1_GGML_Q6K_OUTPUT_HEAD=active`; no speedup is accepted unless that marker appears.
 - Promotion/kill gate: at least +3% short-decode throughput vs same-config current main and no worse than -1% short-prefill. Below +1% is immediate rejection; 1–3% receives at most one controlled repeat. Correctness and model-hash verification must pass. No runtime changes are promoted to main by this experiment until all gates pass.
 - Do not rerun either run ID if it completes successfully or yields a valid performance result. If one fails, inspect the failed job logs and correct only the demonstrated failure before any new test.
+
+
+### EXP-2026-12-26-Q6K-OUTPUT-HEAD-GGML-BATCH1 — rejected by paired A/B
+
+- Candidate branch/source commit: `experiment/q6k-output-head-ggml-batch1-20261226` / `792b430ddbe4c09662ca51ae527985e463397242`.
+- The Q6_K output-head dispatch marker was observed in the candidate log: `NEW1_GGML_Q6K_OUTPUT_HEAD=active`. Thus the intended path really ran; the comparison is not a silent fallback.
+- Full correctness candidate workflow: [51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546), Windows Release/AVX2 build and five targeted Qwen3.5 test suites passed, with the exact model SHA verified. Its independent candidate-vs-llama benchmark is diagnostic only because its configuration enables upstream ggml prefill dispatch in both the candidate and main codebase; no same-config promotion decision is derived from it.
+- Authoritative paired main-vs-candidate workflow: [51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625). Both control and candidate built successfully with `INFERENCE_USE_GGML_CPU_MATMUL=ON`, same Windows runner, Release/AVX2, four workers, model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, identical 140 prompt token IDs, and 32 decode forward steps. Pinned llama.cpp ran on the same exact tokens.
+  - Main: prefill 119.64 tok/s; decode 43.313 tok/s.
+  - Candidate: prefill 122.74 tok/s; decode 39.436 tok/s.
+  - Pinned llama.cpp: prefill 216.724 tok/s; decode 51.106 tok/s.
+  - Candidate vs main: **+2.60% prefill throughput, -8.95% decode throughput**.
+  - Main vs llama.cpp: 55.20% prefill / 84.75% decode. Candidate: 56.64% prefill / 77.17% decode.
+- Decision: **reject and close**. This is a clear decode regression despite a small prefill gain. Do not merge, rerun, or make tuning variants of this output-head upstream dispatch. Keep all source changes on its experimental branch.
+- The independent full candidate workflow [51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546) was still benchmarking when this decision was made; it cannot override the same-run main-vs-candidate rejection and must not trigger a repeat.
