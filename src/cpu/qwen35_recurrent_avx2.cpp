@@ -309,23 +309,27 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
     const auto& decays = state.decay_scratch;
 
+    // Each task owns four disjoint value rows of one head's recurrent state.
+    // This exposes independent row tiles to the worker pool instead of
+    // serializing all tiles within each head's task.
     auto& pool = CpuThreadPool::instance();
-    pool.parallel_for(heads, 1U,
+    pool.parallel_for(heads * tiles_per_head, 1U,
         [&](std::size_t begin, std::size_t end) {
-            for (std::size_t head = begin; head < end; ++head) {
+            for (std::size_t task = begin; task < end; ++task) {
+                const std::size_t head = task / tiles_per_head;
+                const std::size_t tile = task % tiles_per_head;
+                const std::size_t value_start = tile * rows_per_tile;
+                float* state_rows = state.values.data()
+                    + head * matrix_size + value_start * dimension;
                 const float* q_head = q.data() + head * dimension;
                 const float* k_head = k.data() + head * dimension;
-                const float* v_head = v.data() + head * dimension;
-                float* output_head = output.data() + head * dimension;
-                float* matrix = state.values.data() + head * matrix_size;
-                for (std::size_t tile = 0; tile < tiles_per_head; ++tile) {
-                    const std::size_t value_start = tile * rows_per_tile;
-                    update_value_rows_avx2<rows_per_tile>(
-                        matrix + value_start * dimension,
-                        q_head, k_head, v_head + value_start,
-                        decays[head], beta[head], output_head + value_start,
-                        dimension, output_scale);
-                }
+                const float* v_rows = v.data() + head * dimension + value_start;
+                float* output_rows = output.data() + head * dimension + value_start;
+
+                update_value_rows_avx2<rows_per_tile>(
+                    state_rows, q_head, k_head, v_rows,
+                    decays[head], beta[head], output_rows,
+                    dimension, output_scale);
             }
         });
 }
