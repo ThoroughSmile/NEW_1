@@ -99,6 +99,9 @@ private:
     std::uint64_t q4k_interleaved8_cached_bytes_{0};
     // Lazy IK-style four-row packed Q6_K matrices used by the AVX2 decode kernel.
     std::map<std::string, std::vector<std::byte>, std::less<>> q6k_interleaved4_cache_;
+    // Each storage vector includes up to 31 bytes of leading slack; this map
+    // records the offset to its 32-byte-aligned packed R4 payload.
+    std::map<std::string, std::size_t, std::less<>> q6k_interleaved4_cache_offsets_;
     std::uint64_t q6k_interleaved4_cached_bytes_{0};
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
