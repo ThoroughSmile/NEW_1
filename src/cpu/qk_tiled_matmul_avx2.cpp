@@ -1112,18 +1112,28 @@ std::vector<tiled_tile_src1> quantize_feature_major(
         std::memset(&panel, 0, sizeof(panel));
     }
 
-    alignas(32) std::array<float, 1024> token_major_tile{};
-    const __m256i activation_bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    const std::size_t token_groups = (batch_size + 3U) / 4U;
+    if (blocks_per_token > std::numeric_limits<std::size_t>::max() / token_groups) {
+        throw std::invalid_argument("Tiled activation task count overflows size_t.");
+    }
+    const std::size_t task_count = token_groups * blocks_per_token;
 
-    // Quantize four adjacent tokens together. The source is feature-major;
-    // transpose each 8x4 patch, quantize each row, and write directly to its
-    // final token-major activation panel.
-    for (std::size_t token_start = 0; token_start < batch_size; token_start += 4U) {
-        const std::size_t actual_tokens =
-            std::min<std::size_t>(4U, batch_size - token_start);
-        for (std::size_t block_index = 0;
-             block_index < blocks_per_token; ++block_index) {
+    // Every task owns four adjacent tokens from one 256-feature block. It
+    // writes only those token slots in one activation panel, so tasks are
+    // independent and can pack the long prompt in parallel without a second
+    // full-size Q8_K staging buffer.
+    const auto pack_tasks = [&](std::size_t begin, std::size_t end) {
+        alignas(32) std::array<float, 1024> token_major_tile{};
+        const __m256i activation_bias =
+            _mm256_set1_epi8(static_cast<char>(0x80));
+        for (std::size_t task = begin; task < end; ++task) {
+            const std::size_t token_group = task / blocks_per_token;
+            const std::size_t block_index = task % blocks_per_token;
+            const std::size_t token_start = token_group * 4U;
+            const std::size_t actual_tokens =
+                std::min<std::size_t>(4U, batch_size - token_start);
             const std::size_t feature_start = block_index * 256U;
+
             if (actual_tokens == 4U) {
                 transpose_feature_major_x4(
                     input, batch_size, token_start, feature_start,
@@ -1169,14 +1179,11 @@ std::vector<tiled_tile_src1> quantize_feature_major(
                 }
 
                 if (bias_activations) {
-                    // Q6_K consumes sixteen independent 16-value sums.
                     for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
                         panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
                             static_cast<std::int32_t>(block.sums[subblock]);
                     }
                 } else {
-                    // Q4_K minima cover 32 weights, so combine each adjacent
-                    // pair of Q8_K 16-value sums while writing the final panel.
                     for (std::size_t subblock = 0; subblock < 8U; ++subblock) {
                         panel.bsums[subblock * TILED_TILE_ROWS + local_token] =
                             static_cast<std::int32_t>(block.sums[subblock * 2U])
@@ -1186,6 +1193,29 @@ std::vector<tiled_tile_src1> quantize_feature_major(
                 }
             }
         }
+    };
+
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t workers = pool.concurrency();
+    const std::size_t target_chunks = workers * 8U;
+    if (workers > 1U && task_count >= workers * 4U) {
+        const std::size_t grain =
+            std::max<std::size_t>(1U, task_count / target_chunks
+                + (task_count % target_chunks != 0U ? 1U : 0U));
+        pool.parallel_for(task_count, grain, pack_tasks);
+        static std::atomic_flag reported_q6_pack = ATOMIC_FLAG_INIT;
+        static std::atomic_flag reported_q4_pack = ATOMIC_FLAG_INIT;
+        if (bias_activations) {
+            if (!reported_q6_pack.test_and_set(std::memory_order_relaxed)) {
+                std::fputs(
+                    "NEW1_Q6K_TILED_ACTIVATION_PACK_PARALLEL=active\\n", stderr);
+            }
+        } else if (!reported_q4_pack.test_and_set(std::memory_order_relaxed)) {
+            std::fputs(
+                "NEW1_Q4K_TILED_ACTIVATION_PACK_PARALLEL=active\\n", stderr);
+        }
+    } else {
+        pack_tasks(0U, task_count);
     }
     return panels;
 }
