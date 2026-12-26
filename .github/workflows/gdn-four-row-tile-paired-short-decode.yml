@@ -1,0 +1,192 @@
+name: Paired main vs GDN four-row-tile short-decode A/B
+
+on:
+  push:
+    branches: [experiment/gdn-4row-tile-decode-20261226]
+    paths:
+      - ".github/workflows/gdn-four-row-tile-paired-short-decode.yml"
+      - "src/cpu/**"
+
+permissions:
+  contents: read
+
+jobs:
+  paired-short-decode:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout GDN four-row-tile candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          submodules: recursive
+
+      - name: Checkout current main control
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: control
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore pinned llama.cpp build cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+
+      - name: Build current main and candidate engines with identical settings
+        shell: pwsh
+        run: |
+          $flags = @(
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_BUILD_TESTS=OFF",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF",
+            "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON",
+            "-DINFERENCE_USE_GGML_CPU_MATMUL=OFF",
+            "-DINFERENCE_USE_GGML_CPU_GDN=OFF",
+            "-DINFERENCE_LLAMA_CPP_NATIVE=OFF",
+            "-DINFERENCE_LLAMA_CPP_CPU_REPACK=ON",
+            "-DGGML_AVX2=ON",
+            "-DGGML_FMA=ON",
+            "-DGGML_F16C=ON",
+            "-DGGML_AVX512=OFF",
+            "-DGGML_AVX512_VNNI=OFF",
+            "-DGGML_AVX512_VBMI=OFF",
+            "-DGGML_AVX_VNNI=OFF",
+            "-DGGML_OPENMP=ON"
+          )
+          cmake -S control -B control/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Main control configure failed." }
+          cmake --build control/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Main control build failed." }
+          cmake -S candidate -B candidate/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Candidate configure failed." }
+          cmake --build candidate/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Candidate build failed." }
+
+      - name: Download and verify exact benchmark model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$MODEL" \
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          p = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          h = hashlib.sha256()
+          with p.open("rb") as f:
+              for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                  h.update(chunk)
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          actual = h.hexdigest()
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+
+      - name: Run matched short-prompt control and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short.log
+          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short.log
+          python - <<'PY'
+          import pathlib, re
+          def ids(path):
+              t = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              a = re.findall(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", t, re.M)
+              if not a: raise SystemExit(f"{path}: missing prompt token IDs")
+              return a[-1]
+          control = ids("control-short.log")
+          candidate = ids("candidate-short.log")
+          if control != candidate:
+              raise SystemExit("Main control and candidate produced different prompt token IDs")
+          pathlib.Path("short_token_ids.txt").write_text(control + "\n", encoding="utf-8")
+          print(f"MATCHED_PROMPT_TOKENS={len(control.split(','))}")
+          PY
+
+      - name: Benchmark pinned llama.cpp on the same prompt tokens
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          LLAMA_ARGS=()
+          if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+            LLAMA_ARGS+=(--reuse-existing)
+          fi
+          python candidate/tools/benchmark_llama_cpp.py \
+            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file short_token_ids.txt \
+            --threads 4 \
+            --generation-tokens 32 \
+            --repetitions 5 \
+            "${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
+
+      - name: Compare paired short-decode throughput
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          def metric(path, key):
+              t = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              a = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", t, re.M)
+              if not a: raise SystemExit(f"{path}: missing {key}")
+              return float(a[-1])
+          prompt = int(metric("control-short.log", "PROMPT_TOKENS"))
+          for path in ("candidate-short.log", "short-llama_cpp.log"):
+              if int(metric(path, "PROMPT_TOKENS" if path != "short-llama_cpp.log" else "LLAMA_CPP_MATCHED_PROMPT_TOKENS")) != prompt:
+                  raise SystemExit(f"{path}: prompt token count mismatch")
+          decode_steps = int(metric("control-short.log", "DECODE_FORWARD_STEPS"))
+          candidate_steps = int(metric("candidate-short.log", "DECODE_FORWARD_STEPS"))
+          llama_steps = int(metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_FORWARD_STEPS"))
+          if decode_steps != 32 or candidate_steps != 32 or llama_steps != 32:
+              raise SystemExit("Decode-step count mismatch")
+          for path in ("control-short.log", "candidate-short.log"):
+              if int(metric(path, "CPU_WORKER_POOL_SIZE")) != 4:
+                  raise SystemExit(f"{path}: custom engine did not use four threads")
+          control_decode = metric("control-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          candidate_decode = metric("candidate-short.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+          llama_decode = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+          control_prefill = prompt * 1000.0 / metric("control-short.log", "PREFILL_MS")
+          candidate_prefill = prompt * 1000.0 / metric("candidate-short.log", "PREFILL_MS")
+          llama_prefill = metric("short-llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+          print("## Paired short-context CPU A/B")
+          print("")
+          print("All runs used the same Windows runner, verified GGUF, identical prompt token IDs, four CPU threads, AVX2/FMA, 32 decode steps, one warmup, and five timed repetitions.")
+          print("")
+          print("| Engine | Prefill | vs llama.cpp | Decode | vs llama.cpp | vs main control |")
+          print("|---|---:|---:|---:|---:|---:|")
+          print(f"| main control | {control_prefill:.2f} t/s | {control_prefill/llama_prefill*100:.2f}% | {control_decode:.2f} t/s | {control_decode/llama_decode*100:.2f}% | 100.00% |")
+          print(f"| GDN four-row-tile | {candidate_prefill:.2f} t/s | {candidate_prefill/llama_prefill*100:.2f}% | {candidate_decode:.2f} t/s | {candidate_decode/llama_decode*100:.2f}% | {candidate_decode/control_decode*100:.2f}% |")
+          print("")
+          print(f"Paired short-decode candidate/control gain: {(candidate_decode/control_decode-1)*100:+.2f}%")
+          print("")
+          print("Do not promote the candidate unless it beats main control by a repeatable, material margin.")
+          PY
+
+      - name: Upload paired comparison logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdn-four-row-tile-paired-short-decode
+          path: |
+            control-short.log
+            candidate-short.log
+            short-llama_cpp.log
+            short_token_ids.txt
+          if-no-files-found: error
+          retention-days: 14
