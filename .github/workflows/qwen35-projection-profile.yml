@@ -178,31 +178,58 @@ jobs:
 
               layer_lines = records(log, "QWEN_LAYER_PROFILE")
               ffn_lines = records(log, "QWEN_FFN_PROFILE")
+              decode_layer_lines = records(log, "QWEN_LAYER_STEP_PROFILE")
               layer_rounds = rounds(layer_lines, "QWEN_LAYER_PROFILE")
               ffn_rounds = rounds(ffn_lines, "QWEN_FFN_PROFILE")
-              if len(layer_rounds) < 6 or len(ffn_rounds) < 6:
+              decode_layer_rounds = rounds(
+                  decode_layer_lines, "QWEN_LAYER_STEP_PROFILE"
+              )
+              if len(layer_rounds) != 6 or len(ffn_rounds) != 6:
                   raise SystemExit(
-                      f"{label}: expected warmup plus five measured layer/FFN profile rounds; "
-                      f"got {len(layer_rounds)} layer and {len(ffn_rounds)} FFN rounds"
+                      f"{label}: expected one warmup plus five measured prefill layer/FFN "
+                      f"rounds; got {len(layer_rounds)} layer and {len(ffn_rounds)} FFN rounds"
                   )
+              expected_decode_rounds = 6 * steps
+              if len(decode_layer_rounds) != expected_decode_rounds:
+                  raise SystemExit(
+                      f"{label}: expected {expected_decode_rounds} decode layer rounds "
+                      f"(warmup plus five 32-step runs), got {len(decode_layer_rounds)}"
+                  )
+              for index, group in enumerate(decode_layer_rounds):
+                  if len(group) != 24:
+                      raise SystemExit(
+                          f"{label}: decode round {index} has {len(group)} layers, expected 24"
+                      )
+                  types = {row.get("type") for row in group}
+                  if types != {"recurrent", "full_attention"}:
+                      raise SystemExit(
+                          f"{label}: decode round {index} has unexpected layer types {types}"
+                      )
               print(
                   f"{label}_LAYER_PROFILE_ROUNDS={len(layer_rounds)} "
-                  f"{label}_FFN_PROFILE_ROUNDS={len(ffn_rounds)}"
+                  f"{label}_FFN_PROFILE_ROUNDS={len(ffn_rounds)} "
+                  f"{label}_DECODE_LAYER_PROFILE_ROUNDS={len(decode_layer_rounds)}"
               )
 
-              def summarize_rounds(groups, label_prefix, categories):
-                  measured = groups[-5:]
+              def summarize_rounds(
+                  groups, label_prefix, categories, measured_round_count=5
+              ):
+                  measured = groups[-measured_round_count:]
                   fields = sorted({
                       key for group in measured for row in group for key in row
                       if key.endswith("_ms") and key != "layer"
                   })
                   for category in categories:
                       rows = [
-                          [row for row in group if row.get("type") == category]
+                          [
+                              row for row in group
+                              if category is None or row.get("type") == category
+                          ]
                           for group in measured
                       ]
                       if not any(rows):
                           continue
+                      category_label = category or "all"
                       for field in fields:
                           totals = [
                               sum(float(row.get(field, 0.0)) for row in round_rows)
@@ -210,14 +237,23 @@ jobs:
                           ]
                           mean = sum(totals) / len(totals)
                           if mean:
-                              print(f"{label_prefix}_{category}_{field}_MEAN_MS={mean:.3f}")
+                              print(
+                                  f"{label_prefix}_{category_label}_{field}_MEAN_MS={mean:.3f}"
+                              )
 
               summarize_rounds(
-                  layer_rounds, f"{label}_LAYER",
+                  layer_rounds, f"{label}_PREFILL_LAYER",
                   ("recurrent", "full_attention")
               )
               summarize_rounds(
-                  ffn_rounds, f"{label}_FFN", ("",)
+                  ffn_rounds, f"{label}_PREFILL_FFN", (None,)
+              )
+              # Each group is one model-forward step with all 24 layers.
+              # Average across the five measured 32-step runs (160 groups).
+              summarize_rounds(
+                  decode_layer_rounds, f"{label}_DECODE_LAYER",
+                  ("recurrent", "full_attention"),
+                  measured_round_count=5 * steps
               )
 
           print("PROFILE_RESULT=FOUR_PHASE_OPERATOR_AND_LAYER_PROFILE_VALIDATED")
