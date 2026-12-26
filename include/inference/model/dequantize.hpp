@@ -108,6 +108,20 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     std::size_t batch_size,
     std::span<float> output);
 
+void ggml_q4_k_build_interleaved8_meta_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> meta_output);
+void ggml_q4_k_matmul_interleaved8_4x8_f32_avx2(
+    std::span<const std::byte> interleaved,
+    std::span<const std::byte> meta,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output);
+
 void ggml_q4_k_matmul_tiled_avx2(
     std::span<const std::byte> encoded,
     std::size_t rows,
