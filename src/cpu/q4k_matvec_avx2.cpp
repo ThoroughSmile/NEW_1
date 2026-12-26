@@ -1,4 +1,5 @@
 #include "inference/model/dequantize.hpp"
+#include "inference/cpu/q4k_matvec_avx2.hpp"
 
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
@@ -167,12 +168,7 @@ void q4k_rows(
 }
 
 
-struct QuantizedQ8KActivationBlock {
-    float scale{0.0F};
-    std::array<std::int8_t, 256> values{};
-    // Q8_K-style 16-value sums: Q4_K minima cover two consecutive sums.
-    std::array<std::int16_t, 16> subblock_sums{};
-};
+using QuantizedQ8KActivationBlock = Q8KMatvecActivationBlock;
 
 
 struct Q4KInterleavedBlock8 {
@@ -1430,7 +1426,7 @@ void q4k_rows_q8k_interleaved8(
                 __m256i iacc_b = _mm256_setzero_si256();
                 __m256i iacc_min_b = _mm256_setzero_si256();
 
-                const __m256i q8sums = _mm256_loadu_si256((const __m256i * )(activation.subblock_sums.data()));
+                const __m256i q8sums = _mm256_loadu_si256((const __m256i * )(activation.sums.data()));
                 __m256i q8s = _mm256_castsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1)));
                 q8s = _mm256_permute2f128_si256(q8s, q8s, 0);
 
@@ -1647,8 +1643,8 @@ QuantizedQ8KActivationBlock quantize_q8k_activation_block(
             const auto value = static_cast<int>(quantized_lanes[lane]);
             block.values[i + lane] = static_cast<std::int8_t>(value);
             const auto subblock_index = (i + lane) / 16U;
-            block.subblock_sums[subblock_index] = static_cast<std::int16_t>(
-                static_cast<int>(block.subblock_sums[subblock_index]) + value);
+            block.sums[subblock_index] = static_cast<std::int16_t>(
+                static_cast<int>(block.sums[subblock_index]) + value);
         }
     }
     return block;
@@ -1825,7 +1821,7 @@ void q4k_rows_q8k_batched(
 
                 __m256i scaled_dot_lanes = _mm256_setzero_si256();
                 const std::int32_t minimum_correction =
-                    q4k_minimum_correction(paired_minimums, activation.subblock_sums);
+                    q4k_minimum_correction(paired_minimums, activation.sums);
                 for (int group = 0; group < 8; ++group) {
                     const auto group_index = static_cast<std::size_t>(group);
                     const std::size_t activation_offset = group_index * 32U;
@@ -1881,9 +1877,9 @@ std::vector<Q4KActivationTile> q4k_make_activation_tiles(
 
                 for (std::size_t group = 0; group < 8U; ++group) {
                     tile.paired_sums[group * 16U + lane * 2U] =
-                        activation.subblock_sums[group * 2U];
+                        activation.sums[group * 2U];
                     tile.paired_sums[group * 16U + lane * 2U + 1U] =
-                        activation.subblock_sums[group * 2U + 1U];
+                        activation.sums[group * 2U + 1U];
                 }
                 for (std::size_t feature = 0; feature < 256U; ++feature) {
                     const std::size_t chunk = feature / 4U;
@@ -2119,7 +2115,7 @@ void q4k_rows_q8k_single(
             if (activation.scale == 0.0F) continue;
 
             const __m256i activation_sums = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(activation.subblock_sums.data()));
+                reinterpret_cast<const __m256i*>(activation.sums.data()));
             const auto packed0 =
                 row0.subspan(block_index * block_bytes, block_bytes);
             const auto [d0, dmin0] = q4_half_pair_to_float(packed0);
@@ -2271,6 +2267,33 @@ void ggml_q4_k_matvec_interleaved8_f32_avx2(
         interleaved, columns, activations, output, 0U, groups);
 }
 
+
+std::vector<Q8KMatvecActivationBlock> ggml_q4_k_prepare_q8k_activations_avx2(
+    std::span<const float> input) {
+    return quantize_q8k_activations(input);
+}
+
+void ggml_q4_k_matvec_interleaved8_run_groups_avx2(
+    std::span<const std::byte> interleaved,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const Q8KMatvecActivationBlock> activations,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end) {
+    if (rows == 0U || rows % 8U != 0U || columns == 0U
+        || columns % 256U != 0U || rows > std::numeric_limits<std::size_t>::max() / columns
+        || output.size() != rows || activations.size() != columns / 256U
+        || group_begin > group_end || group_end > rows / 8U) {
+        throw std::invalid_argument("Q4_K prepared interleaved row-group dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(12U, rows * columns);
+    if (!required || interleaved.size() != *required) {
+        throw std::invalid_argument("Q4_K prepared interleaved payload size is invalid.");
+    }
+    q4k_rows_q8k_interleaved8(
+        interleaved, columns, activations, output, group_begin, group_end);
+}
 
 void ggml_q4_k_matvec_f32_avx2(
     std::span<const std::byte> encoded,
