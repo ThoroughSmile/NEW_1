@@ -6,7 +6,8 @@
 
 namespace inference {
 
-// Return the padded byte size required by the 32-byte-aligned four-row R4 layout.
+// Return storage size for the 32-byte-aligned four-row R4 layout, including up to
+// 31 bytes of leading alignment padding for the supplied vector's allocation.
 [[nodiscard]] std::optional<std::size_t> ggml_q6_k_interleaved4_size_bytes(
     std::size_t rows,
     std::size_t columns) noexcept;
