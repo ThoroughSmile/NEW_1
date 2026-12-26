@@ -305,31 +305,41 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const std::size_t dimension = state.dimension;
     const std::size_t matrix_size = dimension * dimension;
     constexpr std::size_t rows_per_tile = 4U;
+    constexpr std::size_t tiles_per_task = 8U;
     const std::size_t tiles_per_head = dimension / rows_per_tile;
+    const std::size_t tasks_per_head =
+        1U + (tiles_per_head - 1U) / tiles_per_task;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
     const auto& decays = state.decay_scratch;
 
-    // Each task owns four disjoint value rows of one head's recurrent state.
-    // This exposes independent row tiles to the worker pool instead of
-    // serializing all tiles within each head's task.
+    // Group eight independent four-row tiles per scheduled task. This gives
+    // the pool 64 tasks for the target shape instead of 16 head-sized tasks
+    // or 512 tiny tile-sized tasks, reducing queue overhead while exposing
+    // more parallel work than head-level scheduling.
     auto& pool = CpuThreadPool::instance();
-    pool.parallel_for(heads * tiles_per_head, 1U,
+    pool.parallel_for(heads * tasks_per_head, 1U,
         [&](std::size_t begin, std::size_t end) {
             for (std::size_t task = begin; task < end; ++task) {
-                const std::size_t head = task / tiles_per_head;
-                const std::size_t tile = task % tiles_per_head;
-                const std::size_t value_start = tile * rows_per_tile;
-                float* state_rows = state.values.data()
-                    + head * matrix_size + value_start * dimension;
+                const std::size_t head = task / tasks_per_head;
+                const std::size_t task_in_head = task % tasks_per_head;
+                const std::size_t first_tile = task_in_head * tiles_per_task;
+                const std::size_t last_tile =
+                    std::min(tiles_per_head, first_tile + tiles_per_task);
+
                 const float* q_head = q.data() + head * dimension;
                 const float* k_head = k.data() + head * dimension;
-                const float* v_rows = v.data() + head * dimension + value_start;
-                float* output_rows = output.data() + head * dimension + value_start;
+                const float* v_head = v.data() + head * dimension;
+                float* output_head = output.data() + head * dimension;
+                float* matrix_head = state.values.data() + head * matrix_size;
 
-                update_value_rows_avx2<rows_per_tile>(
-                    state_rows, q_head, k_head, v_rows,
-                    decays[head], beta[head], output_rows,
-                    dimension, output_scale);
+                for (std::size_t tile = first_tile; tile < last_tile; ++tile) {
+                    const std::size_t value_start = tile * rows_per_tile;
+                    update_value_rows_avx2<rows_per_tile>(
+                        matrix_head + value_start * dimension,
+                        q_head, k_head, v_head + value_start,
+                        decays[head], beta[head], output_head + value_start,
+                        dimension, output_scale);
+                }
             }
         });
 }
