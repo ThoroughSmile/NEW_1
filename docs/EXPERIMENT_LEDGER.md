@@ -136,3 +136,8 @@ Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 ker
 - The Windows D3D11 workflow now installs Python 3.12 and runs these unit tests before downloading the model and executing the CPU/D3D11 benchmark.
 - Acceptance: all inference-server unit tests pass on Windows and the D3D11 workflow completes. Hosted WARP, if selected due no physical GPU, is only a software backend smoke test and not Radeon performance evidence.
 - Runtime code unchanged; NEW_1 CPU engine unchanged. This is bridge correctness and fallback coverage, not a throughput claim.
+
+
+**Windows unit-test checkpoint:** the D3D11 workflow [51922206219](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206219) passed the new server startup/fallback test step on the first attempt. This includes success with Radeon selected, D3D11 process exit followed by CPU fallback, and explicit CPU-only startup. The Qwen3.5 D3D11-vs-CPU benchmark step is still running; physical-vs-WARP device class and throughput are not yet known.
+
+The same main push triggered generic CPU acceptance [51922206244](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206244) because the new tests live under `tests/`. It contains no runtime changes; treat it as CI correctness/build verification only, not a new inference benchmark or engine performance result.
