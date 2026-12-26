@@ -1574,6 +1574,107 @@ void test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization() {
             "mixed tiled Q4_K/Q6_K fusion keeps both tensors quantized");
 }
 
+
+void test_q4k_q6k_mixed_decode_scheduler_matches_independent_kernels() {
+    constexpr std::size_t q4_rows = 32U;
+    constexpr std::size_t q6_rows = 192U;
+    constexpr std::size_t columns = 256U;
+    constexpr std::size_t batch_size = 1U;
+
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64U;
+
+    inference::GGUFTensorInfo q6_weight;
+    q6_weight.name = "test.mixed.decode.q6.weight";
+    q6_weight.dimensions = {columns, q6_rows};
+    q6_weight.element_count = columns * q6_rows;
+    q6_weight.ggml_type = 14U;
+    q6_weight.offset = 0U;
+    q6_weight.absolute_file_offset = model.file.tensor_data_offset;
+    q6_weight.byte_size = q6_rows * 210U;
+    model.file.tensors.push_back(q6_weight);
+    for (std::size_t row = 0; row < q6_rows; ++row) {
+        append_q6k_row(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 7U + 13U));
+    }
+
+    inference::GGUFTensorInfo q4_weight;
+    q4_weight.name = "test.mixed.decode.q4.weight";
+    q4_weight.dimensions = {columns, q4_rows};
+    q4_weight.element_count = columns * q4_rows;
+    q4_weight.ggml_type = 12U;
+    q4_weight.offset = model.tensor_storage.size();
+    q4_weight.absolute_file_offset =
+        model.file.tensor_data_offset + q4_weight.offset;
+    q4_weight.byte_size = q4_rows * 144U;
+    model.file.tensors.push_back(q4_weight);
+    for (std::size_t row = 0; row < q4_rows; ++row) {
+        append_q4k_superblock(
+            model.tensor_storage, static_cast<std::uint8_t>(row * 11U + 5U));
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        const int value = static_cast<int>((feature * 37U + 19U) % 251U) - 125;
+        input[feature] = static_cast<float>(value) / 127.0F;
+    }
+
+    inference::Qwen35WeightStore independent_weights(model);
+    inference::Qwen35WeightStore scheduled_weights(model);
+    std::vector<float> q6_reference(q6_rows);
+    std::vector<float> q4_reference(q4_rows);
+    std::vector<float> scheduled_output(q6_rows + q4_rows);
+
+    independent_weights.linear(
+        "test.mixed.decode.q6.weight", input, batch_size, q6_reference);
+    independent_weights.linear(
+        "test.mixed.decode.q4.weight", input, batch_size, q4_reference);
+    // Q6_K first matches the recurrent block's concatenated QKV + gate order.
+    scheduled_weights.linear_concat(
+        "test.mixed.decode.q6.weight", "test.mixed.decode.q4.weight",
+        input, batch_size, scheduled_output);
+
+    for (std::size_t row = 0; row < q6_rows; ++row) {
+        const float tolerance =
+            2.0e-4F + std::abs(q6_reference[row]) * 2.0e-5F;
+        require(
+            std::abs(scheduled_output[row] - q6_reference[row]) <= tolerance,
+            "mixed decode scheduler preserves Q6_K row output and order");
+    }
+    for (std::size_t row = 0; row < q4_rows; ++row) {
+        const float tolerance =
+            2.0e-4F + std::abs(q4_reference[row]) * 2.0e-5F;
+        require(
+            std::abs(scheduled_output[q6_rows + row] - q4_reference[row]) <= tolerance,
+            "mixed decode scheduler preserves Q4_K row output and order");
+    }
+
+    const auto capabilities = inference::detect_cpu_capabilities();
+    const bool has_avx2 =
+        capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported;
+    require(
+        scheduled_weights.q4k_interleaved8_cached_bytes()
+            == (has_avx2 ? q4_rows * 144U : 0U),
+        "mixed decode scheduler builds the Q4_K interleaved cache once");
+    require(
+        scheduled_weights.q6k_interleaved4_cached_bytes()
+            == (has_avx2 ? q6_rows * 210U : 0U),
+        "mixed decode scheduler builds the Q6_K R4 cache once");
+
+    std::vector<float> repeated(q6_rows + q4_rows);
+    scheduled_weights.linear_concat(
+        "test.mixed.decode.q6.weight", "test.mixed.decode.q4.weight",
+        input, batch_size, repeated);
+    require(repeated == scheduled_output,
+            "mixed decode scheduler reuses packed weights and returns repeatable logits");
+    require(scheduled_weights.decoded_bytes() == 0U,
+            "mixed decode scheduler keeps both source tensors quantized");
+}
+
 void test_q4k_concatenated_projection_matches_two_linear_calls() {
     constexpr std::size_t rows = 16U;
     constexpr std::size_t columns = 512U;
@@ -1856,6 +1957,7 @@ int main() {
         test_q4k_projection_and_embedding_avoid_fp32_model_cache();
         test_q4k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q4k_q6k_mixed_tiled_concat_shares_activation_quantization();
+        test_q4k_q6k_mixed_decode_scheduler_matches_independent_kernels();
         test_q4k_concatenated_long_batch_matches_two_linear_calls();
         test_q6k_256_token_tiled_prefill_matches_dequantized_reference();
         test_q6k_tiled_prefill_odd_row_tails_match_dequantized_reference();
