@@ -1090,7 +1090,8 @@ std::vector<tiled_tile_src1> quantize_feature_major(
     std::span<const float> input,
     std::size_t batch_size,
     std::size_t columns,
-    bool bias_activations) {
+    bool bias_activations,
+    bool q6k_kernel) {
     if (batch_size == 0U || columns == 0U || columns % 256U != 0U
         || batch_size > std::numeric_limits<std::size_t>::max() / columns
         || input.size() != columns * batch_size) {
@@ -1205,7 +1206,7 @@ std::vector<tiled_tile_src1> quantize_feature_major(
         pool.parallel_for(task_count, grain, pack_tasks);
         static std::atomic_flag reported_q6_pack = ATOMIC_FLAG_INIT;
         static std::atomic_flag reported_q4_pack = ATOMIC_FLAG_INIT;
-        if (bias_activations) {
+        if (q6k_kernel) {
             if (!reported_q6_pack.test_and_set(std::memory_order_relaxed)) {
                 std::fputs(
                     "NEW1_Q6K_TILED_ACTIVATION_PACK_PARALLEL=active\\n", stderr);
@@ -1539,7 +1540,7 @@ void tiled_matmul_impl(
         throw std::invalid_argument("Tiled Q4_K/Q6_K matrix dimensions are invalid.");
     }
     auto activation_panels =
-        quantize_feature_major(input, batch_size, columns, false);
+        quantize_feature_major(input, batch_size, columns, false, Q6);
     tiled_matmul_prepared_impl<Q6>(
         encoded, rows, columns, batch_size, output, activation_panels);
 }
@@ -1569,7 +1570,7 @@ void tiled_matmul_q4k_q6k_concat_impl(
     // path (absolute weight bytes + activation sign) instead of +128-biased
     // activations, so there is no second panel allocation or full-panel XOR pass.
     const auto activation_panels =
-        quantize_feature_major(input, batch_size, columns, false);
+        quantize_feature_major(input, batch_size, columns, false, true);
 
     tiled_matmul_prepared_impl<false>(
         q4_encoded, q4_rows, columns, batch_size, q4_output, activation_panels);
