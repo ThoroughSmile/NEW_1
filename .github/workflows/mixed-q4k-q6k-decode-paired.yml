@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: mixed-q4k-q6k-paired-\${{ github.ref }}
+  group: mixed-q4k-q6k-paired-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout exact candidate
         uses: actions/checkout@v4
         with:
-          ref: \${{ github.sha }}
+          ref: ${{ github.sha }}
           path: candidate
           submodules: recursive
 
@@ -127,7 +127,7 @@ jobs:
             --threads 4 \
             --generation-tokens 32 \
             --repetitions 5 \
-            "\${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
+            "${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
 
       - name: Compare paired throughput and enforce candidate gate
         shell: bash
