@@ -479,7 +479,9 @@ Since protected runtime baseline `4d8e78e0a7e1f47d674b55018f027146ec1fd1f3`, one
 
 ## Process correction — unqualified Q4_K CPU_REPACK proposal withdrawn
 
-A proposed opt-in Q4_K gate/up CPU_REPACK route was started before a written estimate of its end-to-end upside and before the required four-category critical-path evidence was assembled. That did not satisfy the mandatory experiment-selection rules. The candidate was not validated, no workflow was committed or launched, no benchmark was run, and no runtime code was promoted. Its branch ref was reset to current main. The proposal is withdrawn and must not be counted as progress or resumed without new profile evidence and a quantified hypothesis.
+A proposed opt-in Q4_K gate/up CPU_REPACK route was started before a written estimate of its end-to-end upside and before the required four-category critical-path evidence was assembled. It was not a fresh direction: commit `7207141cc903da9e1dae3855818dfff9605100c1` already added the analogous Q4_K 8x8 interleaved gate/up route, and `97cf1d675196a512eb45aae9c581e29d798cbb48` removed it and restored the measured 2x8 tiled dispatch. The earlier 8x8 single-projection route was also superseded by `65f4128bf37028adfd83870752e3dd781c644698`. This confirms that the CPU_REPACK proposal would have repeated an already-reversed strategy under a different backend wrapper.
+
+The unqualified candidate failed the mandatory experiment-selection rules and was withdrawn before workflow creation or performance testing. No workflow was committed or launched, no benchmark was run, and no runtime code was promoted. Its branch was reset to current main at `78fd36a1d9874df4749513c4f2881620794edcf6`. The proposal must not be counted as progress or resumed without new profile evidence identifying a materially different critical path and a quantified hypothesis.
 
 ## Mandatory next step
 
