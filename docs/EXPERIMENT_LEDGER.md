@@ -361,3 +361,14 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Authoritative paired main-vs-candidate test: [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934), Windows Release/AVX2, same verified model SHA, four workers, matched 140/1,036 token IDs and pinned llama.cpp references.
 - Acceptance: at least +3% prefill in one phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either phase. Below +1% best prefill gain rejects immediately; 1–3% permits one controlled repeat only. No promotion until full correctness and paired gate pass.
 - At this checkpoint both workflows have been queued from the same candidate commit. No pass/fail or speedup claim is made.
+
+
+#### First paired result and one controlled repeat — Q6K panel bias-sum
+
+- Full Release validation [51929734904](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734904) passed: build, all five targeted test suites, exact model SHA and full custom-vs-llama benchmark. The runtime marker was emitted.
+- First paired run [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934) also verified the marker in both candidate phases and matched the exact prompt IDs. Same Windows runner, Release/AVX2, four workers and model SHA.
+  - Short 140-token prefill: main 139.38 tok/s, candidate 141.71 tok/s, **+1.67%**; decode 43.914 vs 44.048 tok/s, **+0.31%**.
+  - Long 1,036-token prefill: main 137.55 tok/s, candidate 138.42 tok/s, **+0.63%**; decode 33.379 vs 33.213 tok/s, **-0.50%**.
+  - Pinned llama.cpp: short prefill/decode 218.347/49.991 tok/s; long 220.076/46.380 tok/s.
+- Decision: this is a 1–3% result, so it qualifies for the single controlled repeat allowed by this ledger. It does **not** pass the +3% acceptance gate and is not promoted. One repeat will use three fresh inference processes per engine and prompt length, alternate engine order (control→candidate, candidate→control, control→candidate), verify all prompt IDs and candidate markers, then gate on medians. This is the only repeat permitted. If the median best-prefill gain remains below +3% or either decode phase falls below -1%, reject and close with no further tuning.
+- Repeat workflow implementation changes only the experimental workflow file; no runtime source is changed. Candidate runtime stays frozen at ce5fcb4b52e86c49849cbeeecf845a93d630aee5.

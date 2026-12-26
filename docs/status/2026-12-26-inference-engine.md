@@ -417,3 +417,15 @@ Candidate `ce5fcb4` changes only Q6_K tiled prefill panel unpack: it replaces ea
 The current-main profile [51929120357](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929120357) measured 191.804 ms of Q6_K projections during a 1,048.988 ms 140-token prefill, with 1,644,544 Q6_K blocks processed. Existing tiled Q6_K tests validate 257-token and 13-token cases against dequantized references, including irregular output-row tails.
 
 Full Windows correctness: [51929734904](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734904). Paired main-vs-candidate short/long benchmark: [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934). The paired workflow requires the new runtime marker and exact prompt-ID matches. No promotion until both the correctness suite and prefill/decode acceptance gate pass.
+
+
+## Q6_K AVX2 panel bias-sum — first A/B and controlled repeat
+
+Full Release correctness passed in [51929734904](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734904), including all five Qwen3.5 suites. The paired test [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934) confirmed the SIMD path was active and prompt IDs matched.
+
+| Prompt | Main prefill | Candidate prefill | Gain | Decode change |
+|---|---:|---:|---:|---:|
+| 140 tokens | 139.38 tok/s | 141.71 tok/s | +1.67% | +0.31% |
+| 1,036 tokens | 137.55 tok/s | 138.42 tok/s | +0.63% | -0.50% |
+
+This does not meet the +3% acceptance threshold, but falls in the predefined 1–3% band. Exactly one controlled repeat is authorized: three fresh engine processes per side and prompt length, alternating control/candidate run order and using median throughput. Kernel source remains frozen at ce5fcb4; no parameter or source variants will be attempted. The candidate stays off main pending this final decision.
