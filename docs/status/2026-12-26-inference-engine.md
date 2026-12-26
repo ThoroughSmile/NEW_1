@@ -546,3 +546,44 @@ Implement one structurally different decode path:
 **Validation plan:** one focused differential test compares the persistent cache output against the current full-prefix repack path across block boundaries (63/64/65, 127/128/129 and a long-context tail) and after cache invalidation. Then one same-run Windows Release/AVX2 paired A/B against current `main` uses the same model SHA, exact prompt-token IDs, four workers, pinned llama.cpp reference and five measured samples/medians. If long decode does not improve at least 3%, or any other required phase regresses over 1%, reject the candidate and do not create another variant.
 
 No implementation or performance improvement is claimed at this checkpoint. This is the single next experiment selected from the completed four-phase profile.
+
+
+---
+
+# Persistent KV-panel decode candidate — implementation checkpoint (not yet validated)
+
+## Selected architecture and scope
+
+The four-phase operator/layer profile identified repeated full-prefix KV rearrangement inside batch-one full-attention decode as the next structural opportunity. The current grouped AVX2 path already uses four-query-head sharing and online softmax; this candidate leaves those calculations unchanged.
+
+Candidate branch: \`experiment/attention-persistent-kv-panels-20261226\`.
+
+Runtime changes are isolated to full-attention decode:
+- Add a per-layer persistent transposed K-panel cache, stored in 64-token blocks and grouped by KV head.
+- Build the K panels once when decode follows prefill; append only the newly produced K row to the existing panel on subsequent tokens.
+- Read V directly from the existing token-major KV cache with its natural KV-head stride instead of copying the complete V prefix into a temporary panel on every token.
+- Invalidate the packed K cache on state reset and at the start of a new prefill.
+- Preserve the existing dot4, grouped online-softmax, output normalization, and fallback path. No quantized projection kernels, GDN kernels, task grain, softmax math, or Q4_K/Q6_K arithmetic changed.
+
+Candidate implementation commits:
+- \`4277fe60da4c31c8430e23d3cef44d018bb68ff1\`: persistent K-panel state and public decode entry point.
+- \`e944d850d80038367c04bd6b607d42821343e473\`: cached K-panel builder/incremental append and direct V-cache reads.
+- \`eb0f56009f53cf0a283eb0136266f61a7c065f0c\`: integrate cache into single-token full-attention decode; invalidate on reset/new prefill.
+- \`16af90a1dd87dd984696a3966d086eb8c669376b\` and \`9e2b75e1ac106f2b3f0cb763287de4fa822d6f36\`: attention-vs-repack tests at 64-token panel boundaries and long context; reset invalidation assertion.
+- \`a9c69266e1dcfd278c4f966410979bdb60c800bd\`: one paired Windows acceptance workflow.
+
+## Current validation state
+
+The single authoritative candidate run is [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513). It checks out current \`main\` and the exact candidate, builds both under the same Release/AVX2/four-worker settings, runs attention/layer correctness suites, then runs five fresh short and long prompt pairs per engine. It verifies exact prompt-token IDs and requires \`NEW1_ATTENTION_PERSISTENT_KV_KEY_CACHE=active\` in candidate logs. The same prompt IDs are benchmarked against pinned llama.cpp.
+
+Pass gate is unchanged: long decode must improve at least 3% over same-run main; short decode, short prefill and long prefill must each remain at or above 99% of main. Medians are used. No promotion is allowed before all correctness and paired checks pass.
+
+**At this checkpoint the run is building.** Correctness, activation, timing and performance results are not yet available. The implementation remains off \`main\`; no runtime gain is claimed.
+
+## CI overhead correction
+
+The repository's existing generic push workflow triggered on intermediate per-file source commits before the dedicated paired workflow was added. Five generic runs were started on successive candidate commits: \`52000334956\`, \`52000363219\`, \`52000412992\`, \`52000460810\`, and \`52000623836\`. They completed successfully, but were redundant build/benchmark activity and are not the candidate acceptance result. No cancellation action was available through the connected GitHub interface. No further candidate source commits will be made until the single paired workflow completes; fixes, if any, will be batched rather than pushed file by file.
+
+## Mainline score remains unchanged
+
+No runtime change has been promoted from this candidate. Latest accepted full-model ratios remain: short prefill 63.98%, short decode 86.40%, long prefill 62.98%, long decode 69.88%; four-phase geometric mean 70.23%. Short decode remains the closest category to llama.cpp, 13.60 percentage points below parity. The promoted Q4_K AVX2 panel-unpack result of +10.90% short prefill versus its immediately preceding NEW_1 control remains intact.
