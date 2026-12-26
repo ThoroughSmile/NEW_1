@@ -15,6 +15,7 @@ option(INFERENCE_ENABLE_AVX2 "Build the runtime-dispatched AVX2 CPU kernel on x8
 option(INFERENCE_ENABLE_WEIGHT_PROFILING "Collect per-projection timing for CPU kernel analysis" OFF)
 option(INFERENCE_USE_GGML_CPU_MATMUL "Use upstream ggml CPU kernels for quantized projections in the custom Qwen3.5 graph" OFF)
 option(INFERENCE_USE_GGML_CPU_GDN "Use upstream ggml CPU Gated DeltaNet for Qwen3.5 prompt prefill" OFF)
+option(INFERENCE_USE_GGML_CPU_Q6K_DIRECT "Use the pinned direct Q6_K x Q8_K CPU row-dot for the tied output head" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build a complete upstream llama.cpp runtime" OFF)
 option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for AMD Radeon / Intel GPU execution" OFF)
 option(INFERENCE_LLAMA_CPP_D3D11 "Use the pinned Direct3D 11 llama.cpp backend on Windows instead of Vulkan" OFF)
@@ -315,6 +316,10 @@ if(INFERENCE_BUILD_TESTS)
         target_compile_options(inference_qwen35_weights_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME inference_qwen35_weights_tests COMMAND inference_qwen35_weights_tests)
+    if(INFERENCE_USE_GGML_CPU_Q6K_DIRECT)
+        target_compile_definitions(inference_qwen35_weights_tests
+            PRIVATE INFERENCE_HAS_GGML_CPU_Q6K_DIRECT=1)
+    endif()
 
     add_executable(inference_cpu_operator_tests tests/test_operators_f32.cpp)
     target_link_libraries(inference_cpu_operator_tests PRIVATE inference::core)
@@ -587,17 +592,20 @@ endif()
 # Optional upstream ggml CPU operations embedded under NEW_1's custom graph.
 # Matrix projections and Gated DeltaNet are independent switches so benchmarks
 # can isolate their contribution rather than conflating two unlike code paths.
-if(INFERENCE_USE_GGML_CPU_MATMUL OR INFERENCE_USE_GGML_CPU_GDN)
+if(INFERENCE_USE_GGML_CPU_MATMUL OR INFERENCE_USE_GGML_CPU_GDN OR INFERENCE_USE_GGML_CPU_Q6K_DIRECT)
     if(NOT INFERENCE_BUILD_LLAMA_CPP_BACKEND OR NOT TARGET ggml-cpu)
         message(FATAL_ERROR
             "Upstream ggml CPU operations require INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON with the CPU backend enabled")
     endif()
     target_sources(inference_core PRIVATE src/cpu/ggml_cpu_matmul.cpp)
     target_include_directories(inference_core PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/src/ggml-cpu")
     target_link_libraries(inference_core PRIVATE ggml ggml-cpu)
 endif()
 target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_GGML_CPU_MATMUL=$<BOOL:${INFERENCE_USE_GGML_CPU_MATMUL}>
     INFERENCE_HAS_GGML_CPU_GDN=$<BOOL:${INFERENCE_USE_GGML_CPU_GDN}>
+    INFERENCE_HAS_GGML_CPU_Q6K_DIRECT=$<BOOL:${INFERENCE_USE_GGML_CPU_Q6K_DIRECT}>
 )

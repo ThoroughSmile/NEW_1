@@ -1,4 +1,8 @@
 #include "inference/cpu/ggml_cpu_matmul.hpp"
+#include "inference/cpu/cpu_features.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
+#include "inference/model/dequantize.hpp"
+#include "quants.h"
 
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
@@ -8,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <mutex>
@@ -544,6 +549,81 @@ bool ggml_cpu_matmul_concat(
     } catch (...) {
         return false;
     }
+}
+
+
+bool ggml_cpu_q6k_matvec_direct(
+    std::span<const std::byte> weights,
+    std::size_t input_features,
+    std::size_t output_features,
+    std::span<const float> input,
+    std::span<float> output) {
+    // The pinned ggml row-dot is compiled for the selected CPU ISA. Keep the
+    // native NEW_1 Q6_K R4 implementation as the runtime fallback.
+    static const auto capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 != FeatureSupport::Supported
+        || capabilities.fma != FeatureSupport::Supported
+        || capabilities.f16c != FeatureSupport::Supported) {
+        return false;
+    }
+
+    constexpr std::size_t block_elements = 256U;
+    if (input_features == 0U || input_features % block_elements != 0U
+        || output_features == 0U
+        || input_features > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || input.size() != input_features || output.size() != output_features) {
+        return false;
+    }
+
+    const auto row_bytes_optional = ggml_storage_size_bytes(14U, input_features);
+    if (!row_bytes_optional
+        || *row_bytes_optional != (input_features / block_elements) * sizeof(block_q6_K)
+        || output_features > std::numeric_limits<std::size_t>::max() / *row_bytes_optional
+        || weights.size() != output_features * *row_bytes_optional) {
+        return false;
+    }
+    for (const float value : input) {
+        if (!std::isfinite(value)) return false;
+    }
+
+    const std::size_t blocks_per_row = input_features / block_elements;
+    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / sizeof(block_q8_K)) {
+        return false;
+    }
+    std::vector<block_q8_K> activation_blocks(blocks_per_row);
+    quantize_row_q8_K(
+        input.data(), activation_blocks.data(), static_cast<std::int64_t>(input_features));
+
+    const auto* quantized_rows = reinterpret_cast<const block_q6_K*>(weights.data());
+    const std::size_t activation_bytes = activation_blocks.size() * sizeof(block_q8_K);
+    const std::size_t row_bytes = *row_bytes_optional;
+    const auto run_rows = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t row = begin; row < end; ++row) {
+            float result = 0.0F;
+            ggml_vec_dot_q6_K_q8_K(
+                static_cast<int>(input_features),
+                &result,
+                sizeof(result),
+                quantized_rows + row * blocks_per_row,
+                row_bytes,
+                activation_blocks.data(),
+                activation_bytes,
+                1);
+            output[row] = result;
+        }
+    };
+
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t workers = pool.concurrency();
+    if (workers > 1U && output_features >= workers * 2U) {
+        const std::size_t target_chunks = workers * 8U;
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (output_features + target_chunks - 1U) / target_chunks);
+        pool.parallel_for(output_features, grain, run_rows);
+    } else {
+        run_rows(0U, output_features);
+    }
+    return true;
 }
 
 } // namespace inference

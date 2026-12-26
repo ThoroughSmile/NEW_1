@@ -1,6 +1,7 @@
 #include "inference/model/qwen35_weights.hpp"
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/ggml_cpu_matmul.hpp"
 #include "inference/model/dequantize.hpp"
 
 #include <algorithm>
@@ -648,6 +649,83 @@ void test_q6k_direct_matvec_matches_decoder() {
             "Q6_K projection does not materialize a full FP32 tensor");
 }
 
+
+#if INFERENCE_HAS_GGML_CPU_Q6K_DIRECT
+void test_q6k_output_head_direct_vecdot_matches_dequantized_reference() {
+    constexpr std::size_t columns = 2048U;
+    constexpr std::size_t rows = 64U;
+    inference::GGUFLoadedModel model;
+    model.file.tensor_ranges_validated = true;
+    model.file.tensor_data_offset = 64U;
+
+    inference::GGUFTensorInfo weight;
+    weight.name = "token_embd.weight";
+    weight.dimensions = {columns, rows};
+    weight.element_count = columns * rows;
+    weight.ggml_type = 14U;
+    weight.offset = 0U;
+    weight.absolute_file_offset = model.file.tensor_data_offset;
+    weight.byte_size = rows * (columns / 256U) * 210U;
+    model.file.tensors.push_back(weight);
+
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            append_q6k_row(
+                model.tensor_storage,
+                static_cast<std::uint8_t>(row * 13U + block * 7U + 11U));
+        }
+    }
+    model.file.file_size = model.file.tensor_data_offset + model.tensor_storage.size();
+
+    std::vector<float> input(columns);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        const int value = static_cast<int>((feature * 31U + 7U) % 251U) - 125;
+        input[feature] = static_cast<float>(value) / 127.0F;
+    }
+
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> direct(rows);
+    const bool used_direct = inference::ggml_cpu_q6k_matvec_direct(
+        payload, columns, rows, input, direct);
+    const auto capabilities = inference::detect_cpu_capabilities();
+    const bool direct_isa =
+        capabilities.avx2 == inference::FeatureSupport::Supported
+        && capabilities.fma == inference::FeatureSupport::Supported
+        && capabilities.f16c == inference::FeatureSupport::Supported;
+    require(used_direct == direct_isa,
+            "direct Q6_K dot uses the upstream AVX2 path only when its ISA is supported");
+
+    inference::Qwen35WeightStore weights(model);
+    std::vector<float> output(rows);
+    weights.linear("token_embd.weight", input, 1U, output);
+    if (used_direct) {
+        require(output == direct,
+                "tied Q6_K output-head dispatch uses the direct row-dot output");
+        require(weights.q6k_interleaved4_cached_bytes() == 0U,
+                "direct Q6_K output-head avoids building the native R4 repack cache");
+    }
+
+    std::vector<float> decoded(256U);
+    for (std::size_t row = 0; row < rows; ++row) {
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            const auto block_payload = payload.subspan(
+                row * (columns / 256U) * 210U + block * 210U, 210U);
+            inference::dequantize_ggml_to_f32(14U, block_payload, decoded);
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                const float product = decoded[feature] * input[block * 256U + feature];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+        }
+        const float tolerance = 0.015F * absolute_dot_bound + 0.01F;
+        require(
+            std::abs(output[row] - expected) <= tolerance,
+            "Q6_K direct output-head row dot matches the dequantized reference");
+    }
+}
+#endif
 
 void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     constexpr std::size_t columns = 512U;
@@ -1846,6 +1924,9 @@ int main() {
         test_q5k_parallel_q8_activation_integer_dot_matches_reference();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+#if INFERENCE_HAS_GGML_CPU_Q6K_DIRECT
+        test_q6k_output_head_direct_vecdot_matches_dequantized_reference();
+#endif
         test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache();
         test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();

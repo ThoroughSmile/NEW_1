@@ -48,4 +48,14 @@ bool ggml_cpu_matmul_concat(
     std::size_t first_output_count,
     std::size_t threads);
 
+
+// Direct one-vector Q6_K x Q8_K AVX2 row-dot. Returns false when the shape or
+// runtime ISA is unsupported so the caller can use NEW_1's native fallback.
+bool ggml_cpu_q6k_matvec_direct(
+    std::span<const std::byte> weights,
+    std::size_t input_features,
+    std::size_t output_features,
+    std::span<const float> input,
+    std::span<float> output);
+
 } // namespace inference

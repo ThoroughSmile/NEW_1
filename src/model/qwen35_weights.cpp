@@ -6,7 +6,10 @@
 #ifndef INFERENCE_HAS_GGML_CPU_MATMUL
 #define INFERENCE_HAS_GGML_CPU_MATMUL 0
 #endif
-#if INFERENCE_HAS_GGML_CPU_MATMUL
+#ifndef INFERENCE_HAS_GGML_CPU_Q6K_DIRECT
+#define INFERENCE_HAS_GGML_CPU_Q6K_DIRECT 0
+#endif
+#if INFERENCE_HAS_GGML_CPU_MATMUL || INFERENCE_HAS_GGML_CPU_Q6K_DIRECT
 #include "inference/cpu/ggml_cpu_matmul.hpp"
 #endif
 #include "inference/cpu/cpu_features.hpp"
@@ -578,6 +581,22 @@ void Qwen35WeightStore::linear(
             && batch_size >= vulkan_linear_backend_->minimum_batch_size()
             && vulkan_linear_backend_->try_linear(
                 weight_name, input, batch_size, output)) {
+            return;
+        }
+#endif
+
+#if INFERENCE_HAS_GGML_CPU_Q6K_DIRECT
+        // Only the tied Q6_K vocabulary head uses the direct upstream row-dot.
+        // This bypasses per-token graph creation; layers and all prompt batches
+        // continue using NEW_1's existing kernels.
+        if (batch_size == 1U && descriptor->ggml_type == 14U
+            && weight_name == "token_embd.weight"
+            && ggml_cpu_q6k_matvec_direct(
+                payload, input_features, output_features, input, output)) {
+            static std::atomic_flag reported_q6_output_head_direct = ATOMIC_FLAG_INIT;
+            if (!reported_q6_output_head_direct.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q6K_DIRECT_DOT=active\\n", stderr);
+            }
             return;
         }
 #endif
