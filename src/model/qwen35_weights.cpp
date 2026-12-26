@@ -512,6 +512,76 @@ void Qwen35WeightStore::linear_concat(
 #endif
 }
 
+bool Qwen35WeightStore::linear_swiglu(
+    std::string_view weight_name,
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (batch_size < 8U) return false;
+
+    const auto* descriptor = model_.find_tensor(weight_name);
+    if (!descriptor || descriptor->dimensions.size() != 2
+        || descriptor->ggml_type != 14U
+        || descriptor->dimensions[0] > std::numeric_limits<std::size_t>::max()
+        || descriptor->dimensions[1] > std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+
+    const std::size_t columns = static_cast<std::size_t>(descriptor->dimensions[0]);
+    const std::size_t rows = static_cast<std::size_t>(descriptor->dimensions[1]);
+    if (columns == 0U || columns % 256U != 0U) return false;
+    if (batch_size > std::numeric_limits<std::size_t>::max() / columns
+        || batch_size > std::numeric_limits<std::size_t>::max() / rows
+        || gate.size() != columns * batch_size
+        || up.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Fused SwiGLU Q6_K projection dimensions do not match the weight.");
+    }
+
+    // Keep the existing Vulkan graph path unchanged. This specialized route
+    // targets the CPU-only AVX2 backend and otherwise falls back to linear().
+#if INFERENCE_HAS_GGML_VULKAN
+    return false;
+#else
+#if INFERENCE_HAS_AVX2_KERNEL
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 != FeatureSupport::Supported
+        || capabilities.fma != FeatureSupport::Supported
+        || capabilities.f16c != FeatureSupport::Supported) {
+        return false;
+    }
+
+    const auto payload = model_.tensor_payload(*descriptor);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const auto started = std::chrono::steady_clock::now();
+#endif
+    ggml_q6_k_matmul_swiglu_tiled_avx2(
+        payload, rows, columns, gate, up, batch_size, output);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    {
+        std::lock_guard lock(kernel_profile_mutex_);
+        auto& totals = kernel_profile_[std::string(weight_name)];
+        totals.ggml_type = descriptor->ggml_type;
+        ++totals.calls;
+        totals.elapsed_nanoseconds +=
+            static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed));
+        totals.logical_encoded_bytes += descriptor->byte_size.value_or(0U);
+    }
+#endif
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set(std::memory_order_relaxed)) {
+        std::fputs("NEW1_FUSED_SWIGLU_Q6K=active\n", stderr);
+    }
+    return true;
+#else
+    return false;
+#endif
+#endif
+}
+
 void Qwen35WeightStore::linear(
     std::string_view weight_name,
     std::span<const float> input,
