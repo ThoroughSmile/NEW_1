@@ -427,6 +427,18 @@ void qwen35_full_attention_block_step_f32(
     constexpr std::size_t kv_size = kv_heads * head_dimension;
     constexpr std::size_t embedding = 1024;
 
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    using StepProfileClock = std::chrono::steady_clock;
+    const auto step_profile_total_started = StepProfileClock::now();
+    auto step_profile_phase_started = step_profile_total_started;
+    double step_profile_norm_ms = 0.0;
+    double step_profile_projection_ms = 0.0;
+    double step_profile_prepare_ms = 0.0;
+    double step_profile_attention_ms = 0.0;
+    double step_profile_gate_ms = 0.0;
+    double step_profile_output_projection_ms = 0.0;
+#endif
+
     if (hidden.size() != embedding || output.size() != embedding) {
         throw std::invalid_argument("Qwen3.5 attention block hidden/output must match embedding_length.");
     }
@@ -446,6 +458,11 @@ void qwen35_full_attention_block_step_f32(
     const auto& norm_weight = weights.tensor(name("attn_norm", "weight")).values;
     auto& normalized = state.normalized;
     rms_norm_f32(hidden, norm_weight, 1.0e-6F, normalized);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_norm_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& qkv = state.qkv;
     if (weights.has_tensor(name("attn_qkv", "weight"))) {
@@ -458,6 +475,11 @@ void qwen35_full_attention_block_step_f32(
         weights.linear(name("attn_k", "weight"), normalized, 1, key);
         weights.linear(name("attn_v", "weight"), normalized, 1, value);
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_projection_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& queries = state.queries;
     auto& gates = state.gates;
@@ -490,6 +512,11 @@ void qwen35_full_attention_block_step_f32(
     const auto cache_base = position * kv_heads * head_dimension;
     std::copy(keys.begin(), keys.end(), state.keys.begin() + static_cast<std::ptrdiff_t>(cache_base));
     std::copy(values.begin(), values.end(), state.values.begin() + static_cast<std::ptrdiff_t>(cache_base));
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_prepare_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& attended = state.attended;
     std::fill(attended.begin(), attended.end(), 0.0F);
@@ -523,17 +550,45 @@ void qwen35_full_attention_block_step_f32(
             }
         }
     }
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_attention_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& gated = state.gated;
     sigmoid_f32(gates, gated);
     for (std::size_t i = 0; i < gated.size(); ++i) gated[i] *= attended[i];
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_gate_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
 
     auto& projected = state.projected;
     weights.linear(name("attn_output", "weight"), gated, 1, projected);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    step_profile_output_projection_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    step_profile_phase_started = StepProfileClock::now();
+#endif
     auto& after_attention = state.after_attention;
     add_residual(hidden, projected, after_attention);
     run_feed_forward(weights, layer_index, config, after_attention, output, state.feed_forward);
     state.position += 1U;
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const double step_profile_ffn_ms = std::chrono::duration<double, std::milli>(
+        StepProfileClock::now() - step_profile_phase_started).count();
+    std::fprintf(stderr,
+        "QWEN_LAYER_STEP_PROFILE type=full_attention layer=%zu batch=1 "
+        "norm_ms=%.3f projection_ms=%.3f prepare_ms=%.3f attention_ms=%.3f "
+        "gate_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\n",
+        layer_index, step_profile_norm_ms, step_profile_projection_ms,
+        step_profile_prepare_ms, step_profile_attention_ms, step_profile_gate_ms,
+        step_profile_output_projection_ms, step_profile_ffn_ms,
+        std::chrono::duration<double, std::milli>(
+            StepProfileClock::now() - step_profile_total_started).count());
+#endif
 }
 
 
