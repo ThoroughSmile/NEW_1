@@ -146,3 +146,13 @@ Paired same-run workflow [51910555670](https://github.com/ThoroughSmile/NEW_1/ac
 ## Next investigation
 
 The R8 attempt increased simultaneous weight streams and accumulator state without paying back its saved Q8 load. Stop widening the output-row tile. The next investigation should focus on the R4 output-head weight stream itself (address alignment and cache-line behavior), while retaining one four-row accumulator group. Any repacked-layout change must account for the actual base-pointer alignment of the weight cache; merely moving offsets inside an unaligned byte vector does not guarantee aligned AVX2 loads.
+
+## Q6_K aligned R4 weight cache layout: rejected
+
+The candidate at commit ed24529 passed Windows Release, all five targeted Qwen3.5 correctness suites, SHA-256 model verification, and the full four-phase matched benchmark in [run 51911920089](https://github.com/ThoroughSmile/NEW_1/actions/runs/51911920089). It scored **69.02%** overall: short prefill 60.31%, short decode 85.84% (45.386 vs. 52.874 t/s), long prefill 62.20%, and long decode 70.49% (34.584 vs. 49.063 t/s).
+
+Same-run paired workflow [51911908643](https://github.com/ThoroughSmile/NEW_1/actions/runs/51911908643) measured main at 37.026 t/s short decode and the aligned R4 candidate at 36.705 t/s: **−0.87%**. Short prefill changed from 106.75 to 107.92 t/s (+1.1%) but this is not a decode improvement. Decision: reject the padded 864-byte R4 block layout and keep the original 840-byte R4 block in main.
+
+## Next direction
+
+The Q6_K output-head microkernel path has now had multiple paired experiments: two accumulators (+0.42%, too small), R8 pairing (−9.23%), Q8 activation alignment (−5.62%), and padded R4 weight alignment (−0.87%). Stop spending cycles on this R4 layout. Re-evaluate broader CPU execution and Q4_K matvec/matmul paths against the actual profiler hotspot distribution; require a material paired improvement before promoting anything.
