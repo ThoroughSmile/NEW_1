@@ -672,9 +672,14 @@ void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
         capabilities.avx2 == inference::FeatureSupport::Supported
         && capabilities.fma == inference::FeatureSupport::Supported
         && capabilities.f16c == inference::FeatureSupport::Supported;
+    const std::size_t aligned_payload_bytes =
+        inference::ggml_q6_k_interleaved4_repacked_size(rows, columns);
+    require(aligned_payload_bytes != 0U,
+            "Q6_K aligned R4 packed size is valid for the fixture");
     if (has_r4_isa) {
-        require(weights.q6k_interleaved4_cached_bytes() == payload.size(),
-                "Q6_K R4 cache stores one same-size interleaved copy");
+        require(weights.q6k_interleaved4_cached_bytes()
+                    == aligned_payload_bytes + 31U,
+                "Q6_K R4 cache accounts for one 32-byte-aligned packed copy and its leading slack");
     } else {
         require(weights.q6k_interleaved4_cached_bytes() == 0U,
                 "Q6_K R4 cache is unused without AVX2/FMA/F16C");
@@ -685,7 +690,7 @@ void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     require(repeated == output,
             "Q6_K R4 decode reuses packed weights and returns repeatable logits");
     require(weights.q6k_interleaved4_cached_bytes()
-                == (has_r4_isa ? payload.size() : 0U),
+                == (has_r4_isa ? aligned_payload_bytes + 31U : 0U),
             "Q6_K R4 weights are not repacked for every decode token");
 
     std::vector<float> decoded(256U);
