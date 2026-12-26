@@ -740,15 +740,13 @@ void Qwen35WeightStore::linear(
                 // four logits per AVX2 vector while sharing each Q8_K input.
                 constexpr std::uint64_t max_q6k_r4_cache_bytes =
                     2ULL * 1024ULL * 1024ULL * 1024ULL;
-                const auto repacked_size =
-                    ggml_q6_k_interleaved4_size_bytes(output_features, input_features);
-                if (repacked_size) {
+                if (output_features % 4U == 0U) {
                     auto cached = q6k_interleaved4_cache_.find(weight_name);
                     if (cached == q6k_interleaved4_cache_.end()
                         && q6k_interleaved4_cached_bytes_ <= max_q6k_r4_cache_bytes
-                        && *repacked_size <= max_q6k_r4_cache_bytes
+                        && payload.size() <= max_q6k_r4_cache_bytes
                             - q6k_interleaved4_cached_bytes_) {
-                        std::vector<std::byte> repacked(*repacked_size);
+                        std::vector<std::byte> repacked(payload.size());
                         ggml_q6_k_repack_rows_interleaved4_avx2(
                             payload, output_features, input_features, repacked);
                         auto inserted = q6k_interleaved4_cache_.emplace(
@@ -760,9 +758,9 @@ void Qwen35WeightStore::linear(
                     }
                     if (cached != q6k_interleaved4_cache_.end()) {
                         if (weight_name == "token_embd.weight") {
-                            static std::atomic_flag reported_aligned_r4 = ATOMIC_FLAG_INIT;
-                            if (!reported_aligned_r4.test_and_set(std::memory_order_relaxed)) {
-                                std::fputs("NEW1_Q6K_R4_ALIGNED=active\n", stderr);
+                            static std::atomic_flag reported_r4 = ATOMIC_FLAG_INIT;
+                            if (!reported_r4.test_and_set(std::memory_order_relaxed)) {
+                                std::fputs("NEW1_Q6K_R4_ACTIVE=active\n", stderr);
                             }
                         }
                         ggml_q6_k_matvec_interleaved4_f32_avx2(

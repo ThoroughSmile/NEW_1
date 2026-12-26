@@ -666,19 +666,14 @@ void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     const auto* descriptor = model.find_tensor("test.q6.r4.weight");
     require(descriptor != nullptr, "Q6_K_R4 fixture tensor is present");
     const auto payload = model.tensor_payload(*descriptor);
-    const auto expected_packed_bytes =
-        inference::ggml_q6_k_interleaved4_size_bytes(rows, columns);
-    require(expected_packed_bytes.has_value(),
-            "Q6_K R4 aligned layout reports its padded storage size");
-
     const auto capabilities = inference::detect_cpu_capabilities();
     const bool has_r4_isa =
         capabilities.avx2 == inference::FeatureSupport::Supported
         && capabilities.fma == inference::FeatureSupport::Supported
         && capabilities.f16c == inference::FeatureSupport::Supported;
     if (has_r4_isa) {
-        require(weights.q6k_interleaved4_cached_bytes() == *expected_packed_bytes,
-                "Q6_K R4 cache stores the padded 32-byte-aligned representation");
+        require(weights.q6k_interleaved4_cached_bytes() == payload.size(),
+                "Q6_K R4 cache stores one same-size interleaved copy");
     } else {
         require(weights.q6k_interleaved4_cached_bytes() == 0U,
                 "Q6_K R4 cache is unused without AVX2/FMA/F16C");
@@ -689,7 +684,7 @@ void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     require(repeated == output,
             "Q6_K R4 decode reuses packed weights and returns repeatable logits");
     require(weights.q6k_interleaved4_cached_bytes()
-                == (has_r4_isa ? *expected_packed_bytes : 0U),
+                == (has_r4_isa ? payload.size() : 0U),
             "Q6_K R4 weights are not repacked for every decode token");
 
     std::vector<float> decoded(256U);

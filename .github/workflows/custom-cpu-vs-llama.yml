@@ -86,8 +86,8 @@ jobs:
             repetitions="${pair##*:}"
             echo "===== ${label} prompt (${repetitions} repeated prompt segments) ====="
             ./build/Release/inference_generate.exe "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_custom.log"
-            if ! grep -Fq "NEW1_Q6K_R4_ALIGNED=active" "${label}_custom.log"; then
-              echo "${label}: aligned Q6_K R4 output-head kernel did not activate" >&2
+            if ! grep -Fq "NEW1_Q6K_R4_ACTIVE=active" "${label}_custom.log"; then
+              echo "${label}: Q6_K R4 output-head kernel did not activate" >&2
               exit 1
             fi
             if ! grep -Fq "NEW1_SWIGLU_PARALLEL=active" "${label}_custom.log"; then

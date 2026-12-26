@@ -1,19 +1,12 @@
 #pragma once
 
 #include <cstddef>
-#include <optional>
 #include <span>
 
 namespace inference {
 
-// Return storage size for the 32-byte-aligned four-row R4 layout, including up to
-// 31 bytes of leading alignment padding for the supplied vector's allocation.
-[[nodiscard]] std::optional<std::size_t> ggml_q6_k_interleaved4_size_bytes(
-    std::size_t rows,
-    std::size_t columns) noexcept;
-
-// Repack regular GGUF Q6_K rows into a 32-byte-aligned four-row R4 layout.
-// The layout adds 24 padding bytes per four-row, 256-column block group.
+// Repack regular GGUF Q6_K rows into IK's four-row interleaved R4 layout.
+// The packed representation is the same total size as the source tensor.
 void ggml_q6_k_repack_rows_interleaved4_avx2(
     std::span<const std::byte> encoded,
     std::size_t rows,
