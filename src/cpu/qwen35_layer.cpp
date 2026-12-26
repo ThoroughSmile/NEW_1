@@ -136,14 +136,13 @@ void run_feed_forward_batch(
     std::vector<float> down(embedding * batch_size);
     const bool fused_swiglu_down =
         weights.linear_swiglu(down_name, gate, up, batch_size, down);
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
     if (fused_swiglu_down) {
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
         ffn_fused_swiglu_down_ms = std::chrono::duration<double, std::milli>(
             FfnProfileClock::now() - ffn_phase_started).count();
         ffn_phase_started = FfnProfileClock::now();
-    } else
 #endif
-    {
+    } else {
         // Preserve the standard path for non-Q6_K weights, GPU builds and
         // single-token decode. CPU Q6_K prefill can fuse the activation into
         // the Q8_K tile pack and avoid writing a full SwiGLU matrix.
@@ -160,6 +159,7 @@ void run_feed_forward_batch(
         ffn_phase_started = FfnProfileClock::now();
 #endif
     }
+
     for (std::size_t i = 0; i < output.size(); ++i) {
         output[i] = residual[i] + down[i];
     }
