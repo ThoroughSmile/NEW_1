@@ -304,31 +304,51 @@ void qwen35_gated_delta_step_f32_avx2_unchecked(
     const std::size_t heads = state.heads;
     const std::size_t dimension = state.dimension;
     const std::size_t matrix_size = dimension * dimension;
-    constexpr std::size_t rows_per_tile = 4U;
-    const std::size_t tiles_per_head = dimension / rows_per_tile;
     const float output_scale = 1.0F / std::sqrt(static_cast<float>(dimension));
-    const auto& decays = state.decay_scratch;
 
-    auto& pool = CpuThreadPool::instance();
-    pool.parallel_for(heads, 1U,
-        [&](std::size_t begin, std::size_t end) {
-            for (std::size_t head = begin; head < end; ++head) {
-                const float* q_head = q.data() + head * dimension;
-                const float* k_head = k.data() + head * dimension;
-                const float* v_head = v.data() + head * dimension;
-                float* output_head = output.data() + head * dimension;
-                float* matrix = state.values.data() + head * matrix_size;
-                for (std::size_t tile = 0; tile < tiles_per_head; ++tile) {
-                    const std::size_t value_start = tile * rows_per_tile;
-                    update_value_rows_avx2<rows_per_tile>(
-                        matrix + value_start * dimension,
-                        q_head, k_head, v_head + value_start,
-                        decays[head], beta[head], output_head + value_start,
-                        dimension, output_scale);
-                }
-            }
-        });
+    const auto& decays = state.decay_scratch;
+    auto& delta = state.delta_scratch;
+    for (std::size_t head = 0; head < heads; ++head) {
+        float* matrix = state.values.data() + head * matrix_size;
+        const float* q_head = q.data() + head * dimension;
+        const float* k_head = k.data() + head * dimension;
+        const float* v_head = v.data() + head * dimension;
+        float* out_head = output.data() + head * dimension;
+
+        const float decay = decays[head];
+
+        // The decay factor is constant for all 128 state columns in this
+        // head. Pre-scale the key once, then reuse it for every state-column
+        // dot product instead of multiplying every state value by decay.
+        float* scaled_key = state.scaled_key_scratch.data();
+        const __m256 decay_factor = _mm256_set1_ps(decay);
+        std::size_t scaled_index = 0;
+        for (; scaled_index + 7U < dimension; scaled_index += 8U) {
+            const __m256 key_values = _mm256_loadu_ps(k_head + scaled_index);
+            _mm256_storeu_ps(
+                scaled_key + scaled_index,
+                _mm256_mul_ps(key_values, decay_factor));
+        }
+        for (; scaled_index < dimension; ++scaled_index) {
+            scaled_key[scaled_index] = k_head[scaled_index] * decay;
+        }
+
+        for (std::size_t column = 0; column < dimension; ++column) {
+            const float* state_column = matrix + column * dimension;
+            const float predicted = dot_product_avx2(
+                state_column, scaled_key, dimension);
+            delta[column] = (v_head[column] - predicted) * beta[head];
+        }
+
+        for (std::size_t column = 0; column < dimension; ++column) {
+            float* state_column = matrix + column * dimension;
+            out_head[column] = update_state_column_and_dot(
+                state_column, k_head, q_head, dimension, decay, delta[column])
+                * output_scale;
+        }
+    }
 }
+
 
 void qwen35_gated_delta_prefill_f32_avx2_unchecked(
     std::span<const float> q,
