@@ -735,31 +735,20 @@ void Qwen35WeightStore::linear(
             if (capabilities.avx2 == FeatureSupport::Supported
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
-                // A/B path: test the standard row-wise AVX2 Q6_K matvec on
-                // the vocabulary/output head against the cached four-row R4 path.
-                // All other Q6_K projections keep the established R4 kernel.
-                if (weight_name == "token_embd.weight") {
-                    ggml_q6_k_matvec_f32_avx2(
-                        payload, output_features, input_features, input, output);
-                    static std::atomic_flag reported_standard_head = ATOMIC_FLAG_INIT;
-                    if (!reported_standard_head.test_and_set(std::memory_order_relaxed)) {
-                        std::fputs("NEW1_Q6K_OUTPUT_HEAD_STANDARD=active\n", stderr);
-                    }
-                    return;
-                }
-
                 // The tied embedding/output projection is repeatedly read at
                 // decode. Repack Q6_K four rows together once, then compute
                 // four logits per AVX2 vector while sharing each Q8_K input.
                 constexpr std::uint64_t max_q6k_r4_cache_bytes =
                     2ULL * 1024ULL * 1024ULL * 1024ULL;
-                if (output_features % 4U == 0U) {
+                const auto repacked_size =
+                    ggml_q6_k_interleaved4_size_bytes(output_features, input_features);
+                if (repacked_size) {
                     auto cached = q6k_interleaved4_cache_.find(weight_name);
                     if (cached == q6k_interleaved4_cache_.end()
                         && q6k_interleaved4_cached_bytes_ <= max_q6k_r4_cache_bytes
-                        && payload.size() <= max_q6k_r4_cache_bytes
+                        && *repacked_size <= max_q6k_r4_cache_bytes
                             - q6k_interleaved4_cached_bytes_) {
-                        std::vector<std::byte> repacked(payload.size());
+                        std::vector<std::byte> repacked(*repacked_size);
                         ggml_q6_k_repack_rows_interleaved4_avx2(
                             payload, output_features, input_features, repacked);
                         auto inserted = q6k_interleaved4_cache_.emplace(
@@ -770,6 +759,12 @@ void Qwen35WeightStore::linear(
                         }
                     }
                     if (cached != q6k_interleaved4_cache_.end()) {
+                        if (weight_name == "token_embd.weight") {
+                            static std::atomic_flag reported_aligned_r4 = ATOMIC_FLAG_INIT;
+                            if (!reported_aligned_r4.test_and_set(std::memory_order_relaxed)) {
+                                std::fputs("NEW1_Q6K_R4_ALIGNED=active\\n", stderr);
+                            }
+                        }
                         ggml_q6_k_matvec_interleaved4_f32_avx2(
                             cached->second, output_features, input_features,
                             input, output);
