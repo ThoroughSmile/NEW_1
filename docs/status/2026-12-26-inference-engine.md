@@ -299,3 +299,16 @@ The next investigation bypasses the per-token ggml graph completely and calls th
 Candidate commit `9b5ae01` adds a separate opt-in direct AVX2 Q6_K × Q8_K row-dot path for `token_embd.weight` at batch size one. It quantizes the activation once, then calls the pinned ggml row-dot directly across output rows using NEW_1's worker pool. It does not enable ggml graph projection or alter prefill. The native R4 implementation remains the fallback.
 
 Full validation: [51924080096](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080096). Paired main-vs-candidate: [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194). Both are currently building. The acceptance gate remains +3% decode and no worse than -1% prefill; no promotion before the paired test passes.
+
+
+## Direct Q6_K output-head vecdot — rejected
+
+The direct row-dot candidate compiled but failed its new dequantized-reference correctness test. The paired diagnostic [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194) also showed it slower than main in both phases:
+
+| Engine | Prefill | Decode |
+|---|---:|---:|
+| current main | 107.74 tok/s | 28.267 tok/s |
+| direct-dot candidate | 103.47 tok/s | 27.828 tok/s |
+| pinned llama.cpp | 168.45 tok/s | 34.774 tok/s |
+
+The direct path was confirmed active. It regressed 3.96% prefill and 1.55% decode; it is rejected and will not be retested. A test-only diagnostic [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) is comparing its output to the native R4 fallback and dequantized reference to identify the exact numerical mismatch; that run is not a performance test. The ledger contains the source and run fingerprints.

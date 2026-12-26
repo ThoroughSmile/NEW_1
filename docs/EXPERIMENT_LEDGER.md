@@ -211,3 +211,20 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Full build/correctness/model/end-to-end run: [51924080096](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080096).
 - Authoritative paired main-vs-candidate run: [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194). Control and candidate use Release, AVX2/FMA/F16C, four workers, same model/prompt IDs, and both have broad ggml matmul/GDN disabled. Candidate marker `NEW1_GGML_Q6K_DIRECT_DOT=active` is mandatory for a valid measurement.
 - At this checkpoint both jobs were still in their build steps; no result is claimed. Do not rerun either run ID unless it completes with an infrastructure failure before a usable measurement.
+
+
+### EXP-2026-12-26-Q6K-OUTPUT-HEAD-DIRECT-VECDOT — rejected
+
+- Candidate implementation commit: `9b5ae01aaa9f92a00b1d10e337a6bfaf0529fee9`; test-diagnostic-only follow-up: `bb871c0834383812819555256a108899c93459b0`.
+- The direct path was confirmed active by `NEW1_GGML_Q6K_DIRECT_DOT=active` in the candidate benchmark log. This was not a fallback-only comparison.
+- Full validation [51924080096](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080096) passed the Release build but failed the five-suite correctness step on the new direct Q6_K dequantized-reference test. The other four suites completed successfully.
+- Same-run paired diagnostic [51924080194](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924080194), model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, identical 140 prompt token IDs, 32 decode steps, four workers, Release/AVX2, broad ggml matmul/GDN disabled in both builds:
+  - Main: 107.74 tok/s prefill, 28.267 tok/s decode.
+  - Candidate: 103.47 tok/s prefill, 27.828 tok/s decode.
+  - Pinned llama.cpp: 168.450 tok/s prefill, 34.774 tok/s decode.
+  - Candidate vs main: **-3.96% prefill and -1.55% decode**.
+  - Main vs llama.cpp: 63.96% prefill / 81.29% decode. Candidate: 61.43% prefill / 80.03% decode.
+- Because correctness failed, the paired numbers are diagnostic only, not an acceptance result. The candidate fails performance in both phases regardless.
+- Test-only diagnostic run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) compares the direct-dot result, native R4 result, and dequantized reference for the first failing rows. It does not launch another paired benchmark. Its purpose is to identify the numerical discrepancy for the record, not to reopen the design.
+- Decision: **reject and close**. No promotion, no rerun, and no grain/parameter tuning variants. The direct per-row ggml Q6_K output-head route is not faster than the native four-row R4 path on this runner.
+
