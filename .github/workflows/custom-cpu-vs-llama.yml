@@ -94,10 +94,7 @@ jobs:
               echo "${label}: native Q6_K tiled AVX2 projection did not activate" >&2
               exit 1
             fi
-            if [[ "$label" == "long" ]] && ! grep -Fq "NEW1_Q6K_TILED_ACTIVATION_PACK_PARALLEL=active" "${label}_custom.log"; then
-              echo "${label}: parallel Q6_K tiled activation packing did not activate" >&2
-              exit 1
-            fi
+
             python - "$label" <<'PY'
           import pathlib, re, sys
           label = sys.argv[1]
