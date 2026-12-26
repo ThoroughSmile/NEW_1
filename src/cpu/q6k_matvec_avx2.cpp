@@ -1084,7 +1084,8 @@ std::optional<std::size_t> ggml_q6_k_interleaved4_size_bytes(
     std::size_t rows,
     std::size_t columns) noexcept {
     if (rows == 0U || rows % 4U != 0U
-        || columns == 0U || columns % 256U != 0U) {
+        || columns == 0U || columns % 256U != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
         return std::nullopt;
     }
     const std::size_t groups = rows / 4U;
