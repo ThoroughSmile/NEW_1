@@ -78,3 +78,25 @@ The next candidate must be selected from the measured Q4_K/Q6_K projection workl
 - Correctness risks: preserving Q4_K and Q6_K output values bit-for-bit; maintaining output order for either tensor order; avoiding cache aliasing/races; not re-entering the process-wide thread pool from a pool task.
 - Kill gates: focused differential test must match the two existing independent matvecs within current tolerances; all five targeted Windows suites must pass. The same-run pair must improve short decode by at least 3%, with no more than 1% regression in prefill. A <1% paired gain rejects immediately; 1–3% allows one controlled repeat only. If the new scheduler regresses the focused mixed-pair timing, do not run the full suite.
 - No benchmark fingerprint is reserved yet. A benchmark is launched only after the runtime implementation and focused differential test are committed on the experiment branch.
+
+
+### EXP-2026-12-26-MIXED-Q4K-Q6K-DECODE-SCHEDULER — implementation and correctness checkpoint
+
+- Branch: `experiment/mixed-q4k-q6k-decode-scheduler-20261226`
+- Shared activation type/header: `9a9f50a1126022dc2bda14a076aa1e8146cb13bd`
+- Prepared Q4_K API/header: `4d93ae490b2d569a9d51fec694cadf399bcb4348`; implementation `e254221d1e7b11788110335369824887c82b52f7`
+- Prepared Q6_K API/header: `4aadcfedd78f511dde0c9d8c2f853b5a5c7407f5`; implementation `4b61124ffad69b3b38842a9bebc274d3b7c6c513`
+- Mixed decode scheduler: `5acfbc7fb983b0bcb8829bddd2d2be2a8a24187a`
+- Focused mixed-pair differential test: `2bee3254ea165042c6d194f7cb3829fdca809653`
+- Corrected paired-workflow definition: `1e089d7607d67b2ea18eea81a773274f93dcd938`
+- Latest branch head at checkpoint: `1e089d7607d67b2ea18eea81a773274f93dcd938`; comparison against main showed 9 commits ahead, 0 behind and only the intended 8 files changed.
+
+Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 kernels. Their Q8_K activation structures were unified, and inspection confirmed the quantizers apply the same signed-max selection, scale convention, MXCSR rounding, [-127,127] saturation, and 16-value sums. The batch-1 mixed recurrent path now creates one Q8_K activation pack, reuses the existing bounded per-tensor repack caches, and distributes matched Q4_K/Q6_K row groups through one shared four-worker queue. It is limited to the exact six-to-one group relationship; all other shapes fall back to the previous path. Vulkan dispatch and long-prefill behavior remain unchanged.
+
+**Correctness/build checkpoint:** [run 51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832), built the final runtime and test commit successfully on Windows Release/AVX2. All five targeted Qwen3.5 recurrent, attention, weights, layer, and CPU-operator suites passed, including the new mixed Q4_K/Q6_K decode differential test. The exact model SHA-256 was verified. Its candidate-vs-llama.cpp benchmark is still running; no performance claim or promotion is made yet.
+
+**Paired A/B:** corrected workflow run [51917821247](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917821247) is building current main and the candidate with identical Release/AVX2 settings before using the same prompt token IDs and pinned llama.cpp. The first workflow revision [51917800511](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917800511) failed at checkout because the GitHub expressions were escaped; it is invalid and not a candidate result. Do not rerun the corrected workflow unless the run itself fails before producing the paired measurement.
+
+**Automation duplication incident:** the existing `custom-cpu-vs-llama.yml` triggers on every push to any branch touching `include/**`, `src/cpu/**`, `src/model/**`, or `tests/**`. Separate file commits therefore triggered redundant runs `51917482552`, `51917485341`, `51917488375`, `51917502823`, `51917516127`, `51917574278`, and final-source run `51917614832`. The GitHub connector exposes no workflow-cancel action, so those jobs could not be cancelled here. Only `51917614832` is treated as the authoritative final-source build/test result; the others are retained for audit and must not be counted as independent performance replications. Future multi-file changes must use one Git tree + one commit to avoid triggering CI for intermediate source states.
+
+**Decision state:** candidate remains experimental. Promotion requires the corrected same-run paired result to show at least +3% short-decode throughput vs current main and no worse than -1% short-prefill throughput. Results below 1% reject immediately; 1–3% permit at most one controlled repeat. Main runtime code is unchanged.
