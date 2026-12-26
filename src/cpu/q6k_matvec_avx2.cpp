@@ -926,7 +926,14 @@ void q6k_rows_r4_q8k(
         _mm256_load_si256(reinterpret_cast<const __m256i*>(shuffle_bytes));
 
     for (std::size_t group = group_begin; group < group_end; ++group) {
-        __m256 accumulator = _mm256_setzero_ps();
+        // Keep independent accumulation chains for the eight 32-value Q6_K
+        // groups. The prior single FMA chain serialized all eight groups;
+        // four partial chains expose instruction-level parallelism on AVX2.
+        __m256 offset_accumulator = _mm256_setzero_ps();
+        __m256 dot_accumulators[4] = {
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps()
+        };
         const std::size_t group_offset = group * r4_group_bytes;
 
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
@@ -992,8 +999,8 @@ void q6k_rows_r4_q8k(
             offset_sum = _mm256_add_epi32(
                 offset_sum, _mm256_madd_epi16(
                     s4, _mm256_shuffle_epi32(activation_sums, 0xff)));
-            accumulator = _mm256_fmadd_ps(
-                negative_offset, _mm256_cvtepi32_ps(offset_sum), accumulator);
+            offset_accumulator = _mm256_fmadd_ps(
+                negative_offset, _mm256_cvtepi32_ps(offset_sum), offset_accumulator);
 
             const auto* ql = reinterpret_cast<const __m256i*>(
                 block.data() + q6k_r4_ql_offset);
@@ -1040,11 +1047,17 @@ void q6k_rows_r4_q8k(
                     _mm256_mul_ps(
                         _mm256_cvtepi32_ps(scale_i32),
                         _mm256_set1_ps(activation.scale)));
-                accumulator = _mm256_fmadd_ps(
-                    scales, _mm256_cvtepi32_ps(dot_sum), accumulator);
+                const std::size_t accumulator_index = group32 & 3U;
+                dot_accumulators[accumulator_index] = _mm256_fmadd_ps(
+                    scales, _mm256_cvtepi32_ps(dot_sum),
+                    dot_accumulators[accumulator_index]);
             }
         }
 
+        const __m256 dot_sum = _mm256_add_ps(
+            _mm256_add_ps(dot_accumulators[0], dot_accumulators[1]),
+            _mm256_add_ps(dot_accumulators[2], dot_accumulators[3]));
+        const __m256 accumulator = _mm256_add_ps(dot_sum, offset_accumulator);
         const __m128 four_row_result = _mm_add_ps(
             _mm256_castps256_ps128(accumulator),
             _mm256_extractf128_ps(accumulator, 1));
