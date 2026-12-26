@@ -889,8 +889,9 @@ void ggml_q6_k_matmul_f32_avx2(
 
 namespace {
 
-// IK llama's Q6_K_R4 block layout. Four ordinary Q6_K rows are interleaved
-// without changing their quantized values or total encoded byte count.
+// IK llama's Q6_K_R4 block layout with each SIMD data region 32-byte aligned.
+// Four ordinary rows retain their quantized values; each 840-byte payload gains
+// 24 padding bytes so successive blocks remain aligned.
 constexpr std::size_t q6k_r4_d_offset = 0U;
 constexpr std::size_t q6k_r4_scales_offset = 32U;
 constexpr std::size_t q6k_r4_qh_offset = 96U;
