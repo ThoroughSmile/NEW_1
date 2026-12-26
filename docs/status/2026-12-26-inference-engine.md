@@ -1,11 +1,10 @@
 # Inference engine status report — 26 December 2026
 
 **Repository:** ThoroughSmile/NEW_1  
-**Main HEAD before persistent-KV promotion:** b71e43e1a04117e4f1dfe49bf9a13148dbccf246  
-**Prior protected runtime baseline:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
-**Accepted candidate branch:** experiment/attention-persistent-kv-panels-20261226  
-**Accepted candidate source checkpoint:** 39f3a4dc4413aa80fad1b5e64fab5a253d83d385  
-**Status:** Persistent decode K-panel caching passed the paired four-phase gate and is promoted to `main` in the commit containing this report. Long decode improved 22.60% versus the paired `main` control.
+**Current main HEAD:** 6d7fbc8a649f8183c087050f272c6f6e643cfbfc  
+**Protected baseline:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
+**Latest accepted runtime addition:** persistent KV-panel decode cache, promoted with commit 6d7fbc8a649f8183c087050f272c6f6e643cfbfc  
+**Status:** KV caching is accepted and frozen after a +22.60% paired long-decode gain. Further KV variants are paused. The next focus is prefill, beginning with a current-main profile refresh; no new runtime hypothesis will be implemented until that profile identifies a distinct bottleneck.
 
 ## Current mainline baseline
 
@@ -674,3 +673,26 @@ Candidate versus pinned llama.cpp in the same run: short prefill 67.87%, short d
 **Promotion:** the validated attention header, attention implementation, AVX2 attention implementation, and focused attention tests were promoted together with this status/ledger update in one atomic `main` commit. The experimental workflow file remains on the experiment branch. No new runtime variant or duplicate benchmark was launched for the promotion.
 
 **Next focus:** preserve the accepted persistent-KV path. The largest remaining gaps are prefill (65.75–67.87% of llama.cpp) and decode (85.48–87.82%). Any next candidate must be structurally distinct, profile-backed, and pass the same four-phase paired test under the shared aggregate regression rule.
+
+## Decision after KV promotion — freeze KV and move to prefill
+
+The persistent K-panel cache is retained as a successful optimization. Do not produce another KV/cache-width/kernel variant now. The paired result [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378) delivered +22.60% long decode and +1.91% short decode, with both prefill phases slightly positive. This removed the repeated full-prefix K repack and V copy that motivated the change. The earlier long-context attention profile measured 7.396 ms of attention calculation per model forward ([51999470104](https://github.com/ThoroughSmile/NEW_1/actions/runs/51999470104)); the paired improvement corresponds to approximately 6.20 ms saved per long-context decode step when converting the same-run main and candidate median throughputs to latency. These measurements are from different profiling/paired runs, so that comparison is a scale estimate, not a component-level timing claim. It indicates that most of the previously identified avoidable attention cost has already been addressed. Reopen KV only if a current profile shows at least 3% end-to-end remaining attention headroom and a materially different source of cost.
+
+### Post-promotion full-model CPU validation
+
+Run [52010943800](https://github.com/ThoroughSmile/NEW_1/actions/runs/52010943800) completed successfully on commit `6d7fbc8a649f8183c087050f272c6f6e643cfbfc`: Windows Release build, all five targeted Qwen3.5 correctness suites, exact model SHA verification, and matched full-model CPU comparison against pinned llama.cpp. Same model SHA: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+
+| Phase | NEW_1 | llama.cpp | Relative |
+|---|---:|---:|---:|
+| Short prefill | 108.10 tok/s | 162.43 tok/s | 66.5% |
+| Long prefill | 100.87 tok/s | 164.21 tok/s | 61.4% |
+| Short decode | 28.21 tok/s | 33.91 tok/s | 83.2% |
+| Long decode | 27.45 tok/s | 32.02 tok/s | 85.7% |
+
+Four-phase geometric mean: **73.48%**. This is the new post-promotion full-run checkpoint; it is a separate hosted-runner snapshot from the candidate/llama ratios in paired run 52007224378. Do not compare raw tok/s across separate hosted-runner allocations.
+
+### Next target — prefill critical path, profile before implementation
+
+The current ratios show the largest remaining gaps in prefill (33.5 and 38.6 percentage points). The previous four-phase operator profile [51998647996](https://github.com/ThoroughSmile/NEW_1/actions/runs/51998647996) measured projection work at 63.0% of short prefill and 60.9% of long prefill; Q4_K and Q6_K projections together accounted for 53.7% and 51.6% of the full prefill phases. Those are the best measured opportunity areas, but several nearby ideas have already been closed: Q4_K AVX2 panel unpack was accepted; Q6_K bias-sum SIMD, parallel SwiGLU, Q4_K 8×8/CPU_REPACK pairing, and prior Q6_K output-head variants were rejected. Do not rename or parameter-tune those approaches.
+
+A single profile-only refresh is being triggered on this exact main runtime. It will collect the four-phase top-tensor and layer breakdown with the existing profile configuration. No runtime source, compiler flags, or benchmark repetitions are being changed. After the profile, select one structurally distinct prefill bottleneck only if its measured share supports at least +3% end-to-end potential under the combined regression gate.
