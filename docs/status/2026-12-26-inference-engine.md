@@ -598,3 +598,25 @@ Dedicated paired run [52000806513](https://github.com/ThoroughSmile/NEW_1/action
 - The five fresh short/long main/candidate process pairs are still running. Prompt-ID/path-marker validation, pinned llama.cpp references, and the median acceptance gate have not run yet.
 
 No measured speedup is claimed. Candidate remains off \`main\`; no further source variant or rerun is authorized unless this run reports a specific measurement-blocking failure.
+
+
+## Persistent KV-panel A/B — first paired measurements and benchmark-helper failure
+
+**Run:** [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513), candidate workflow commit `a9c69266e1dcfd278c4f966410979bdb60c800bd`. The checked-out main control was `2f5864b2595d270209234f056eadfa0463da67f9`; candidate branch head was `a9c69266e1dcfd278c4f966410979bdb60c800bd`.
+
+Build and focused attention/layer correctness suites passed. All five fresh matched main/candidate samples per prompt length completed, and the prompt-ID, four-worker, 32-decode-step and candidate activation-marker checks passed. The logs contain all 20 custom-engine samples.
+
+Five-sample medians reconstructed from those retained job logs:
+
+| Phase | Main median | Candidate median | Candidate vs main |
+|---|---:|---:|---:|
+| Short prefill | 163.72 tok/s | 158.43 tok/s | **-3.23%** |
+| Long prefill | 154.79 tok/s | 150.45 tok/s | **-2.81%** |
+| Short decode | 45.540 tok/s | 45.971 tok/s | **+0.95%** |
+| Long decode | 35.770 tok/s | 43.734 tok/s | **+22.26%** |
+
+The long-decode result is a substantial positive signal and clears the +3% target against main. Short decode also clears the 99% floor. Both prefill phases miss the required 99% floor, so the candidate does **not** pass the full four-phase acceptance gate and remains off `main`.
+
+The workflow then failed before running pinned llama.cpp because `tools/benchmark_llama_cpp.py` attempted `git remote add origin` in a cached `llama-cpp-baseline/llama.cpp` checkout where `origin` already existed (`error: remote origin already exists`). This is a benchmark setup defect, not a candidate build or correctness failure. As a result, this run produced no same-run llama.cpp ratios and the artifact-upload step was skipped. Do not describe the +22.26% as a gain versus llama.cpp.
+
+**Next action:** treat this as a promising but unaccepted KV architecture. Preserve the current samples, investigate the consistent prefill slowdown before changing runtime code, and make the benchmark helper idempotent before any further full comparison. Do not create tile-width, panel-width, softmax or scheduling variants. Candidate remains isolated; no runtime change was promoted.
