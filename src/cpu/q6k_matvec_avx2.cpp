@@ -1,5 +1,6 @@
 #include "inference/model/dequantize.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #include "inference/cpu/cpu_features.hpp"
 #include "inference/cpu/cpu_thread_pool.hpp"
@@ -153,14 +154,20 @@ std::vector<QuantizedQ8KBlock> quantize_q8k(std::span<const float> input) {
 std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
     std::span<const float> input,
     std::size_t batch_size,
-    std::size_t columns) {
+    std::size_t columns,
+    std::span<const float> gate = {},
+    std::span<const float> up = {}) {
     constexpr std::size_t block_elements = 256U;
     constexpr std::size_t tokens_per_tile = 8U;
+    const bool fused_swiglu = !gate.empty() || !up.empty();
     if (batch_size == 0U
         || batch_size > std::numeric_limits<std::size_t>::max() - (tokens_per_tile - 1U)
         || columns == 0U || columns % block_elements != 0U
         || columns > std::numeric_limits<std::size_t>::max() / batch_size
-        || input.size() != columns * batch_size) {
+        || (fused_swiglu
+            ? (gate.size() != columns * batch_size || up.size() != columns * batch_size
+                || !input.empty())
+            : input.size() != columns * batch_size)) {
         throw std::invalid_argument("Q6_K feature-major activation dimensions are invalid.");
     }
 
@@ -181,6 +188,8 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
     alignas(32) float signed_maximum_lanes[8];
     alignas(32) float inverse_scale_lanes[8];
     alignas(32) std::int32_t quantized_lanes[8];
+    alignas(32) std::array<float, 2048> gate_tile{};
+    alignas(32) std::array<float, 2048> up_tile{};
 
     for (std::size_t block = 0; block < blocks_per_row; ++block) {
         const std::size_t feature_start = block * block_elements;
@@ -198,7 +207,31 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
                 valid_lanes > 5U ? -1 : 0,
                 valid_lanes > 6U ? -1 : 0,
                 valid_lanes > 7U ? -1 : 0);
+            if (fused_swiglu) {
+                // Materialize only one 256-feature x 8-token activation tile.
+                // The full gate/up matrices stay in their existing buffers;
+                // the transformed tile is consumed directly by Q8_K packing.
+                for (std::size_t feature = 0; feature < block_elements; ++feature) {
+                    const std::size_t source_feature = feature_start + feature;
+                    for (std::size_t lane = 0; lane < tokens_per_tile; ++lane) {
+                        const std::size_t tile_offset = feature * tokens_per_tile + lane;
+                        if (lane < valid_lanes) {
+                            const std::size_t source_offset =
+                                source_feature * batch_size + token_start + lane;
+                            gate_tile[tile_offset] = gate[source_offset];
+                            up_tile[tile_offset] = up[source_offset];
+                        } else {
+                            gate_tile[tile_offset] = 0.0F;
+                            up_tile[tile_offset] = 0.0F;
+                        }
+                    }
+                }
+                swiglu_f32(gate_tile, up_tile, gate_tile);
+            }
             const auto load_tokens = [&](std::size_t feature) noexcept {
+                if (fused_swiglu) {
+                    return _mm256_load_ps(gate_tile.data() + feature * tokens_per_tile);
+                }
                 const float* source =
                     input.data() + (feature_start + feature) * batch_size + token_start;
                 return valid_lanes == tokens_per_tile
@@ -1138,6 +1171,58 @@ void ggml_q6_k_repack_rows_interleaved4_avx2(
             }
         }
     }
+}
+
+void ggml_q6_k_matmul_swiglu_tiled_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::span<float> output) {
+    if (batch_size < 8U || batch_size == 0U
+        || columns == 0U || columns % 256U != 0U
+        || rows == 0U || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || gate.size() != columns * batch_size
+        || up.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q6_K fused SwiGLU matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(14U, rows * columns);
+    if (!required || encoded.size() != *required) {
+        throw std::invalid_argument("Q6_K fused SwiGLU weight payload size is invalid.");
+    }
+
+    const std::size_t blocks_per_row = columns / 256U;
+    const std::size_t token_tiles = (batch_size + 7U) / 8U;
+    if (blocks_per_row > std::numeric_limits<std::size_t>::max() / token_tiles) {
+        throw std::invalid_argument("Q6_K fused SwiGLU activation tile count overflows size_t.");
+    }
+
+    // Each Q8_K tile is built from gate/up directly, so no full [FFN, tokens]
+    // SwiGLU output matrix is written to or read from memory.
+    auto activations =
+        q6k_quantize_feature_major_tiles_avx2({}, batch_size, columns, gate, up);
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t operations = rows * columns;
+    const std::size_t available_threads = pool.concurrency();
+    if (operations >= 750'000U && rows >= available_threads * 2U) {
+        const std::size_t grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U)
+                / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q6k_rows_q8k_batched_token_tiles(
+                encoded, columns, activations, token_tiles, batch_size,
+                output, begin, end);
+        });
+        return;
+    }
+
+    q6k_rows_q8k_batched_token_tiles(
+        encoded, columns, activations, token_tiles, batch_size,
+        output, 0U, rows);
 }
 
 void ggml_q6_k_matvec_interleaved4_f32_avx2(
