@@ -1,0 +1,38 @@
+# Inference engine status report — 26 December 2026
+
+**Repository:** ThoroughSmile/NEW_1  
+**Main HEAD before this report:** 84783b537d378e7c8d4e24301c2f91ddbb8d6cfc  
+**Latest experimental commit:** 8eb17b82f0c74f1f35a0b675404cd22da2793384  
+**Experimental branch:** experiment/q6k-r4-multiacc-20261226  
+**Status:** Experimental optimization rejected. Main remains on the protected compact Q6_K R4 implementation.
+
+## Current mainline baseline
+
+The latest mainline matched result remains the Windows Actions run [51851654545](https://github.com/ThoroughSmile/NEW_1/actions/runs/51851654545), on code commit 4d8e78e, with 72.79% geometric-mean performance against pinned llama.cpp and 88.1% short decode. The status-report-only commit 84783b5 did not change runtime code.
+
+Current-main projection profiling completed successfully in [run 51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257). It measured 862.898 ms of projection time during a 1,352.133 ms prefill phase (63.82% of the phase), and 200.104 ms of projection time across the nine-step decode profile. The Q6_K tied output head token_embd.weight was 52.524 ms across nine measured calls, the largest individual decode projection. This motivated targeting the Q6_K R4 AVX2 output-head path.
+
+## Experiment: four independent Q6_K R4 accumulation chains
+
+Commit 8eb17b8 changed the R4 AVX2 kernel's single loop-carried FP32 accumulator into four independent partial accumulators. The quantized data layout, Q8_K activation quantization, dispatch, and fallback remained unchanged. The change applied to every eligible Q6_K single-token R4 projection, not only token_embd.weight.
+
+Windows CI run [51905624729](https://github.com/ThoroughSmile/NEW_1/actions/runs/51905624729) completed the Release build, all five targeted correctness suites, model SHA-256 verification, and matched benchmark successfully.
+
+| Matched phase | NEW_1 | llama.cpp | Relative |
+|---|---:|---:|---:|
+| Short prefill (140 tokens) | 103.77 t/s | 169.54 t/s | 61.20% |
+| Short decode | 36.51 t/s | 43.94 t/s | 83.10% |
+| Long prefill (1,036 tokens) | 109.80 t/s | 175.77 t/s | 62.47% |
+| Long decode | 28.39 t/s | 40.89 t/s | 69.44% |
+
+**Combined geometric mean: 68.54%.** The candidate did not improve the short-decode ratio and reduced the combined score versus the 72.79% mainline reference. The absolute runner throughput differs across runs, so the within-run ratios are the primary comparison.
+
+**Decision: reject.** Do not merge 8eb17b8. It remains on its experimental branch for traceability. Main retains the original compact R4 accumulation path.
+
+## Next work
+
+1. Profile the experimental build by tensor to determine whether the four-accumulator change helps token_embd.weight but regresses the other Q6_K projections, or regresses all of them.
+2. If the output head benefits independently, isolate that path by tensor name instead of changing every Q6_K R4 projection. Otherwise discard the multi-accumulator approach entirely.
+3. Keep short-context decode as the nearest parity target. The requirement remains at least one category at or above 100% of llama.cpp; the current best measured short-decode result is 88.1%.
+4. Promote only changes that pass the full Windows correctness and matched-throughput gates. Keep reports dated and include exact commit and run IDs.
+
