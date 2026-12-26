@@ -59,11 +59,7 @@ void validate_q6k_matvec(
 // Q8_K activations are quantized once per 256 input values and reused by
 // every output row. The signed scale convention and 16-value block sums match
 // GGML's reference Q8_K quantizer.
-struct QuantizedQ8KBlock {
-    float scale{0.0F};
-    std::array<std::int8_t, 256> values{};
-    std::array<std::int16_t, 16> sums{};
-};
+using QuantizedQ8KBlock = Q8KMatvecActivationBlock;
 
 struct alignas(32) Q6KActivationTile {
     std::array<float, 8> scales{};
@@ -1172,6 +1168,34 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
         q6k_rows_r4_q8k(
             repacked, rows, columns, activations, output, 0U, groups);
     }
+}
+
+
+std::vector<Q8KMatvecActivationBlock> ggml_q6_k_prepare_q8k_activations_avx2(
+    std::span<const float> input) {
+    return quantize_q8k(input);
+}
+
+void ggml_q6_k_matvec_interleaved4_run_groups_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const Q8KMatvecActivationBlock> activations,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end) {
+    if (rows == 0U || rows % 4U != 0U || columns == 0U
+        || columns % 256U != 0U || rows > std::numeric_limits<std::size_t>::max() / columns
+        || output.size() != rows || activations.size() != columns / 256U
+        || group_begin > group_end || group_end > rows / 4U) {
+        throw std::invalid_argument("Q6_K prepared R4 row-group dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(14U, rows * columns);
+    if (!required || repacked.size() != *required) {
+        throw std::invalid_argument("Q6_K prepared R4 payload size is invalid.");
+    }
+    q6k_rows_r4_q8k(
+        repacked, rows, columns, activations, output, group_begin, group_end);
 }
 
 } // namespace inference
