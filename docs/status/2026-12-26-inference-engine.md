@@ -408,3 +408,12 @@ The Q6_K output-head decode path remains the single largest decode projection, b
 ## Next experiment — Q6_K AVX2 panel bias-sum reduction
 
 Candidate `EXP-2026-12-26-Q6K-PANEL-BIAS-SUM-AVX2` will vectorize only the Q6_K panel bias-correction sums in `unpack_q6k_panel`. It will sum two adjacent 16-value subblocks per 32-byte AVX2 load and retain exact integer results. The Q6_K tiled prefill path represents 18.3% of measured prefill time (191.8 ms of 1,049 ms). The target is at least +3% end-to-end prefill, with less than 1% decode regression; the existing Q6_K R4 decode path remains unchanged. The detailed arithmetic and kill threshold are in the experiment ledger.
+
+
+## Q6_K AVX2 panel bias-sum candidate — implementation checkpoint
+
+Candidate `ce5fcb4` changes only Q6_K tiled prefill panel unpack: it replaces each 16-value scalar centered-sum loop with an exact AVX2 byte-sum reduction across two adjacent Q6_K subblocks. The output correction still uses the same signed scales and integer arithmetic. The Q6_K R4 decode/output-head path is untouched.
+
+The current-main profile [51929120357](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929120357) measured 191.804 ms of Q6_K projections during a 1,048.988 ms 140-token prefill, with 1,644,544 Q6_K blocks processed. Existing tiled Q6_K tests validate 257-token and 13-token cases against dequantized references, including irregular output-row tails.
+
+Full Windows correctness: [51929734904](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734904). Paired main-vs-candidate short/long benchmark: [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934). The paired workflow requires the new runtime marker and exact prompt-ID matches. No promotion until both the correctness suite and prefill/decode acceptance gate pass.

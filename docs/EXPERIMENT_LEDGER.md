@@ -348,3 +348,16 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - This suggests a realistic target of reducing Q6_K projection time by at least 16.4% (31.5 ms) to clear the +3% end-to-end prefill gate. Whether the scalar sum stage is large enough is unmeasured; the paired end-to-end acceptance test is the decision. If the best prefill gain is under 1%, reject immediately; 1–3% allows one repeat only. Decode must not regress more than 1%.
 - Source/commit/run record: [current-main profile 51929120357](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929120357), artifact `17904428407`.
 - Next candidate name: `EXP-2026-12-26-Q6K-PANEL-BIAS-SUM-AVX2`. Scope is strictly Q6_K tiled prefill panel bias correction. It does not change the Q6_K R4 decode/output-head implementation, Q4_K code, GDN math or scheduling, or Vulkan routing.
+
+
+### EXP-2026-12-26-Q6K-PANEL-BIAS-SUM-AVX2 — implementation and validation in progress
+
+- Candidate branch/runtime commit: `experiment/q6k-panel-bias-sum-avx2-20261226` / `ce5fcb4b52e86c49849cbeeecf845a93d630aee5`.
+- Protected runtime base: `e4273a067a7ef644f9ecdae299c7e9009eefa508` (the main runtime promoted at `8441a519`; subsequent main changes are documentation only).
+- Runtime change: the Q6_K tiled prefill `unpack_q6k_panel` now reduces each adjacent pair of 16-value decoded weight subblocks with one AVX2 `_mm256_sad_epu8` operation over 32 bytes. The four 8-byte partial sums are combined exactly, then the same signed Q6_K scales and activation-bias correction are applied. It removes the nested 16×16 scalar sum loops. Q6_K dot arithmetic, activation quantization, Q6_K R4 single-token decode, all Q4_K paths, GDN and Vulkan dispatch are unchanged.
+- Runtime marker: `NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active`; the paired workflow fails before timing if it is absent in either prompt phase.
+- Profile evidence: current-main profile [51929120357](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929120357), model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`: 140-token prefill 1,048.988 ms; Q6_K projections 191.804 ms of 1,048.988 ms; 1,644,544 Q6_K blocks, or 421,003,264 scalar q-value additions in the prior correction loop.
+- Correctness: existing `inference_qwen35_weights_tests` exercise 257-token and 13-token Q6_K tiled-prefill paths with dequantized-reference checks and odd row counts `1,16,17,31,32,33,35`. Full validation is [51929734904](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734904).
+- Authoritative paired main-vs-candidate test: [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934), Windows Release/AVX2, same verified model SHA, four workers, matched 140/1,036 token IDs and pinned llama.cpp references.
+- Acceptance: at least +3% prefill in one phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either phase. Below +1% best prefill gain rejects immediately; 1–3% permits one controlled repeat only. No promotion until full correctness and paired gate pass.
+- At this checkpoint both workflows have been queued from the same candidate commit. No pass/fail or speedup claim is made.
