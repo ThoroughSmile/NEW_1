@@ -283,3 +283,12 @@ The isolated ggml batch-one output-head route passed the Release build and all f
 | pinned llama.cpp | 216.72 tok/s | 51.106 tok/s |
 
 The candidate gained 2.60% prefill but lost 8.95% decode relative to main. It is rejected, remains off main, and will not be retested as-is. This closes the upstream Q6_K batch-one substitution hypothesis. Full details and model/prompt fingerprints are in [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md).
+
+
+## Q6_K output-head graph backend — final diagnostic and next architecture
+
+The backend-enabled full run [51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546) completed. With upstream Q8_0/Q6_K/Q5_K prefill routes enabled, it achieved 90.05 tok/s short prefill and 96.12 tok/s long prefill versus 157.17/158.00 tok/s for llama.cpp; decode was 25.62/19.58 versus 34.01/31.42 tok/s. This broad configuration remains below llama.cpp and is not suitable for promotion.
+
+The isolated batch-one Q6_K output-head graph route was rejected by paired run [51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625): -8.95% decode. It will not be retested.
+
+The next investigation bypasses the per-token ggml graph completely and calls the pinned Q6_K×Q8_K AVX2 dot function directly for each output row, with one shared activation quantization and NEW_1's persistent row scheduler. The native R4 kernel remains the fallback. Its single paired acceptance test requires +3% decode and no worse than -1% prefill. Exact hypothesis, fingerprints, and no-repeat rules are in the experiment ledger.

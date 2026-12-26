@@ -181,3 +181,22 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
   - Main vs llama.cpp: 55.20% prefill / 84.75% decode. Candidate: 56.64% prefill / 77.17% decode.
 - Decision: **reject and close**. This is a clear decode regression despite a small prefill gain. Do not merge, rerun, or make tuning variants of this output-head upstream dispatch. Keep all source changes on its experimental branch.
 - The independent full candidate workflow [51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546) was still benchmarking when this decision was made; it cannot override the same-run main-vs-candidate rejection and must not trigger a repeat.
+
+
+### EXP-2026-12-26-Q6K-OUTPUT-HEAD-GGML-BATCH1 — full-run diagnostic closeout
+
+- Full candidate validation run [51922679546](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679546) completed successfully; build, tests, model hash, and benchmark steps passed. Artifact: `17901994036`.
+- This was a broad backend-enabled build, not the paired main-vs-candidate comparison. Runtime markers show `NEW1_GGML_Q8_0_PREFILL`, `NEW1_GGML_Q6K_PREFILL`, and `NEW1_GGML_Q5K_PREFILL` were all activated, while Q4_K tiled prefill stayed native.
+- Short (140 tokens): custom prefill 1,554.765 ms = 90.05 tok/s vs llama.cpp 157.171 tok/s; custom decode 25.623 tok/s vs llama.cpp 34.010 tok/s.
+- Long (1,036 tokens): custom prefill 10,778.083 ms = 96.12 tok/s vs llama.cpp 158.002 tok/s; custom decode 19.583 tok/s vs llama.cpp 31.423 tok/s.
+- Ratios: 57.29% short prefill, 60.84% long prefill, 75.34% short decode, 62.32% long decode. These belong to the broad option-enabled candidate build and **must not** be interpreted as the isolated output-head delta versus current main.
+- The authoritative paired run [51922679625](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922679625) rejected the graph-wrapped output-head path at -8.95% decode. Both results close this graph-based upstream approach; do not rerun it.
+
+### Planned next candidate — EXP-2026-12-26-Q6K-OUTPUT-HEAD-DIRECT-VECDOT
+
+- Motivation: the previous upstream graph-wrapped Q6_K output-head route was **8.95% slower** than current main (39.436 vs 43.313 tok/s), despite +2.60% prefill. The graph executor creates a ggml context/tensor/graph and copies/schedules a single-row matvec for each generated token.
+- New architecture: bypass `ggml_backend_graph_compute` completely. Quantize the 2,048-element activation once to upstream `block_q8_K` using `quantize_row_q8_K`, then use the pinned upstream AVX2 `ggml_vec_dot_q6_K_q8_K` directly on each Q6_K output row, scheduled through NEW_1's persistent `CpuThreadPool`. This removes graph construction, temporary ggml tensors, and the second threadpool scheduler. It reads original Q6_K row-major weights and does not build the large R4 repack cache.
+- Scope remains only `token_embd.weight`, Q6_K, batch size 1, AVX2/FMA/F16C. All other projections and prefill use the mainline path. If shape or ISA validation fails, fall back to native Q6_K R4.
+- Quantified hypothesis: remove at least 2.95 ms per decode token relative to the rejected graph-wrapper candidate, reaching at least 44.61 tok/s (3% above same-config main at 43.313 tok/s) while not regressing prefill by more than 1%. This is a hard gate; the direct single-row kernel may still be slower than the existing four-row R4 path.
+- Correctness risks: matching Q8_K scale/rounding, correct `block_q6_K` row stride, parallel writes without overlap, preserving non-finite input rejection, and ensuring AVX2 instructions are never called on CPUs without AVX2/FMA/F16C. The direct dot API comes from the repository's pinned llama.cpp submodule `d0a75b311e636c2aee571ba7ef0b555a60370523`.
+- Validation: focused dequantized-reference fixture, Release build and five targeted suites, then exactly one paired main-vs-candidate short-decode benchmark. Reject below +1%; pass requires +3% decode and no worse than -1% prefill. No grain-size or parameter tuning branches after a failed result.
