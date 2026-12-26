@@ -378,3 +378,38 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 
 
 - Controlled repeat workflow incident: initial run [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191) built both binaries and verified the model, but its short-run shell loop failed before launching either model because `${order[@]}` was escaped literally. No timing samples were collected, so it is not a performance repeat. Workflow-only correction: `cd852326ebc7afb4220ec9a9da38b5f35e2221b0`; the kernel source remains unchanged. The single measurement repeat remains authorized and will run only after this shell fix.
+
+
+---
+
+## EXP-2026-12-26-Q6K-PANEL-BIAS-SUM-AVX2 — final rejection after one controlled repeat
+
+- Frozen runtime candidate: `ce5fcb4b52e86c49849cbeeecf845a93d630aee5`; no candidate runtime source was promoted.
+- First paired A/B [51929734934](https://github.com/ThoroughSmile/NEW_1/actions/runs/51929734934): short prefill +1.67%, long prefill +0.63%, short decode +0.31%, long decode -0.50%. The 1–3% best-prefill band authorized exactly one controlled median repeat.
+- The corrected controlled repeat [51932935128](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932935128) completed all six NEW_1 engine timing runs (three per engine for each prompt size), model verification, prompt-ID equality checks, runtime activation-marker checks, and pinned llama.cpp reference measurements.
+- Median results: short prefill main 206.80 vs candidate 211.22 tok/s (**+2.14%**); long prefill main 206.67 vs candidate 207.46 tok/s (**+0.38%**); short decode **+0.22%**; long decode **+0.44%**.
+- The workflow ended with a failed status because the explicit acceptance gate rejected the measured result. This is a valid completed negative performance result, not a build failure or missing benchmark.
+- Decision: **reject and close**. The single repeat is consumed. No source variants, workflow reruns, or further tuning of this Q6_K bias-sum hypothesis. Keep it off `main`.
+
+## Withdrawn before validation — Q4_K CPU_REPACK gate/up pair proposal
+
+- A short-lived branch `experiment/q4k-ggml-cpu-repack-pair-20261226` was created and two unvalidated source/configuration commits were made: `9f7d79f0c80676b993e1a2e249506a9558b771a3` and `8cb2a9a7248c10a122a6fa6f89586d85a5ee2037`.
+- Proposed scope: route only long-batch Q4_K+Q4_K gate/up concatenated projections through upstream ggml CPU_REPACK GEMM, leaving decode and other projection types untouched.
+- This proposal was started before a quantified end-to-end hypothesis and before the required four-phase operator/layer profile. It therefore failed the experiment-selection prerequisites and was withdrawn before workflow creation or performance testing.
+- No workflow was committed or launched, no correctness or performance claim exists, and no candidate runtime code reached `main`. The branch ref was reset to current main at `7c1ffc855b12be9fc4a733d58242cc05d870e7ad`.
+- Decision: **abandon without benchmark**. Do not resume this exact proposal or treat its source commits as progress. Reopening any related direction requires new four-phase profile evidence and a written estimate of end-to-end impact before implementation.
+
+## Current runtime score checkpoint
+
+Latest available four-phase full-model comparison on the promoted Q4_K AVX2 panel-unpack source: [run 51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853), exact model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526), Windows Release, AVX2/FMA, four workers, matched llama.cpp prompts.
+
+| Category | NEW_1 / llama.cpp | Gap to 100% |
+|---|---:|---:|
+| Short prefill | 63.98% | 36.02 points |
+| Short decode | **86.40%** | **13.60 points** |
+| Long prefill | 62.98% | 37.02 points |
+| Long decode | 69.88% | 30.12 points |
+
+Four-phase geometric mean: **70.23%**. Best category: short decode, **86.40%**. The paired +10.90% short-prefill gain from the Q4_K AVX2 panel-unpack promotion is a gain over its immediately preceding NEW_1 control and remains in the current source; it is not the llama.cpp-relative score.
+
+The next required measurement is one current-main operator/layer profile across all four categories. No new kernel/backend implementation is eligible until that profile supports a quantified structural hypothesis with at least +3% end-to-end upside in its target category and no worse than -1% in other required categories.
