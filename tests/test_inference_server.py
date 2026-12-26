@@ -5,7 +5,9 @@ import importlib.util
 import json
 import pathlib
 import threading
+import tempfile
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -19,6 +21,34 @@ SPEC.loader.exec_module(server_module)
 class FakeLlamaProcess:
     def poll(self):
         return None
+
+
+
+class FakeStartupProcess:
+    def __init__(self, returncode: int | None = None) -> None:
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def wait(self, timeout: float | None = None):
+        return self.returncode
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
+class FakeHealthResponse:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
 
 
 class FakeLlamaApiHandler(BaseHTTPRequestHandler):
@@ -134,6 +164,12 @@ class InferenceServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["status"], "ok")
         self.assertEqual(json.loads(body)["runtime_mode"], "cpu")
+
+        self.bridge.active_backend = "cpu-fallback"
+        status, _, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["runtime_mode"], "cpu-fallback")
+        self.bridge.active_backend = "cpu"
 
         status, _, body = self.request("GET", "/v1/models")
         self.assertEqual(status, 200)
@@ -270,6 +306,116 @@ class InferenceServerTests(unittest.TestCase):
             api.shutdown()
             api.server_close()
             thread.join(timeout=2)
+
+
+    def _create_fake_llama_runtime_files(self, root: pathlib.Path) -> tuple[str, str]:
+        executable = root / "llama-server.exe"
+        model = root / "qwen.gguf"
+        executable.write_bytes(b"fake executable")
+        model.write_bytes(b"fake model")
+        return str(executable), str(model)
+
+    def test_d3d11_startup_uses_radeon_and_reports_gpu_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            executable, model = self._create_fake_llama_runtime_files(pathlib.Path(temporary))
+            process = FakeStartupProcess()
+            with (
+                patch.object(server_module.subprocess, "Popen", return_value=process) as popen,
+                patch.object(
+                    server_module.urllib.request,
+                    "urlopen",
+                    return_value=FakeHealthResponse(),
+                ),
+            ):
+                bridge = server_module.LlamaServerBridge(
+                    executable, model, max_context=4096,
+                    gpu_device="Radeon", gpu_layers="auto",
+                    startup_timeout=5.0,
+                )
+                try:
+                    self.assertEqual(bridge.active_backend, "d3d11")
+                    command = popen.call_args.args[0]
+                    environment = popen.call_args.kwargs["env"]
+                    self.assertEqual(command[command.index("--n-gpu-layers") + 1], "auto")
+                    self.assertEqual(environment["GGML_D3D11_ONLY"], "Radeon")
+                    self.assertNotIn("GGML_D3D11_DISABLE", environment)
+                finally:
+                    bridge.close()
+                    pathlib.Path(bridge._log_path).unlink(missing_ok=True)
+
+    def test_d3d11_startup_failure_retries_cpu_and_reports_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            executable, model = self._create_fake_llama_runtime_files(pathlib.Path(temporary))
+            gpu_process = FakeStartupProcess(returncode=1)
+            cpu_process = FakeStartupProcess()
+            with (
+                patch.object(
+                    server_module.subprocess,
+                    "Popen",
+                    side_effect=[gpu_process, cpu_process],
+                ) as popen,
+                patch.object(
+                    server_module.urllib.request,
+                    "urlopen",
+                    return_value=FakeHealthResponse(),
+                ),
+            ):
+                bridge = server_module.LlamaServerBridge(
+                    executable, model, max_context=4096,
+                    gpu_device="Radeon", gpu_layers="auto",
+                    startup_timeout=5.0,
+                )
+                try:
+                    self.assertEqual(bridge.active_backend, "cpu-fallback")
+                    self.assertEqual(popen.call_count, 2)
+                    gpu_command = popen.call_args_list[0].args[0]
+                    cpu_command = popen.call_args_list[1].args[0]
+                    gpu_environment = popen.call_args_list[0].kwargs["env"]
+                    cpu_environment = popen.call_args_list[1].kwargs["env"]
+                    self.assertEqual(
+                        gpu_command[gpu_command.index("--n-gpu-layers") + 1],
+                        "auto",
+                    )
+                    self.assertEqual(
+                        cpu_command[cpu_command.index("--n-gpu-layers") + 1],
+                        "0",
+                    )
+                    self.assertEqual(gpu_environment["GGML_D3D11_ONLY"], "Radeon")
+                    self.assertNotIn("GGML_D3D11_DISABLE", gpu_environment)
+                    self.assertEqual(cpu_environment["GGML_D3D11_DISABLE"], "1")
+                    self.assertNotIn("GGML_D3D11_ONLY", cpu_environment)
+                finally:
+                    bridge.close()
+                    pathlib.Path(bridge._log_path).unlink(missing_ok=True)
+
+    def test_explicit_zero_gpu_layers_starts_cpu_without_gpu_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            executable, model = self._create_fake_llama_runtime_files(pathlib.Path(temporary))
+            process = FakeStartupProcess()
+            with (
+                patch.object(server_module.subprocess, "Popen", return_value=process) as popen,
+                patch.object(
+                    server_module.urllib.request,
+                    "urlopen",
+                    return_value=FakeHealthResponse(),
+                ),
+            ):
+                bridge = server_module.LlamaServerBridge(
+                    executable, model, max_context=4096,
+                    gpu_device="Radeon", gpu_layers="0",
+                    startup_timeout=5.0,
+                )
+                try:
+                    self.assertEqual(bridge.active_backend, "cpu")
+                    self.assertEqual(popen.call_count, 1)
+                    command = popen.call_args.args[0]
+                    environment = popen.call_args.kwargs["env"]
+                    self.assertEqual(command[command.index("--n-gpu-layers") + 1], "0")
+                    self.assertEqual(environment["GGML_D3D11_DISABLE"], "1")
+                    self.assertNotIn("GGML_D3D11_ONLY", environment)
+                finally:
+                    bridge.close()
+                    pathlib.Path(bridge._log_path).unlink(missing_ok=True)
 
     def test_daemon_bridge_subprocess_protocol(self) -> None:
         import sys

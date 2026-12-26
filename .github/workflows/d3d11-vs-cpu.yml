@@ -24,6 +24,17 @@ jobs:
       - name: Checkout NEW_1 test runner
         uses: actions/checkout@v4
 
+      - name: Set up Python for bridge startup tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test D3D11 selection and CPU fallback
+        shell: pwsh
+        run: |
+          python .\\tests\\test_inference_server.py
+          if ($LASTEXITCODE -ne 0) { throw "Inference server bridge tests failed." }
+
       - name: Run matched Qwen3.5 comparison
         shell: pwsh
         run: |

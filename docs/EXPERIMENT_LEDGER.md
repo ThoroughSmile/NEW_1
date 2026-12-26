@@ -126,3 +126,13 @@ Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 ker
 - Short, 140 tokens: custom prefill 1,788.006 ms = 78.30 tok/s vs llama.cpp 166.216 tok/s (47.1%); custom decode 27.087 tok/s vs 30.246 tok/s (89.6%).
 - Long, 1,036 tokens: custom prefill 12,347.799 ms = 83.90 tok/s vs llama.cpp 170.103 tok/s (49.3%); custom decode 22.583 tok/s vs 29.533 tok/s (76.5%).
 - Decision: close this broad upstream CPU projection route as an end-to-end prefill strategy. Its approximately 47–49% prefill is below the current mainline's approximately 60% short-prefill level. Do not rerun or re-enable the broad `INFERENCE_USE_GGML_CPU_MATMUL=ON` route for performance tuning. Keep any reusable upstream code in research only; do not mistake kernel maturity for end-to-end suitability.
+
+
+### EXP-2026-12-26-D3D11-BRIDGE-STARTUP — automated fallback validation
+
+- Scope: test the selected full-graph D3D11 Windows runtime bridge. No inference kernels or CPU benchmark routes are changed.
+- Added three startup tests: (1) D3D11/Radeon startup succeeds and reports `d3d11`; (2) D3D11 exits before readiness and the bridge retries with `GGML_D3D11_DISABLE=1`, zero GPU layers, and reports `cpu-fallback`; (3) explicit zero GPU layers starts CPU only and omits the Radeon filter.
+- The `/health` endpoint is checked for the active CPU-fallback mode. Existing chat/streaming server tests remain in the same suite.
+- The Windows D3D11 workflow now installs Python 3.12 and runs these unit tests before downloading the model and executing the CPU/D3D11 benchmark.
+- Acceptance: all inference-server unit tests pass on Windows and the D3D11 workflow completes. Hosted WARP, if selected due no physical GPU, is only a software backend smoke test and not Radeon performance evidence.
+- Runtime code unchanged; NEW_1 CPU engine unchanged. This is bridge correctness and fallback coverage, not a throughput claim.
