@@ -118,3 +118,13 @@ Both four-row scheduler variants are now closed: 512 single-tile tasks regressed
 ## Next target: Q6_K output-head compute
 
 Return to the decode projection hotspot: Q6_K `token_embd.weight` uses the cached R4 layout and accounts for the largest measured single projection. The four-row kernel's dynamic and named multi-accumulator variants did not provide a material win. The next experiment will target the output-head R4 kernel's row-block reuse and Q8 activation reuse, with main as a paired control. Keep all changes isolated until the paired short-decode result is materially positive.
+
+## Q6_K Q8 activation alignment: rejected
+
+The final aligned-Q8 candidate at commit 042cd8b passed Windows Release, all five Qwen3.5 recurrent/attention/quantized correctness suites, model verification, and the four-phase matched benchmark in [run 51909545004](https://github.com/ThoroughSmile/NEW_1/actions/runs/51909545004). It scored **66.63%** overall: short prefill 60.77%, short decode 77.42% (33.412 vs. 43.158 t/s), long prefill 62.00%, and long decode 67.55% (27.086 vs. 40.099 t/s).
+
+Paired same-run A/B [51909578932](https://github.com/ThoroughSmile/NEW_1/actions/runs/51909578932) measured main at 38.968 t/s short decode and the aligned-Q8 candidate at 36.779 t/s: **−5.62%**. Short prefill also fell from 107.98 to 100.06 t/s. Decision: reject the aligned activation layout and aligned AVX2 loads; do not merge.
+
+## Next experiment: paired R8 output-head kernel
+
+Stop changing the Q8 activation layout. The next candidate keeps the existing compact Q8 block and current R4 weight repack, but processes two adjacent R4 row groups together as one eight-output-row tile. It will load each Q8 activation vector once and reuse that register value in both R4 computations. The expected benefit is fewer activation-load instructions and fewer per-group loop iterations without expanding the weight cache. This remains experimental and must beat a same-run main control by a material margin.
