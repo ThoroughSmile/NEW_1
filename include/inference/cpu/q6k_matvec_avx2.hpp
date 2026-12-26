@@ -5,11 +5,6 @@
 
 namespace inference {
 
-// Return the byte count of the aligned R4 packed layout, or zero for invalid/overflowing dimensions.
-[[nodiscard]] std::size_t ggml_q6_k_interleaved4_repacked_size(
-    std::size_t rows,
-    std::size_t columns) noexcept;
-
 // Return the byte count of the padded, 32-byte-aligned R4 packed layout,
 // or zero for invalid dimensions or size overflow.
 [[nodiscard]] std::size_t ggml_q6_k_interleaved4_repacked_size(
