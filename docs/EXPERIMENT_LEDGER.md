@@ -249,3 +249,14 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Acceptance: one paired same-run main-vs-candidate Windows Release/AVX2 test, same model SHA/prompt IDs, four workers, with pinned llama.cpp reference. Require at least +3% short-prefill throughput and no worse than -1% decode. If gain is below 1%, reject immediately; 1–3% permits one controlled repeat only. No grain-size or parameter-variant sweep.
 - Model SHA: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
 - Runtime scope: Q4_K panel unpack helper only. No GGML backend enablement, no Q6_K changes, no GPU changes.
+
+
+### EXP-2026-12-26-Q4K-AVX2-PANEL-UNPACK — implementation and validation runs
+
+- Candidate branch/runtime commit: `experiment/q4k-avx2-panel-unpack-20261226` / `165ec3b4daca3bf444034c58bc51214fbcd14291`.
+- Runtime change: in `unpack_q4k_metadata_panel`, four AVX2 calls to the existing `tiled_unpk_nib4_avx2` now expand each 256-value Q4_K block (low/high nibble pairs) instead of the nested eight-subblock × 32-value scalar loop. Scale/minimum unpack, Q4_K arithmetic, activation packing, tile dimensions, and scheduling are unchanged.
+- Profile fingerprint: model SHA-256 `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, profile [51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257). On the 140-token prompt, the 48 FFN gate/up Q4_K tensors account for 94.512 MiB encoded weights and 251.398 ms total per-tensor kernel time, about 176.18 million Q4 values processed per prompt.
+- Full Windows validation and matched-vs-llama run: [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853). This reuses the existing custom CPU acceptance workflow; its CTest suites exercise Q4_K tiled multi-block, odd-token-tail, and concatenated projection dequantized-reference cases.
+- Authoritative paired main-vs-candidate short+long run: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991). Same model SHA, Release AVX2, four workers, matched prompt IDs (140 and 1,036 tokens), and pinned llama.cpp reference for both phases. Broad ggml matmul/GDN are disabled.
+- Paired gate: at least +3% prefill in either short or long phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either phase. Below +1% best prefill gain is immediate rejection; 1–3% permits at most one controlled repeat. Do not rerun these IDs if they complete or produce a valid result.
+- At ledger update, both jobs were active in their build/setup steps and no pass/fail or performance claim is yet made.

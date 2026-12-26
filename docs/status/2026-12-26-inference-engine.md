@@ -324,3 +324,10 @@ Diagnostic run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs
 The mainline Qwen3.5 projection profile shows 48 FFN gate/up Q4_K tensors consume 94.512 MiB of encoded weights (about 176.18 million Q4_K values) and 251.398 ms in the 140-token prompt pass. The current tiled kernel expands those packed nibbles with scalar loops despite an existing AVX2 helper that expands low/high nibbles from a 32-byte block at once.
 
 The next experiment replaces only that scalar Q4_K panel-unpack loop with the existing AVX2 nibble-unpack primitive. Its paired acceptance gate is +3% short-prefill throughput with no worse than -1% decode regression. Existing dequantized-reference tests cover the tiled Q4_K path. Details and no-repeat rules are in the experiment ledger.
+
+
+## Q4_K AVX2 tiled panel unpack — validation in progress
+
+The new candidate replaces the scalar low/high nibble expansion inside the Q4_K tiled panel loader with four calls to the existing AVX2 nibble-unpack primitive per 256-value Q4_K block. It does not change Q4_K arithmetic or scheduling. The profile shows the 48 FFN gate/up Q4_K weights process 94.512 MiB per 140-token prompt and consume 251.398 ms across their individual projections.
+
+Full validation: [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853). Paired main-vs-candidate, short and long prefill: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991). Both are active; no speedup is claimed until the paired gate passes.
