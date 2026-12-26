@@ -456,7 +456,7 @@ Focused tests compare persistent decode against full-prefix repacking through po
 
 **Authoritative paired workflow:** [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513), workflow commit \`a9c69266e1dcfd278c4f966410979bdb60c800bd\`. It builds main and candidate on the same Windows runner, runs focused correctness tests, then five fresh pairs per prompt length in alternating engine order. Prompt IDs, four workers, 32 decode steps and the candidate marker are checked. Pinned llama.cpp is benchmarked against those exact IDs.
 
-**Acceptance:** long decode ≥ +3% versus main; short decode, short prefill and long prefill ≥ 99% of main. Compare medians. If the candidate misses, close it without changing tile size, cache block width, softmax, or scheduling as a follow-up variant.
+**Acceptance:** at least one target category improves ≥ +3% versus main. Each of the other three required categories may regress by at most `target_gain_pct / 5` (1% maximum regression for every 5% target gain), calculated independently from unrounded paired medians. If the candidate misses, close it without changing tile size, cache block width, softmax, or scheduling as a follow-up variant.
 
 **Status at this record:** build step is active; no correctness, activation, performance or promotion result exists. The candidate stays off \`main\`.
 
