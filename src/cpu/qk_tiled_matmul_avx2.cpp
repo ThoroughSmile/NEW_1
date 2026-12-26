@@ -1209,11 +1209,11 @@ std::vector<tiled_tile_src1> quantize_feature_major(
         if (q6k_kernel) {
             if (!reported_q6_pack.test_and_set(std::memory_order_relaxed)) {
                 std::fputs(
-                    "NEW1_Q6K_TILED_ACTIVATION_PACK_PARALLEL=active\\n", stderr);
+                    "NEW1_Q6K_TILED_ACTIVATION_PACK_PARALLEL=active\n", stderr);
             }
         } else if (!reported_q4_pack.test_and_set(std::memory_order_relaxed)) {
             std::fputs(
-                "NEW1_Q4K_TILED_ACTIVATION_PACK_PARALLEL=active\\n", stderr);
+                "NEW1_Q4K_TILED_ACTIVATION_PACK_PARALLEL=active\n", stderr);
         }
     } else {
         pack_tasks(0U, task_count);
@@ -1412,7 +1412,7 @@ void tiled_matmul_prepared_impl(
         // model projections (including the fused Q4_K/Q6_K path).
         static std::atomic_flag reported_q6_tiled = ATOMIC_FLAG_INIT;
         if (!reported_q6_tiled.test_and_set(std::memory_order_relaxed)) {
-            std::fputs("NEW1_NATIVE_Q6K_TILED=active\\n", stderr);
+            std::fputs("NEW1_NATIVE_Q6K_TILED=active\n", stderr);
         }
     }
 
@@ -1451,7 +1451,7 @@ void tiled_matmul_prepared_impl(
     if constexpr (!Q6) {
         static std::atomic_flag reported_q4_panel = ATOMIC_FLAG_INIT;
         if (!reported_q4_panel.test_and_set(std::memory_order_relaxed)) {
-            std::fputs("NEW1_Q4K_DECODED_PANEL=active\\n", stderr);
+            std::fputs("NEW1_Q4K_DECODED_PANEL=active\n", stderr);
         }
     }
     const auto run = [&](std::size_t begin, std::size_t end) {
