@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
@@ -59,11 +60,14 @@ void validate_q6k_matvec(
 // Q8_K activations are quantized once per 256 input values and reused by
 // every output row. The signed scale convention and 16-value block sums match
 // GGML's reference Q8_K quantizer.
-struct QuantizedQ8KBlock {
+struct alignas(32) QuantizedQ8KBlock {
     float scale{0.0F};
-    std::array<std::int8_t, 256> values{};
-    std::array<std::int16_t, 16> sums{};
+    alignas(32) std::array<std::int8_t, 256> values{};
+    alignas(32) std::array<std::int16_t, 16> sums{};
 };
+static_assert(alignof(QuantizedQ8KBlock) == 32U);
+static_assert(offsetof(QuantizedQ8KBlock, values) % 32U == 0U);
+static_assert(offsetof(QuantizedQ8KBlock, sums) % 32U == 0U);
 
 struct alignas(32) Q6KActivationTile {
     std::array<float, 8> scales{};
@@ -365,10 +369,10 @@ void q6k_rows_q8k(
                 const __m256i q3 = _mm256_or_si256(
                     _mm256_and_si256(_mm256_srli_epi16(ql2, 4), low_nibble), qh3);
 
-                const __m256i x0 = _mm256_loadu_si256(q8_half);
-                const __m256i x1 = _mm256_loadu_si256(q8_half + 1);
-                const __m256i x2 = _mm256_loadu_si256(q8_half + 2);
-                const __m256i x3 = _mm256_loadu_si256(q8_half + 3);
+                const __m256i x0 = _mm256_load_si256(q8_half);
+                const __m256i x1 = _mm256_load_si256(q8_half + 1);
+                const __m256i x2 = _mm256_load_si256(q8_half + 2);
+                const __m256i x3 = _mm256_load_si256(q8_half + 3);
 
                 __m256i dot0 = _mm256_maddubs_epi16(q0, x0);
                 __m256i dot1 = _mm256_maddubs_epi16(q1, x1);
