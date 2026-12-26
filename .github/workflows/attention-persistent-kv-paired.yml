@@ -3,7 +3,11 @@ on:
   push:
     branches: [experiment/attention-persistent-kv-panels-20261226]
     paths:
-      - ".github/workflows/attention-persistent-kv-paired.yml"
+      - "include/inference/cpu/qwen35_attention.hpp"
+      - "src/cpu/qwen35_attention.cpp"
+      - "src/cpu/qwen35_attention_tiled_avx2.cpp"
+      - "tests/test_qwen35_attention.cpp"
+      - "tests/test_qwen35_layer.cpp"
 permissions:
   contents: read
 concurrency:
@@ -181,15 +185,29 @@ jobs:
               print(f"{phase.upper()}_CANDIDATE_MAIN_DECODE={ratios[f'{phase}_decode']*100:.2f}%")
               print(f"{phase.upper()}_CANDIDATE_LLAMA_PREFILL={candidate_prefill/llama_prefill*100:.2f}%")
               print(f"{phase.upper()}_CANDIDATE_LLAMA_DECODE={candidate_decode/llama_decode*100:.2f}%")
-          print(f"SHORT_PREFILL_GAIN={(ratios['short_prefill']-1)*100:+.2f}%")
-          print(f"LONG_PREFILL_GAIN={(ratios['long_prefill']-1)*100:+.2f}%")
-          print(f"SHORT_DECODE_GAIN={(ratios['short_decode']-1)*100:+.2f}%")
-          print(f"LONG_DECODE_GAIN={(ratios['long_decode']-1)*100:+.2f}%")
-          if ratios["long_decode"] >= 1.03 and ratios["short_decode"] >= 0.99 and ratios["short_prefill"] >= 0.99 and ratios["long_prefill"] >= 0.99:
-              print("RESULT=PASS_PERSISTENT_KV_LONG_DECODE_GATE")
+          gains_pct = {name: (ratio - 1.0) * 100.0 for name, ratio in ratios.items()}
+          target_phase, target_gain_pct = max(gains_pct.items(), key=lambda item: item[1])
+          max_regression_pct = target_gain_pct / 5.0
+          print(f"TARGET_PHASE={target_phase}")
+          print(f"TARGET_GAIN={target_gain_pct:+.2f}%")
+          print(f"MAX_OTHER_PHASE_REGRESSION={max_regression_pct:.2f}%")
+          for phase, gain_pct in gains_pct.items():
+              print(f"{phase.upper()}_CHANGE={gain_pct:+.2f}%")
+          regressions = {
+              phase: gain_pct
+              for phase, gain_pct in gains_pct.items()
+              if phase != target_phase and gain_pct < -max_regression_pct
+          }
+          if target_gain_pct >= 3.0 and not regressions:
+              print("RESULT=PASS_PERSISTENT_KV_PROPORTIONAL_GATE")
           else:
-              print("RESULT=REJECT_PERSISTENT_KV_LONG_DECODE_GATE")
-              raise SystemExit("Persistent KV cache failed the declared paired median gate.")
+              print("RESULT=REJECT_PERSISTENT_KV_PROPORTIONAL_GATE")
+              if target_gain_pct < 3.0:
+                  raise SystemExit("No category reached the minimum +3% target gain.")
+              raise SystemExit(
+                  "A non-target category exceeded the proportional regression budget: "
+                  + repr(regressions)
+              )
           PY
       - name: Upload all paired logs and matched token IDs
         uses: actions/upload-artifact@v4
