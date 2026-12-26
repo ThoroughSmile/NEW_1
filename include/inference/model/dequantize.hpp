@@ -140,6 +140,15 @@ void ggml_q6_k_matmul_f32_avx2(
     std::size_t batch_size,
     std::span<float> output);
 
+void ggml_q6_k_matmul_swiglu_tiled_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::size_t batch_size,
+    std::span<float> output);
+
 void ggml_q6_k_matmul_tiled_avx2(
     std::span<const std::byte> encoded,
     std::size_t rows,
