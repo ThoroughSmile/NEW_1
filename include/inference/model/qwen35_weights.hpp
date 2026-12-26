@@ -103,6 +103,10 @@ private:
     // Joined Q4_K row sets for pairs that consume the same activation batch.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_interleaved8_pair_cache_;
+    // Pre-decoded scale/min sidecars for the Q4_K 4x8 AVX2 panel kernel.
+    std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
+        q4k_panel_pair_meta_cache_;
+    std::uint64_t q4k_panel_pair_meta_cached_bytes_{0};
     // Joined raw Q4_K payloads for the 256-token tiled FFN path.
     std::map<std::pair<std::string, std::string>, std::vector<std::byte>>
         q4k_tiled_pair_cache_;
