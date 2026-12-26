@@ -122,6 +122,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
           LLAMA_ARGS=()
           if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
             LLAMA_ARGS+=(--reuse-existing)
