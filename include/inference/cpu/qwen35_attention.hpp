@@ -11,8 +11,25 @@
 
 namespace inference {
 
+// Persistent transposed K panels used by single-token grouped attention.
+// Panels are stored block-major, then KV-head, with 64 token slots per block.
+struct Qwen35AttentionKeyPanelCache {
+    std::vector<float> packed_keys;
+    std::size_t max_context{0};
+    std::size_t end_position{0};
+    std::size_t blocks{0};
+    bool valid{false};
+
+    void invalidate() noexcept {
+        max_context = 0;
+        end_position = 0;
+        blocks = 0;
+        valid = false;
+    }
+};
+
 // Per-sequence cache for one Qwen3.5 full-attention layer.
-// Cache layout is [position, KV head, head dimension].
+// KV layout is [position, KV head, head dimension].
 struct Qwen35FullAttentionLayerState {
     std::size_t max_context{0};
     std::size_t position{0};
@@ -20,6 +37,7 @@ struct Qwen35FullAttentionLayerState {
     std::size_t head_dimension{0};
     std::vector<float> keys;
     std::vector<float> values;
+    Qwen35AttentionKeyPanelCache packed_key_cache;
 
     std::vector<float> normalized;
     std::vector<float> qkv;
@@ -76,6 +94,14 @@ bool qwen35_attention_prefill_grouped_avx2(
     std::span<const float> queries, std::span<const float> keys,
     std::span<const float> values, std::size_t max_context,
     std::size_t initial_position, std::size_t batch_size,
+    std::span<float> output);
+
+// Single-token grouped attention that retains transposed K panels between
+// decode steps and reads V directly from the existing token-major KV cache.
+bool qwen35_attention_decode_grouped_cached_avx2(
+    std::span<const float> queries, std::span<const float> keys,
+    std::span<const float> values, std::size_t max_context,
+    std::size_t position, Qwen35AttentionKeyPanelCache& cache,
     std::span<float> output);
 
 void qwen35_attention_weighted_accumulate4_f32(
