@@ -106,3 +106,15 @@ Commit 9ad4c8c on `experiment/gdn-4row-tile-decode-20261226` keeps the four-row 
 The grouped 64-task candidate in commit 9ad4c8c passed the paired Windows build, verified-model check, matched prompt-ID check, and llama.cpp reference. Paired workflow [51908550054](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550054) measured main at 36.900 t/s short decode and the candidate at 36.757 t/s: **−0.39%**. Prefill was 107.10 vs. 107.47 t/s. This is effectively neutral, not a useful promotion. The independent full-model workflow [51908550013](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550013) has passed the build, all five correctness suites, and model verification; its matched full-model comparison is still running.
 
 Decision so far: do not merge the GDN scheduler candidate. Keep the main head-level schedule unless the independent full-model run demonstrates a clear material benefit in another phase.
+
+## GDN grouped eight-tile scheduler: final rejection
+
+The independent full-model run [51908550013](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550013) passed the Windows Release build, all five targeted correctness suites, model hash verification, and the four-phase matched benchmark. It measured **67.38%** geometric-mean performance against llama.cpp: short prefill 63.45%, short decode 83.14% (28.291 vs. 34.028 t/s), long prefill 61.36%, and long decode 63.70% (20.497 vs. 32.177 t/s).
+
+Paired workflow [51908550054](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550054) measured the grouped candidate at 36.757 t/s short decode vs. 36.900 t/s on main: **−0.39%**. Prefill was 107.47 vs. 107.10 t/s. Decision: reject the grouped scheduler; leave the original head-level schedule in main.
+
+Both four-row scheduler variants are now closed: 512 single-tile tasks regressed short decode by 2.86%; eight tiles per task was neutral/slightly negative at −0.39%.
+
+## Next target: Q6_K output-head compute
+
+Return to the decode projection hotspot: Q6_K `token_embd.weight` uses the cached R4 layout and accounts for the largest measured single projection. The four-row kernel's dynamic and named multi-accumulator variants did not provide a material win. The next experiment will target the output-head R4 kernel's row-block reuse and Q8 activation reuse, with main as a paired control. Keep all changes isolated until the paired short-decode result is materially positive.
