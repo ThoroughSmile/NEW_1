@@ -649,6 +649,51 @@ void test_q6k_direct_matvec_matches_decoder() {
 }
 
 
+
+void test_q6k_output_head_single_token_matches_dequantized_reference() {
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t rows = 8U;
+    auto model = make_q6k_r4_model();
+    model.file.tensors.front().name = "token_embd.weight";
+    inference::Qwen35WeightStore weights(model);
+
+    std::vector<float> input(columns);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        input[feature] =
+            static_cast<float>(static_cast<int>((feature * 29U + 17U) % 127U) - 63) / 71.0F;
+    }
+
+    std::vector<float> output(rows);
+    weights.linear("token_embd.weight", input, 1U, output);
+    const auto payload = model.tensor_payload(model.file.tensors.front());
+    std::vector<float> decoded(256U);
+    for (std::size_t row = 0; row < rows; ++row) {
+        float expected = 0.0F;
+        float absolute_dot_bound = 0.0F;
+        for (std::size_t block = 0; block < columns / 256U; ++block) {
+            const auto block_payload = payload.subspan(
+                row * (columns / 256U) * 210U + block * 210U, 210U);
+            inference::dequantize_ggml_to_f32(14U, block_payload, decoded);
+            for (std::size_t feature = 0; feature < 256U; ++feature) {
+                const float product = decoded[feature] * input[block * 256U + feature];
+                expected += product;
+                absolute_dot_bound += std::abs(product);
+            }
+        }
+        const float allowed_error = 0.015F * absolute_dot_bound + 0.01F;
+        require(
+            std::abs(output[row] - expected) <= allowed_error,
+            "Q6_K output-head batch-one backend matches the dequantized reference");
+    }
+
+    std::vector<float> repeated(rows);
+    weights.linear("token_embd.weight", input, 1U, repeated);
+    require(repeated == output,
+            "Q6_K output-head batch-one projection is repeatable");
+    require(weights.decoded_bytes() == 0U,
+            "Q6_K output-head projection keeps the model tensor quantized");
+}
+
 void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     constexpr std::size_t columns = 512U;
     constexpr std::size_t rows = 8U;
@@ -1846,6 +1891,7 @@ int main() {
         test_q5k_parallel_q8_activation_integer_dot_matches_reference();
         test_q5k_direct_matvec_matches_decoder_and_stays_quantized();
         test_q6k_direct_matvec_matches_decoder();
+        test_q6k_output_head_single_token_matches_dequantized_reference();
         test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache();
         test_q6k_batched_q8_activation_projection_matches_reference();
         test_q6k_q8_activation_matvec_matches_decoder_for_multi_block_rows();

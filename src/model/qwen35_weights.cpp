@@ -583,6 +583,23 @@ void Qwen35WeightStore::linear(
 #endif
 
 #if INFERENCE_HAS_GGML_CPU_MATMUL
+        // Isolated single-token output-head experiment: the large Q6_K vocabulary
+        // projection is a major decode cost. Keep every layer projection and all
+        // prompt batches on the existing NEW_1 kernels; only substitute ggml's
+        // quantized Q6_K matvec for the tied output head when it succeeds.
+        if (batch_size == 1U && descriptor->ggml_type == 14U
+            && weight_name == "token_embd.weight"
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            static std::atomic_flag reported_q6_output_head = ATOMIC_FLAG_INIT;
+            if (!reported_q6_output_head.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q6K_OUTPUT_HEAD=active\\n", stderr);
+            }
+            return;
+        }
+
         // For batched prompt projections, use the mature ggml CPU GEMM path.
         // Keep NEW_1's measured AVX2 matvec kernels for single-token decode.
         if (batch_size >= 8U && batch_size < 64U && descriptor->ggml_type == 12U
