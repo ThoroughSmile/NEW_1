@@ -1,7 +1,10 @@
 #pragma once
 
+#include "inference/cpu/q8k_matvec.hpp"
+
 #include <cstddef>
 #include <span>
+#include <vector>
 
 namespace inference {
 
@@ -21,5 +24,17 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
     std::size_t columns,
     std::span<const float> input,
     std::span<float> output);
+
+std::vector<Q8KMatvecActivationBlock> ggml_q6_k_prepare_q8k_activations_avx2(
+    std::span<const float> input);
+
+void ggml_q6_k_matvec_interleaved4_run_groups_avx2(
+    std::span<const std::byte> repacked,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const Q8KMatvecActivationBlock> activations,
+    std::span<float> output,
+    std::size_t group_begin,
+    std::size_t group_end);
 
 } // namespace inference
