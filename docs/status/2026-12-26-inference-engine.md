@@ -1,7 +1,7 @@
 # Inference engine status report — 26 December 2026
 
 **Repository:** ThoroughSmile/NEW_1  
-**Current main HEAD:** 6d7fbc8a649f8183c087050f272c6f6e643cfbfc  
+**Current main HEAD before this profile refinement:** 745ec2d69c584cbd13bdad589416fb39610ff806  
 **Protected baseline:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
 **Latest accepted runtime addition:** persistent KV-panel decode cache, promoted with commit 6d7fbc8a649f8183c087050f272c6f6e643cfbfc  
 **Status:** KV caching is accepted and frozen after a +22.60% paired long-decode gain. Further KV variants are paused. The next focus is prefill, beginning with a current-main profile refresh; no new runtime hypothesis will be implemented until that profile identifies a distinct bottleneck.
@@ -696,3 +696,44 @@ Four-phase geometric mean: **73.48%**. This is the new post-promotion full-run c
 The current ratios show the largest remaining gaps in prefill (33.5 and 38.6 percentage points). The previous four-phase operator profile [51998647996](https://github.com/ThoroughSmile/NEW_1/actions/runs/51998647996) measured projection work at 63.0% of short prefill and 60.9% of long prefill; Q4_K and Q6_K projections together accounted for 53.7% and 51.6% of the full prefill phases. Those are the best measured opportunity areas, but several nearby ideas have already been closed: Q4_K AVX2 panel unpack was accepted; Q6_K bias-sum SIMD, parallel SwiGLU, Q4_K 8×8/CPU_REPACK pairing, and prior Q6_K output-head variants were rejected. Do not rename or parameter-tune those approaches.
 
 A single profile-only refresh is being triggered on this exact main runtime. It will collect the four-phase top-tensor and layer breakdown with the existing profile configuration. No runtime source, compiler flags, or benchmark repetitions are being changed. After the profile, select one structurally distinct prefill bottleneck only if its measured share supports at least +3% end-to-end potential under the combined regression gate.
+
+## Post-KV current-main prefill profile — raw results recovered; substage refinement
+
+Profile run [52011717181](https://github.com/ThoroughSmile/NEW_1/actions/runs/52011717181) built the unchanged runtime and completed both short and long model/profile executions on the exact Qwen3.5 0.8B Q4_K_M SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`. Its final validation step failed because it required all 24 layer timers in the single warmup decode round; that first warmup round contained 23. The five measured prefill rounds and 160 measured decode rounds per prompt were complete. The workflow uploaded no artifact, so the measurements below were reconstructed from the retained job log, excluding the incomplete warmup records. No runtime test or performance claim depends on the failed warmup assertion.
+
+### Whole-phase and projection breakdown
+
+| Measurement | Short (140 tokens) | Long (1,036 tokens) |
+|---|---:|---:|
+| Prefill phase time | 1,050.219 ms | 7,442.697 ms |
+| Projection total | 635.335 ms (60.5%) | 4,433.562 ms (59.6%) |
+| Q4_K | 351.660 ms (33.5%) | 2,455.590 ms (33.0%) |
+| Q6_K | 186.300 ms (17.7%) | 1,231.670 ms (16.5%) |
+| Q5_K | 45.000 ms (4.3%) | 376.150 ms (5.1%) |
+| Q8_0 | 44.171 ms (4.2%) | 339.180 ms (4.6%) |
+| F32 | 8.210 ms (0.8%) | 30.970 ms (0.4%) |
+
+Long-prefill FFN subphases across 24 blocks and five measured rounds: gate/up projections 1,270.393 ms, SwiGLU 406.022 ms, down projections 827.864 ms, normalization 79.803 ms, residual 6.906 ms. These are contained in the operator/layer totals and are not additive to them.
+
+### Recurrent and full-attention layer breakdown
+
+Five-measurement means summed across all layers:
+
+| Long-prefill recurrent stage | Time | Share of full prefill |
+|---|---:|---:|
+| Recurrent projection | 1,430.489 ms | 19.2% |
+| Causal convolution plus Q/K normalization and beta/decay preparation | 686.402 ms | 9.2% |
+| Gated DeltaNet recurrence | 620.313 ms | 8.3% |
+| Post-GDN normalization/gating | 194.542 ms | 2.6% |
+| Recurrent output projection | 496.120 ms | 6.7% |
+| Recurrent FFN | 1,985.684 ms | 26.7% |
+
+Full-attention layers account for another 1,924.049 ms (25.8%) in total, including 230.171 ms of attention calculation, 405.308 ms of input projection, 414.853 ms of output projection, and 644.194 ms of FFN.
+
+### Experiment decision
+
+Do not select Q5_K as the next isolated target yet. It is only 5.1% of long prefill; to gain the required 3% end-to-end from that phase alone, its elapsed time would need to fall by at least about 59%. The previous broad upstream ggml CPU integration did support Q5_K but produced only a 63.16% four-phase geometric-mean snapshot on an older runtime ([run 51699671912](https://github.com/ThoroughSmile/NEW_1/actions/runs/51699671912)); that does not establish a targeted Q5_K benefit and is not a reason to repeat the broad integration.
+
+The next profile refinement splits the recurrent `conv_ms` aggregate into the actual causal-convolution kernel and the subsequent per-token Q/K normalization plus beta/decay preparation. Together those stages currently account for 686.402 ms (9.2%) of long prefill. A materially different optimization may exist inside either stage, but no implementation is authorized until the split identifies enough measured headroom to justify the ≥3% full-phase target.
+
+The profile workflow's warmup validation was corrected to enforce 24 layer records only on measured decode rounds. This refinement changes compile-time profile instrumentation only; default runtime behavior and arithmetic are unchanged.

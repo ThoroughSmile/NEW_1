@@ -195,15 +195,18 @@ jobs:
                       f"{label}: expected {expected_decode_rounds} decode layer rounds "
                       f"(warmup plus five 32-step runs), got {len(decode_layer_rounds)}"
                   )
-              for index, group in enumerate(decode_layer_rounds):
+              # Skip the one warmup decode round. The warmup can omit an
+              # initial layer timer during first-use setup; only measured
+              # rounds must contain the complete 24-layer trace.
+              for index, group in enumerate(decode_layer_rounds[steps:], start=steps):
                   if len(group) != 24:
                       raise SystemExit(
-                          f"{label}: decode round {index} has {len(group)} layers, expected 24"
+                          f"{label}: measured decode round {index} has {len(group)} layers, expected 24"
                       )
                   types = {row.get("type") for row in group}
                   if types != {"recurrent", "full_attention"}:
                       raise SystemExit(
-                          f"{label}: decode round {index} has unexpected layer types {types}"
+                          f"{label}: measured decode round {index} has unexpected layer types {types}"
                       )
               print(
                   f"{label}_LAYER_PROFILE_ROUNDS={len(layer_rounds)} "

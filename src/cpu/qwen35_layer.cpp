@@ -421,6 +421,8 @@ void qwen35_recurrent_block_prefill_f32(
     double profile_norm_ms = 0.0;
     double profile_projection_ms = 0.0;
     double profile_conv_ms = 0.0;
+    double profile_conv_kernel_ms = 0.0;
+    double profile_qk_prepare_ms = 0.0;
     double profile_gdn_ms = 0.0;
     double profile_post_gdn_ms = 0.0;
     double profile_output_projection_ms = 0.0;
@@ -512,8 +514,16 @@ void qwen35_recurrent_block_prefill_f32(
 
     // Causal convolution is independent across channels. Process the full
     // prompt in channel-parallel AVX2 tiles, then consume Q/K/V in token order.
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    const auto profile_conv_kernel_started = ProfileClock::now();
+#endif
     qwen35_ssm_conv_prefill_silu_f32(
         qkv_all, convolution, batch_size, state.convolution, qkv_all);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+    profile_conv_kernel_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_conv_kernel_started).count();
+    const auto profile_qk_prepare_started = ProfileClock::now();
+#endif
 
     auto& pool = CpuThreadPool::instance();
     pool.parallel_for(heads * batch_size, 64U,
@@ -545,8 +555,9 @@ void qwen35_recurrent_block_prefill_f32(
             }
         });
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
-    profile_conv_ms = std::chrono::duration<double, std::milli>(
-        ProfileClock::now() - profile_phase_started).count();
+    profile_qk_prepare_ms = std::chrono::duration<double, std::milli>(
+        ProfileClock::now() - profile_qk_prepare_started).count();
+    profile_conv_ms = profile_conv_kernel_ms + profile_qk_prepare_ms;
     profile_phase_started = ProfileClock::now();
 #endif
 
@@ -606,9 +617,10 @@ void qwen35_recurrent_block_prefill_f32(
     const double profile_ffn_ms = std::chrono::duration<double, std::milli>(
         ProfileClock::now() - profile_phase_started).count();
     std::fprintf(stderr,
-        "QWEN_LAYER_PROFILE type=recurrent layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f conv_ms=%.3f gdn_ms=%.3f post_gdn_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\n",
+        "QWEN_LAYER_PROFILE type=recurrent layer=%zu batch=%zu norm_ms=%.3f projection_ms=%.3f conv_ms=%.3f conv_kernel_ms=%.3f qk_prepare_ms=%.3f gdn_ms=%.3f post_gdn_ms=%.3f output_projection_ms=%.3f ffn_ms=%.3f total_ms=%.3f\n",
         layer_index, batch_size, profile_norm_ms, profile_projection_ms,
-        profile_conv_ms, profile_gdn_ms, profile_post_gdn_ms,
+        profile_conv_ms, profile_conv_kernel_ms, profile_qk_prepare_ms,
+        profile_gdn_ms, profile_post_gdn_ms,
         profile_output_projection_ms, profile_ffn_ms,
         std::chrono::duration<double, std::milli>(ProfileClock::now()-profile_total_started).count());
 #endif
