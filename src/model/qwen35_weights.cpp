@@ -593,19 +593,11 @@ void Qwen35WeightStore::linear(
             return;
         }
 
-        // Long-prompt Q6_K projections use ggml's AVX2 Q6_K x Q8_K path.
-        // Keep NEW_1's cached Q6_K R4 AVX2 matvec for batch_size == 1.
-        if (batch_size >= 64U && descriptor->ggml_type == 14U
-            && ggml_cpu_matmul(
-                payload, descriptor->ggml_type,
-                input_features, output_features,
-                input, batch_size, output, 4)) {
-            static std::atomic_flag reported_q6_prefill = ATOMIC_FLAG_INIT;
-            if (!reported_q6_prefill.test_and_set(std::memory_order_relaxed)) {
-                std::fputs("NEW1_GGML_Q6K_PREFILL=active\\n", stderr);
-            }
-            return;
-        }
+        // Long Q6_K prefill is dispatched to NEW_1's native AVX2 tiled
+        // kernel below. Do not route it through ggml_cpu_matmul here: that
+        // bypasses the feature-major Q8_K packer and its parallel tile work.
+        // Keep upstream ggml as the fallback when the native AVX2 path is not
+        // available, and retain the cached R4 kernel for single-token decode.
 
         if (batch_size >= 64U && descriptor->ggml_type == 13U
             && ggml_cpu_matmul(
