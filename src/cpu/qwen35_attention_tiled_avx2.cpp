@@ -2,6 +2,7 @@
 // commit 940cb16c11ac15ccf7eda855ae82a24d7cdacf67 (MIT License).
 // License text: THIRD_PARTY_LICENSES/qwen35-cpu-MIT.txt.
 #include "inference/cpu/cpu_thread_pool.hpp"
+#include "inference/cpu/qwen35_attention.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>
@@ -76,6 +77,23 @@ inline void pack_kv(std::span<const float> k,std::span<const float> v,std::size_
  for(std::size_t t=0;t<count;++t)
   std::copy_n(v.data()+(base+t)*stride+kvh*D,D,vp+t*D);
 }
+inline void pack_key_panel(std::span<const float> k,std::size_t base,
+ std::size_t count,std::size_t kvh,float* kp) noexcept {
+ constexpr std::size_t stride=KVH*D;
+ std::fill_n(kp,D*B,0.0F);
+ for(std::size_t t=0;t<count;t+=8) {
+  const auto valid=std::min<std::size_t>(8,count-t);
+  if(valid==8) {
+   const float* row=k.data()+(base+t)*stride+kvh*D;
+   for(std::size_t d=0;d<D;d+=8) transpose8(row+d,stride,kp+d*B+t,B);
+  } else {
+   for(std::size_t j=0;j<valid;++j) {
+    const float* row=k.data()+(base+t+j)*stride+kvh*D;
+    for(std::size_t d=0;d<D;++d) kp[d*B+t+j]=row[d];
+   }
+  }
+ }
+}
 inline void dot4(const float* q,const float* kp,float scores[4][64]) noexcept {
  __m256 a[4][8]; for(auto& row:a) for(auto& x:row) x=_mm256_setzero_ps();
  for(std::size_t d=0;d<D;++d) {
@@ -98,7 +116,7 @@ inline void dot4(const float* q,const float* kp,float scores[4][64]) noexcept {
 inline void update_online_four(
  const float scores[GROUP][B],std::size_t valid,
  float maxima[GROUP],float sums[GROUP],
- float* outputs[GROUP],const float* vp,
+ float* outputs[GROUP],const float* vp,std::size_t value_stride,
  float probabilities[GROUP][B]) noexcept {
  float old_scales[GROUP];
  for(std::size_t h=0;h<GROUP;++h) {
@@ -125,7 +143,7 @@ inline void update_online_four(
        _mm256_loadu_ps(outputs[h]+d),_mm256_set1_ps(old_scales[h]));
   }
   for(std::size_t p=0;p<valid;++p) {
-   const __m256 value=_mm256_loadu_ps(vp+p*D+d);
+   const __m256 value=_mm256_loadu_ps(vp+p*value_stride+d);
    for(std::size_t h=0;h<GROUP;++h) {
     accum[h]=_mm256_fmadd_ps(
         _mm256_set1_ps(probabilities[h][p]),value,accum[h]);
@@ -186,7 +204,7 @@ bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
      dot4(query,kp,scores);
      float* outputs[GROUP];
      for(std::size_t h=0;h<GROUP;++h) outputs[h]=accum[local][h];
-     update_online_four(scores,valid,maxima[local],sums[local],outputs,vp,probs);
+     update_online_four(scores,valid,maxima[local],sums[local],outputs,vp,D,probs);
     }
    }
    for(std::size_t local=0;local<token_count;++local) {
@@ -201,6 +219,94 @@ bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
   }
  };
  CpuThreadPool::instance().parallel_for(tasks,1,run);
+ return true;
+}
+
+bool qwen35_attention_decode_grouped_cached_tiled_avx2_unchecked(
+ std::span<const float> q,std::span<const float> k,std::span<const float> v,
+ std::size_t max_context,std::size_t position,
+ Qwen35AttentionKeyPanelCache& cache,std::span<float> out) {
+ constexpr std::size_t stride=KVH*D;
+ if(max_context==0 || position>=max_context
+    || max_context>std::numeric_limits<std::size_t>::max()/stride
+    || q.size()!=QH*D || k.size()!=max_context*stride
+    || v.size()!=max_context*stride || out.size()!=QH*D) return false;
+
+ const std::size_t end_position=position+1U;
+ const std::size_t blocks=(end_position+B-1U)/B;
+ constexpr std::size_t packed_per_head=D*B;
+ const std::size_t packed_size=blocks*KVH*packed_per_head;
+ const bool can_append=cache.valid
+    && cache.max_context==max_context
+    && cache.end_position==position
+    && cache.blocks==(position+B-1U)/B
+    && cache.packed_keys.size()==cache.blocks*KVH*packed_per_head;
+
+ if(can_append) {
+  if(blocks>cache.blocks) {
+   cache.packed_keys.resize(packed_size,0.0F);
+  }
+  const std::size_t block=position/B;
+  const std::size_t local=position%B;
+  for(std::size_t kvh=0;kvh<KVH;++kvh) {
+   const float* source=k.data()+position*stride+kvh*D;
+   float* destination=cache.packed_keys.data()
+       +(block*KVH+kvh)*packed_per_head;
+   for(std::size_t d=0;d<D;++d)
+    destination[d*B+local]=source[d];
+  }
+ } else {
+  cache.packed_keys.resize(packed_size);
+  std::fill(cache.packed_keys.begin(),cache.packed_keys.end(),0.0F);
+  for(std::size_t block=0;block<blocks;++block) {
+   const std::size_t base=block*B;
+   const std::size_t count=std::min(B,end_position-base);
+   for(std::size_t kvh=0;kvh<KVH;++kvh) {
+    float* destination=cache.packed_keys.data()
+        +(block*KVH+kvh)*packed_per_head;
+    pack_key_panel(k,base,count,kvh,destination);
+   }
+  }
+ }
+ cache.max_context=max_context;
+ cache.end_position=end_position;
+ cache.blocks=blocks;
+ cache.valid=true;
+
+ // Decode one token while reusing the persisted transposed K panels. V is
+ // already contiguous within each token/head in the sequence KV cache, so
+ // load it directly with a KVH*D token stride instead of copying the prefix.
+ CpuThreadPool::instance().parallel_for(KVH,1,[&](std::size_t first,std::size_t last) {
+  alignas(32) float scores[GROUP][B],probabilities[GROUP][B];
+  float accum[GROUP][D],maxima[GROUP],sums[GROUP];
+  for(std::size_t kvh=first;kvh<last;++kvh) {
+   for(std::size_t h=0;h<GROUP;++h) {
+    maxima[h]=-std::numeric_limits<float>::infinity();
+    sums[h]=0.0F;
+    std::fill_n(accum[h],D,0.0F);
+   }
+   const float* query=q.data()+kvh*GROUP*D;
+   for(std::size_t block=0;block<blocks;++block) {
+    const std::size_t base=block*B;
+    const std::size_t valid=std::min(B,end_position-base);
+    const float* kp=cache.packed_keys.data()
+        +(block*KVH+kvh)*packed_per_head;
+    const float* vp=v.data()+base*stride+kvh*D;
+    dot4(query,kp,scores);
+    float* outputs[GROUP];
+    for(std::size_t h=0;h<GROUP;++h) outputs[h]=accum[h];
+    update_online_four(scores,valid,maxima,sums,outputs,vp,stride,probabilities);
+   }
+   for(std::size_t h=0;h<GROUP;++h) {
+    float* destination=out.data()+(kvh*GROUP+h)*D;
+    const __m256 inverse=_mm256_set1_ps(1.0F/sums[h]);
+    for(std::size_t d=0;d<D;d+=8) {
+     _mm256_storeu_ps(destination+d,
+       _mm256_mul_ps(_mm256_loadu_ps(accum[h]+d),inverse));
+    }
+   }
+  }
+ });
  return true;
 }
 } // namespace inference
