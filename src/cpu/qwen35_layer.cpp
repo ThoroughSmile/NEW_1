@@ -4,6 +4,7 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <chrono>
@@ -51,6 +52,40 @@ void add_residual(
     }
     for (std::size_t i = 0; i < output.size(); ++i) {
         output[i] = residual[i] + branch[i];
+    }
+}
+
+void swiglu_f32_parallel(
+    std::span<const float> gate,
+    std::span<const float> up,
+    std::span<float> output) {
+    if (gate.size() != up.size() || gate.size() != output.size()) {
+        throw std::invalid_argument("Parallel SwiGLU input/output dimensions differ.");
+    }
+
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t workers = pool.concurrency();
+    if (workers < 2U || gate.size() < 32768U) {
+        swiglu_f32(gate, up, output);
+        return;
+    }
+
+    // Keep chunk starts aligned to eight floats so every worker executes the
+    // same AVX2 vector sequence as the original contiguous call.
+    const std::size_t desired_chunks = workers * 4U;
+    std::size_t grain = (gate.size() + desired_chunks - 1U) / desired_chunks;
+    grain = std::max<std::size_t>(8U, (grain + 7U) & ~std::size_t{7U});
+    pool.parallel_for(gate.size(), grain, [&](std::size_t begin, std::size_t end) {
+        const std::size_t count = end - begin;
+        swiglu_f32(
+            gate.subspan(begin, count),
+            up.subspan(begin, count),
+            output.subspan(begin, count));
+    });
+
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (!reported.test_and_set(std::memory_order_relaxed)) {
+        std::fputs("NEW1_SWIGLU_PARALLEL=active\n", stderr);
     }
 }
 
@@ -133,7 +168,7 @@ void run_feed_forward_batch(
     ffn_phase_started = FfnProfileClock::now();
 #endif
     // Reuse the gate half as the SwiGLU output after its source values are consumed.
-    swiglu_f32(gate, up, gate);
+    swiglu_f32_parallel(gate, up, gate);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
     ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_phase_started).count();

@@ -48,9 +48,9 @@ jobs:
       - name: Build and run Qwen3.5 recurrent, attention and quantized-kernel tests
         shell: pwsh
         run: |
-          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests inference_qwen35_attention_tests inference_qwen35_weights_tests inference_qwen35_layer_tests inference_cpu_operator_tests
+          cmake --build build --config Release --parallel 4 --target inference_qwen35_recurrent_tests inference_qwen35_attention_tests inference_qwen35_weights_tests inference_qwen35_layer_tests inference_cpu_operator_tests inference_dequantize_tests
           if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU test build failed." }
-          ctest --test-dir build -C Release --output-on-failure -R "^(inference_qwen35_(recurrent|attention|weights|layer)_tests|inference_cpu_operator_tests)$"
+          ctest --test-dir build -C Release --output-on-failure -R "^(inference_qwen35_(recurrent|attention|weights|layer)_tests|inference_cpu_operator_tests|inference_dequantize_tests)$"
           if ($LASTEXITCODE -ne 0) { throw "Qwen3.5 CPU correctness tests failed." }
       - name: Download and verify the matched Qwen3.5 model
         shell: bash
@@ -86,6 +86,12 @@ jobs:
             repetitions="${pair##*:}"
             echo "===== ${label} prompt (${repetitions} repeated prompt segments) ====="
             ./build/Release/inference_generate.exe "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_custom.log"
+            for marker in "NEW1_SWIGLU_PARALLEL=active" "NEW1_Q6K_PARALLEL_PACK=active"; do
+              if ! grep -Fq "$marker" "${label}_custom.log"; then
+                echo "${label}: required parallel activation marker missing: $marker" >&2
+                exit 1
+              fi
+            done
             python - "$label" <<'PY'
           import pathlib, re, sys
           label = sys.argv[1]

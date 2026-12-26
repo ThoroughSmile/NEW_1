@@ -146,6 +146,61 @@ void test_q6_k_superblock() {
     }
 }
 
+void test_q6_k_parallel_tile_packing_is_deterministic() {
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t batch_size = 64U;
+    constexpr std::size_t blocks_per_row = columns / 256U;
+    constexpr std::size_t q6_block_bytes = 210U;
+    constexpr std::size_t row_bytes = blocks_per_row * q6_block_bytes;
+
+    std::vector<std::byte> encoded(rows * row_bytes);
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const std::size_t offset = row * row_bytes + block * q6_block_bytes;
+            for (std::size_t i = 0; i < 128U; ++i) {
+                encoded[offset + i] =
+                    static_cast<std::byte>((i * 19U + row * 7U + block * 31U) & 0xffU);
+            }
+            for (std::size_t i = 0; i < 64U; ++i) {
+                encoded[offset + 128U + i] =
+                    static_cast<std::byte>((i * 13U + row * 11U + block * 17U) & 0xffU);
+            }
+            for (std::size_t i = 0; i < 16U; ++i) {
+                const auto scale = static_cast<std::int8_t>(
+                    static_cast<int>((i + row + block) % 7U) - 3);
+                encoded[offset + 192U + i] =
+                    static_cast<std::byte>(static_cast<std::uint8_t>(scale));
+            }
+            put_u16(encoded, offset + 208U, 0x3c00U);
+        }
+    }
+
+    std::vector<float> input(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            input[feature * batch_size + token] =
+                std::sin(static_cast<float>(feature * 3U + token * 11U) * 0.007F)
+                + std::cos(static_cast<float>(feature * 5U + token * 7U) * 0.009F);
+        }
+    }
+
+    std::vector<float> first(rows * batch_size);
+    std::vector<float> second(rows * batch_size);
+    inference::ggml_q6_k_matmul_f32_avx2(
+        encoded, rows, columns, input, batch_size, first);
+    inference::ggml_q6_k_matmul_f32_avx2(
+        encoded, rows, columns, input, batch_size, second);
+
+    bool nonzero = false;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        require(std::isfinite(first[i]), "parallel Q6_K output must be finite");
+        require(first[i] == second[i], "parallel Q6_K tile packing must be deterministic");
+        nonzero = nonzero || first[i] != 0.0F;
+    }
+    require(nonzero, "parallel Q6_K test must exercise non-zero products");
+}
+
 void test_rejects_invalid_shapes_and_payload_sizes() {
     require(inference::ggml_storage_size_bytes(12, 256) == 144, "Q4_K storage size");
     require(inference::ggml_storage_size_bytes(13, 256) == 176, "Q5_K storage size");
@@ -183,6 +238,7 @@ int main() {
         test_q4_and_q5_32_element_blocks();
         test_q4_k_and_q5_k_superblocks();
         test_q6_k_superblock();
+        test_q6_k_parallel_tile_packing_is_deterministic();
         test_rejects_invalid_shapes_and_payload_sizes();
         std::cout << "All GGML dequantization tests passed.\n";
         return 0;

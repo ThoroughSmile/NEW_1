@@ -5,6 +5,8 @@
 #include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -171,20 +173,28 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
         throw std::invalid_argument("Q6_K activation tile count overflows size_t.");
     }
 
-    std::vector<Q6KActivationTile> tiles(blocks_per_row * token_tiles);
-    const __m256 sign_mask = _mm256_set1_ps(-0.0F);
-    const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
-    const __m256i minimum_quant = _mm256_set1_epi32(-127);
-    const __m256i maximum_quant = _mm256_set1_epi32(127);
+    const std::size_t tile_count = blocks_per_row * token_tiles;
+    std::vector<Q6KActivationTile> tiles(tile_count);
+    auto& pool = CpuThreadPool::instance();
 
-    alignas(32) float maximum_lanes[8];
-    alignas(32) float signed_maximum_lanes[8];
-    alignas(32) float inverse_scale_lanes[8];
-    alignas(32) std::int32_t quantized_lanes[8];
+    // Every [256 features, 8 tokens] tile writes a disjoint output object.
+    // Keep the original quantization arithmetic intact while dispatching
+    // independent tiles over the persistent four-worker CPU pool.
+    const auto process_tiles = [&](std::size_t begin, std::size_t end) {
+        const __m256 sign_mask = _mm256_set1_ps(-0.0F);
+        const __m256 finite_limit = _mm256_set1_ps(std::numeric_limits<float>::max());
+        const __m256i minimum_quant = _mm256_set1_epi32(-127);
+        const __m256i maximum_quant = _mm256_set1_epi32(127);
 
-    for (std::size_t block = 0; block < blocks_per_row; ++block) {
-        const std::size_t feature_start = block * block_elements;
-        for (std::size_t tile_index = 0; tile_index < token_tiles; ++tile_index) {
+        alignas(32) float maximum_lanes[8];
+        alignas(32) float signed_maximum_lanes[8];
+        alignas(32) float inverse_scale_lanes[8];
+        alignas(32) std::int32_t quantized_lanes[8];
+
+        for (std::size_t task = begin; task < end; ++task) {
+            const std::size_t block = task / token_tiles;
+            const std::size_t tile_index = task % token_tiles;
+            const std::size_t feature_start = block * block_elements;
             const std::size_t token_start = tile_index * tokens_per_tile;
             const std::size_t valid_lanes =
                 std::min(tokens_per_tile, batch_size - token_start);
@@ -206,12 +216,12 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
                     : _mm256_maskload_ps(source, lane_mask);
             };
 
-            auto& tile = tiles[block * token_tiles + tile_index];
+            auto& tile = tiles[task];
             __m256 maximum_absolute = _mm256_setzero_ps();
             __m256 signed_maximum = _mm256_setzero_ps();
 
             // Find each token's absolute maximum and preserve the first
-            // signed value attaining it, matching quantize_q8k exactly.
+            // signed value attaining it, matching the original Q8_K packer.
             for (std::size_t feature = 0; feature < block_elements; ++feature) {
                 const __m256 values = load_tokens(feature);
                 const __m256 absolute_values = _mm256_andnot_ps(sign_mask, values);
@@ -258,15 +268,26 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
                 const std::size_t value_offset =
                     (feature / 4U) * 32U + (feature % 4U);
                 for (std::size_t lane = 0; lane < valid_lanes; ++lane) {
-                    // Q6_K's signed weights are dotted with unsigned Q8
-                    // activations biased by +128. The weight-side offset
-                    // correction is calculated once per weight block below.
                     tile.values[value_offset + lane * 4U] =
                         static_cast<std::uint8_t>(quantized_lanes[lane] + 128);
                 }
             }
         }
+    };
+
+    const std::size_t workers = pool.concurrency();
+    if (workers > 1U && tile_count >= workers * 2U) {
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (tile_count + workers * 4U - 1U) / (workers * 4U));
+        pool.parallel_for(tile_count, grain, process_tiles);
+        static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_Q6K_PARALLEL_PACK=active\n", stderr);
+        }
+    } else {
+        process_tiles(0U, tile_count);
     }
+
     return tiles;
 }
 
