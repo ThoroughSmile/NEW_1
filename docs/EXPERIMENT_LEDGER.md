@@ -116,3 +116,13 @@ Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 ker
 - Decision: **reject and close**. The shared Q8_K activation plus interleaved row-group queue loses to main in both categories. Do not rerun this implementation or merge it. All its runtime changes remain isolated on the experiment branch.
 - The first pair workflow revision, [51917800511](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917800511), failed on checkout due to escaped GitHub expressions. It was replaced by 51917821247; only the corrected run supplies the paired decision.
 - Future mixed-format work must replace the per-group serial Q4_K-then-Q6_K execution with a genuinely fused compute kernel or use a different measured bottleneck. Do not make further queue/grain variants of this scheduler.
+
+
+### EXP-HISTORICAL-UPSTREAM-GGML-CPU-MATMUL — already tested, not competitive
+
+- Source integration: `e6357fa47a555a3ce494bcfcd6f0698925590a52` (broad upstream ggml CPU MUL_MAT inside NEW_1's custom graph).
+- Full matched CPU run: [51699671912](https://github.com/ThoroughSmile/NEW_1/actions/runs/51699671912), artifact `17814642285` (model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`).
+- Four CPU workers, same prompt token IDs per phase, 32 decode forward steps. This is an independent custom-vs-llama comparison for that source commit, not a same-run main-vs-candidate A/B.
+- Short, 140 tokens: custom prefill 1,788.006 ms = 78.30 tok/s vs llama.cpp 166.216 tok/s (47.1%); custom decode 27.087 tok/s vs 30.246 tok/s (89.6%).
+- Long, 1,036 tokens: custom prefill 12,347.799 ms = 83.90 tok/s vs llama.cpp 170.103 tok/s (49.3%); custom decode 22.583 tok/s vs 29.533 tok/s (76.5%).
+- Decision: close this broad upstream CPU projection route as an end-to-end prefill strategy. Its approximately 47–49% prefill is below the current mainline's approximately 60% short-prefill level. Do not rerun or re-enable the broad `INFERENCE_USE_GGML_CPU_MATMUL=ON` route for performance tuning. Keep any reusable upstream code in research only; do not mistake kernel maturity for end-to-end suitability.
