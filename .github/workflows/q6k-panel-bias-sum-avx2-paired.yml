@@ -96,8 +96,8 @@ jobs:
           MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
           for repetition in 1 2 3; do
             if [[ "$repetition" == "2" ]]; then order=(candidate control); else order=(control candidate); fi
-            for engine in "\${order[@]}"; do
-              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 128 32 2>&1 | tee "$engine-short-r\${repetition}.log"
+            for engine in "${order[@]}"; do
+              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 128 32 2>&1 | tee "$engine-short-r${repetition}.log"
             done
           done
           python - <<'PY'
@@ -128,8 +128,8 @@ jobs:
           MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
           for repetition in 1 2 3; do
             if [[ "$repetition" == "2" ]]; then order=(candidate control); else order=(control candidate); fi
-            for engine in "\${order[@]}"; do
-              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 1024 32 2>&1 | tee "$engine-long-r\${repetition}.log"
+            for engine in "${order[@]}"; do
+              "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 1024 32 2>&1 | tee "$engine-long-r${repetition}.log"
             done
           done
           python - <<'PY'
