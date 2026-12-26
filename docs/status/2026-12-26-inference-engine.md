@@ -1,8 +1,8 @@
 # Inference engine status report — 26 December 2026
 
 **Repository:** ThoroughSmile/NEW_1  
-**Main HEAD before this report:** 84783b537d378e7c8d4e24301c2f91ddbb8d6cfc  
-**Latest experimental commit:** 8eb17b82f0c74f1f35a0b675404cd22da2793384  
+**Main HEAD before this addendum:** 2f58cc0b601785e2eac33a880cbc28602de34197  
+**Last runtime-code baseline on main:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
 **Experimental branch:** experiment/q6k-r4-multiacc-20261226  
 **Status:** Experimental optimization rejected. Main remains on the protected compact Q6_K R4 implementation.
 
@@ -156,3 +156,71 @@ Same-run paired workflow [51911908643](https://github.com/ThoroughSmile/NEW_1/ac
 ## Next direction
 
 The Q6_K output-head microkernel path has now had multiple paired experiments: two accumulators (+0.42%, too small), R8 pairing (−9.23%), Q8 activation alignment (−5.62%), and padded R4 weight alignment (−0.87%). Stop spending cycles on this R4 layout. Re-evaluate broader CPU execution and Q4_K matvec/matmul paths against the actual profiler hotspot distribution; require a material paired improvement before promoting anything.
+
+
+---
+
+# Management correction and execution rules — 26 December 2026
+
+## Current assessment
+
+The recent kernel-tuning cycle did not deliver a validated runtime improvement to `main`. The Q6_K accumulator, activation-layout, paired-output, aligned-weight, and Gated DeltaNet scheduling candidates were either neutral or slower in same-run comparisons. They were correctly kept out of `main`, but repeatedly exploring closely related variants consumed substantial effort without moving the engine toward parity.
+
+The repository comparison confirms that `main` advanced 14 commits beyond runtime baseline `4d8e78e`, but those commits changed only the two files under `docs/status/`. **No runtime-engine code was promoted during that interval.** Documentation and experiment activity must not be represented as engine progress.
+
+The current best documented reference remains **72.79% geometric-mean performance against llama.cpp and 88.1% in short decode**. These are historical measured results, not a claim about a new improvement. The required result—at least one end-to-end category at or above 100% of llama.cpp—has not been achieved.
+
+Hosted Windows CI comparisons are useful for controlled A/B decisions, but they do not establish final performance on the target laptop. Final acceptance must also be measured on the actual target hardware with equivalent model, prompt, thread, and runtime settings. CPU and Radeon GPU results must be reported separately; GPU acceleration is not considered implemented until it is exercised and measured on the target machine.
+
+## Root cause of wasted effort
+
+The recent work over-focused on local changes to the Q6_K R4 output-head path and GDN scheduling. The measured hotspots were treated as invitations to keep modifying their implementation, rather than as evidence to compare fundamentally different execution strategies. Variants were repeatedly proposed without a sufficiently strong estimate of their end-to-end upside. Several changes improved an isolated idea on paper but failed to improve the complete workload.
+
+The failure was not a shortage of commits or tests. It was poor experiment selection: too many narrow variations, insufficient predicted impact, and no hard stop soon enough when paired results were neutral or negative.
+
+## Mandatory countermeasures
+
+These rules govern future inference-engine work. They are intended to prevent another multi-day cycle of low-value kernel variations.
+
+1. **Start from the end-to-end profile, not from a kernel that is convenient to edit.** Profile the current `main` build on representative short decode, long decode, short prefill, and long prefill workloads. Rank costs by contribution to total phase time. A kernel is not eligible for optimization merely because it is visible in a profile; it must materially constrain a target category or be part of a clearly demonstrated critical path.
+
+2. **Require a written, quantified hypothesis before implementation.** Every proposed change must state: the measured bottleneck; the fraction of end-to-end time it consumes; the structural change being made; the expected end-to-end gain; the affected workloads; and an explicit kill threshold. If the expected impact cannot be quantified from evidence, do not start coding it.
+
+3. **Prefer architectural changes over parameter permutations.** Do not spend another cycle changing accumulator counts, row widths, padding, alignment, or task grouping within the same kernel family unless new profiling evidence identifies that exact mechanism as the limiting factor. The next candidate must test a meaningfully different execution strategy—such as operator fusion, weight/activation reuse across a larger tile, reduced memory traffic, improved layer-level scheduling, or a genuinely useful CPU/GPU division of work—and must be selected because the profile supports it.
+
+4. **Use a cheap rejection gate before full CI.** First build the affected target and run focused correctness tests. Then run a focused benchmark that includes the real tensor shapes and data layout. If the candidate cannot show a credible improvement in the affected operation, stop immediately. Do not spend a full-model workflow validating a candidate that already failed its relevant microbenchmark. A microbenchmark win is only a screening result, never proof of an end-to-end win.
+
+5. **Enforce a matched end-to-end A/B gate.** Compare candidate and current `main` on the same runner, same build flags, same verified model hash, same prompt-token IDs, same thread settings, and same pinned llama.cpp build. Use repeated measurements and compare medians. A candidate must deliver at least a **3% paired improvement in its stated end-to-end target category**, with no regression greater than **1% in another required category**, before it is eligible for promotion. A result under 1% is rejected as noise-level/no useful gain. A 1–3% result gets at most one controlled repeat; it is rejected unless the gain becomes repeatable and the overall workload improves. Do not redefine success after seeing the result.
+
+6. **Limit each hypothesis to one implementation and one materially different fallback.** Do not create a sequence of branches that test tiny permutations of the same failed idea. If the primary implementation fails its kill threshold, record the result, close the line of investigation, and move to a different bottleneck or architecture. Reopening a rejected idea requires new profile evidence, not a renamed branch or a different parameter value.
+
+7. **No regressions disguised as progress.** Any candidate that improves one narrow measurement while making the complete target workload slower is rejected. Keep the baseline on `main` intact. Only code that passes correctness, matched end-to-end performance, and target-hardware acceptance is promoted to `main`. All status reports must distinguish code merged to `main`, isolated experiments, completed tests, and measured performance. A report-only commit is repository maintenance, not engine progress.
+
+8. **Make the target machine the final authority.** CI is for repeatable screening and controlled comparisons. The final result must be confirmed on the user's actual hardware. Record CPU-only and GPU-assisted results separately, including device utilization and transfer overhead where applicable. A backend that compiles or detects a GPU but does not produce a measured end-to-end improvement is not a completed acceleration path.
+
+9. **Keep the goal visible in every report.** Every update must include the current best ratio to llama.cpp for all four categories, the best category, the latest paired change, the cumulative runtime-code commits on `main`, and the remaining gap to 100%. The report must end with the next single highest-value experiment and its pass/fail criterion. Do not list speculative work as progress.
+
+## Immediate direction
+
+Stop further Q6_K R4 microkernel variations and stop further GDN task-granularity permutations. Those investigation lines have exhausted the evidence available from the current experiments.
+
+The next work item is a new end-to-end architecture investigation, selected from the actual current-main profile. It must compare materially different approaches to the dominant cost rather than retune the same code path. Priority is to identify a structural reduction in total projection/layer execution cost and determine whether CPU execution, memory movement, fusion, or a measured hybrid CPU/GPU path offers the largest end-to-end opportunity on the target hardware.
+
+The first deliverable for that work is not another status-only commit or another speculative kernel. It is a tested candidate with:
+- a measured bottleneck and quantified opportunity;
+- a substantive runtime-code change;
+- passing focused correctness tests;
+- a same-run paired benchmark against current `main`;
+- a clear end-to-end gain in at least one category; and
+- a promotion to `main` only after the acceptance gates pass.
+
+## Accountability state
+
+- **100% of llama.cpp in at least one category:** not achieved.
+- **Validated runtime improvement from the latest kernel-tuning cycle:** none.
+- **Latest mainline runtime-code baseline:** `4d8e78e`.
+- **Latest main HEAD before this addendum:** `2f58cc0`; the 14 commits since the runtime baseline were status documentation only.
+- **Rejected experiments:** remain unpromoted; their negative results are retained as evidence to prevent repetition.
+- **Next success condition:** a materially different, correctness-tested runtime implementation that beats the same-run llama.cpp baseline in at least one end-to-end category and is then promoted to `main`.
+
+This addendum supersedes earlier forward-looking "next experiment" notes in this report where those notes propose additional variations of the rejected Q6_K R4 or GDN scheduling approaches.
