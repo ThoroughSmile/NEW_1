@@ -1,0 +1,203 @@
+name: Paired main vs persistent KV-panel attention decode
+on:
+  push:
+    branches: [experiment/attention-persistent-kv-panels-20261226]
+    paths:
+      - ".github/workflows/attention-persistent-kv-paired.yml"
+permissions:
+  contents: read
+concurrency:
+  group: attention-persistent-kv-paired
+  cancel-in-progress: true
+jobs:
+  paired-attention-kv:
+    name: Correctness and paired four-phase KV-panel A/B
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          submodules: recursive
+      - name: Checkout current main control
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: control
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore pinned llama.cpp benchmark cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+      - name: Configure control and candidate identically
+        shell: pwsh
+        run: |
+          $common = @(
+            "-A", "x64",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_ENABLE_AVX2=ON",
+            "-DINFERENCE_BUILD_TESTS=ON",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF",
+            "-DINFERENCE_USE_GGML_CPU_MATMUL=OFF",
+            "-DINFERENCE_USE_GGML_CPU_GDN=OFF"
+          )
+          cmake -S control -B control/build @common
+          if ($LASTEXITCODE -ne 0) { throw "Current-main configure failed." }
+          cmake -S candidate -B candidate/build @common
+          if ($LASTEXITCODE -ne 0) { throw "Candidate configure failed." }
+      - name: Build current main and candidate
+        shell: pwsh
+        run: |
+          cmake --build control/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Current-main runtime build failed." }
+          cmake --build candidate/build --config Release --parallel 4 --target inference_generate inference_qwen35_attention_tests inference_qwen35_layer_tests
+          if ($LASTEXITCODE -ne 0) { throw "Candidate runtime/test build failed." }
+      - name: Run focused attention and layer correctness suites
+        shell: pwsh
+        run: |
+          ctest --test-dir candidate/build -C Release --output-on-failure -R "inference_qwen35_(attention|layer)_tests"
+          if ($LASTEXITCODE -ne 0) { throw "Persistent KV attention or layer correctness tests failed." }
+      - name: Download and verify exact Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 --output "$MODEL" "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          path = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          digest = hashlib.sha256()
+          with path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_BYTES={path.stat().st_size}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+      - name: Run five fresh matched short and long pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          for phase in short long; do
+            if [[ "$phase" == "short" ]]; then repetitions=128; else repetitions=1024; fi
+            for repetition in 1 2 3 4 5; do
+              if (( repetition % 2 == 0 )); then first=candidate; second=control; else first=control; second=candidate; fi
+              for engine in "$first" "$second"; do
+                "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "$engine-$phase-r$repetition.log"
+              done
+            done
+          done
+      - name: Verify prompt identity, path activation, and benchmark samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib
+          import re
+          expected = {"short": 140, "long": 1036}
+          for phase, expected_tokens in expected.items():
+              expected_ids = None
+              for repetition in range(1, 6):
+                  for engine in ("control", "candidate"):
+                      path = pathlib.Path(f"{engine}-{phase}-r{repetition}.log")
+                      text = path.read_text(encoding="utf-8", errors="replace")
+                      def last(pattern, label):
+                          matches = re.findall(pattern, text, re.M)
+                          if not matches:
+                              raise SystemExit(f"{path}: missing {label}")
+                          return matches[-1]
+                      ids = last(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", "prompt token IDs")
+                      if expected_ids is None:
+                          expected_ids = ids
+                      if ids != expected_ids:
+                          raise SystemExit(f"{path}: prompt token IDs differ")
+                      token_count = int(last(r"^PROMPT_TOKENS=(\d+)$", "prompt token count"))
+                      workers = int(last(r"^CPU_WORKER_POOL_SIZE=(\d+)$", "worker count"))
+                      steps = int(last(r"^DECODE_FORWARD_STEPS=(\d+)$", "decode steps"))
+                      if token_count != expected_tokens or workers != 4 or steps != 32:
+                          raise SystemExit(f"{path}: unexpected prompt, worker, or decode-step count")
+                      if engine == "candidate" and "NEW1_ATTENTION_PERSISTENT_KV_KEY_CACHE=active" not in text:
+                          raise SystemExit(f"{path}: persistent K-panel path did not activate")
+              pathlib.Path(f"{phase}_token_ids.txt").write_text(expected_ids + "\n", encoding="utf-8")
+              print(f"{phase.upper()}_MATCHED_PROMPT_TOKENS={expected_tokens}")
+              print(f"{phase.upper()}_MATCHED_PROMPT_IDS=1")
+          PY
+      - name: Benchmark pinned llama.cpp on both exact prompt sequences
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          python candidate/tools/benchmark_llama_cpp.py --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf --work-dir llama-cpp-baseline --token-ids-file short_token_ids.txt --threads 4 --generation-tokens 32 --repetitions 5 2>&1 | tee short-llama_cpp.log
+          python candidate/tools/benchmark_llama_cpp.py --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf --work-dir llama-cpp-baseline --token-ids-file long_token_ids.txt --threads 4 --generation-tokens 32 --repetitions 5 --reuse-existing 2>&1 | tee long-llama_cpp.log
+      - name: Compare median throughput and enforce KV-panel gate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+          import statistics
+          def metric(path, key):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", text, re.M)
+              if not values:
+                  raise SystemExit(f"{path}: missing {key}")
+              return float(values[-1])
+          def median_for(engine, phase, key):
+              return statistics.median(metric(f"{engine}-{phase}-r{r}.log", key) for r in range(1, 6))
+          ratios = {}
+          for phase, prompt_tokens in (("short", 140), ("long", 1036)):
+              main_prefill = statistics.median(prompt_tokens * 1000.0 / metric(f"control-{phase}-r{r}.log", "PREFILL_MS") for r in range(1, 6))
+              candidate_prefill = statistics.median(prompt_tokens * 1000.0 / metric(f"candidate-{phase}-r{r}.log", "PREFILL_MS") for r in range(1, 6))
+              main_decode = median_for("control", phase, "MODEL_DECODE_TOKENS_PER_SECOND")
+              candidate_decode = median_for("candidate", phase, "MODEL_DECODE_TOKENS_PER_SECOND")
+              llama_prefill = metric(f"{phase}-llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+              llama_decode = metric(f"{phase}-llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+              ratios[f"{phase}_prefill"] = candidate_prefill / main_prefill
+              ratios[f"{phase}_decode"] = candidate_decode / main_decode
+              print(f"{phase.upper()}_MAIN_PREFILL_MEDIAN={main_prefill:.3f}")
+              print(f"{phase.upper()}_CANDIDATE_PREFILL_MEDIAN={candidate_prefill:.3f}")
+              print(f"{phase.upper()}_CANDIDATE_MAIN_PREFILL={ratios[f'{phase}_prefill']*100:.2f}%")
+              print(f"{phase.upper()}_MAIN_DECODE_MEDIAN={main_decode:.3f}")
+              print(f"{phase.upper()}_CANDIDATE_DECODE_MEDIAN={candidate_decode:.3f}")
+              print(f"{phase.upper()}_CANDIDATE_MAIN_DECODE={ratios[f'{phase}_decode']*100:.2f}%")
+              print(f"{phase.upper()}_CANDIDATE_LLAMA_PREFILL={candidate_prefill/llama_prefill*100:.2f}%")
+              print(f"{phase.upper()}_CANDIDATE_LLAMA_DECODE={candidate_decode/llama_decode*100:.2f}%")
+          print(f"SHORT_PREFILL_GAIN={(ratios['short_prefill']-1)*100:+.2f}%")
+          print(f"LONG_PREFILL_GAIN={(ratios['long_prefill']-1)*100:+.2f}%")
+          print(f"SHORT_DECODE_GAIN={(ratios['short_decode']-1)*100:+.2f}%")
+          print(f"LONG_DECODE_GAIN={(ratios['long_decode']-1)*100:+.2f}%")
+          if ratios["long_decode"] >= 1.03 and ratios["short_decode"] >= 0.99 and ratios["short_prefill"] >= 0.99 and ratios["long_prefill"] >= 0.99:
+              print("RESULT=PASS_PERSISTENT_KV_LONG_DECODE_GATE")
+          else:
+              print("RESULT=REJECT_PERSISTENT_KV_LONG_DECODE_GATE")
+              raise SystemExit("Persistent KV cache failed the declared paired median gate.")
+          PY
+      - name: Upload all paired logs and matched token IDs
+        uses: actions/upload-artifact@v4
+        with:
+          name: attention-persistent-kv-main-candidate-paired
+          path: |
+            control-short-r*.log
+            candidate-short-r*.log
+            control-long-r*.log
+            candidate-long-r*.log
+            short-llama_cpp.log
+            long-llama_cpp.log
+            short_token_ids.txt
+            long_token_ids.txt
+          if-no-files-found: error
+          retention-days: 30
