@@ -1,8 +1,10 @@
 #include "inference/model/dequantize.hpp"
+#include "inference/cpu/operators_f32.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -146,6 +148,63 @@ void test_q6_k_superblock() {
     }
 }
 
+void test_q6k_fused_swiglu_matches_materialized_path() {
+    constexpr std::size_t rows = 8U;
+    constexpr std::size_t columns = 512U;
+    constexpr std::size_t batch_size = 16U;
+    constexpr std::size_t blocks_per_row = columns / 256U;
+    constexpr std::size_t q6_block_bytes = 210U;
+    constexpr std::size_t row_bytes = blocks_per_row * q6_block_bytes;
+
+    std::vector<std::byte> encoded(rows * row_bytes);
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const std::size_t offset = row * row_bytes + block * q6_block_bytes;
+            for (std::size_t i = 0; i < 128U; ++i) {
+                encoded[offset + i] =
+                    static_cast<std::byte>((i * 19U + row * 7U + block * 31U) & 0xffU);
+            }
+            for (std::size_t i = 0; i < 64U; ++i) {
+                encoded[offset + 128U + i] =
+                    static_cast<std::byte>((i * 13U + row * 11U + block * 17U) & 0xffU);
+            }
+            for (std::size_t i = 0; i < 16U; ++i) {
+                const auto scale = static_cast<std::int8_t>(
+                    static_cast<int>((i + row + block) % 7U) - 3);
+                encoded[offset + 192U + i] =
+                    static_cast<std::byte>(static_cast<std::uint8_t>(scale));
+            }
+            put_u16(encoded, offset + 208U, 0x3c00U);
+        }
+    }
+
+    std::vector<float> gate(columns * batch_size);
+    std::vector<float> up(columns * batch_size);
+    for (std::size_t feature = 0; feature < columns; ++feature) {
+        for (std::size_t token = 0; token < batch_size; ++token) {
+            const std::size_t offset = feature * batch_size + token;
+            gate[offset] = std::sin(static_cast<float>(feature * 3U + token * 11U) * 0.007F) * 2.0F;
+            up[offset] = std::cos(static_cast<float>(feature * 5U + token * 7U) * 0.009F);
+        }
+    }
+
+    std::vector<float> activated(columns * batch_size);
+    inference::swiglu_f32(gate, up, activated);
+    std::vector<float> reference(rows * batch_size);
+    std::vector<float> candidate(rows * batch_size);
+    inference::ggml_q6_k_matmul_f32_avx2(
+        encoded, rows, columns, activated, batch_size, reference);
+    inference::ggml_q6_k_matmul_swiglu_tiled_avx2(
+        encoded, rows, columns, gate, up, batch_size, candidate);
+
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        require(std::isfinite(candidate[i]), "fused Q6_K SwiGLU output must be finite");
+        const float tolerance = 1.0e-5F + std::abs(reference[i]) * 1.0e-5F;
+        require(std::abs(candidate[i] - reference[i]) <= tolerance,
+                "fused Q6_K SwiGLU output must match materialized SwiGLU");
+    }
+}
+
 void test_rejects_invalid_shapes_and_payload_sizes() {
     require(inference::ggml_storage_size_bytes(12, 256) == 144, "Q4_K storage size");
     require(inference::ggml_storage_size_bytes(13, 256) == 176, "Q5_K storage size");
@@ -183,6 +242,7 @@ int main() {
         test_q4_and_q5_32_element_blocks();
         test_q4_k_and_q5_k_superblocks();
         test_q6_k_superblock();
+        test_q6k_fused_swiglu_matches_materialized_path();
         test_rejects_invalid_shapes_and_payload_sizes();
         std::cout << "All GGML dequantization tests passed.\n";
         return 0;
