@@ -93,7 +93,7 @@ The last two paired experiments both regressed or were effectively neutral: Q6_K
 
 ## GDN 512-task scheduler experiment: rejected
 
-The independent full-model run [51907947193](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947193) passed the Windows Release build, all five Qwen3.5 recurrent/attention/quantized correctness suites, model verification, and matched benchmark. It measured 69.11% geometric-mean performance against pinned llama.cpp: 83.27% short decode (36.422 vs. 43.747 t/s), 70.41% long decode (28.272 vs. 40.153 t/s), with prefill at 60.61% short and 62.45% long.
+The independent full-model run [51907947193](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947193) passed the Windows Release build, all five Qwen3.5 recurrent/attention/quantized correctness suites, model verification, and matched benchmark. It measured 69.11% geometric-mean performance against pinned llama.cpp: 83.27% short decode (36.422 vs. 43.747 t/s), 70.41% long decode (28.272 vs. 40.153 t/s), with prefill at 61.42% short (105.09 vs. 171.11 t/s) and 63.35% long (110.82 vs. 174.92 t/s).
 
 The same-run paired workflow [51907947224](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947224) compared the 512-task GDN tile scheduler with main: main delivered 37.784 t/s short decode, while the candidate delivered 36.704 t/s, a **2.86% regression**. Candidate/main relative-to-llama.cpp ratios were 82.25% vs. 84.67%. Decision: reject the 512-task scheduler; do not merge it.
 
