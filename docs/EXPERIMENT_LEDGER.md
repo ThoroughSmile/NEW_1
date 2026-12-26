@@ -486,3 +486,12 @@ The source passed compilation and focused correctness. No performance result or 
 - The KV design delivered a substantial long-decode gain against main, but the candidate misses the required no-worse-than-1% floor in both prefill categories. It is **not accepted and must not be promoted**.
 - The run failed at the pinned llama.cpp reference step because the cached clone already had a Git `origin`, while `tools/benchmark_llama_cpp.py` unconditionally ran `git remote add origin`. Therefore no same-run llama.cpp relative ratios or uploaded artifacts exist. The custom A/B samples remain in the job log; this infrastructure failure must not be described as a performance failure.
 - Next: inspect why both prefill medians are consistently slower before any runtime-source change. Make the benchmark helper's remote setup idempotent before another reference benchmark. No repeated kernel experiments, no panel/tile-width variants, and no promotion until all four phase gates pass.
+
+
+## EXP-2026-12-26-ATTENTION-PERSISTENT-KV-PANELS — prefill-layout follow-up
+
+- First paired medians showed long decode +22.26%, but short and long prefill -3.23% and -2.81% versus main. The cached attention path is decode-only; prefill does not call it. Inspection found the new cache member inserted between old KV buffers and the existing prefill scratch members.
+- One narrowly scoped candidate correction moves the decode-only cache member to the end of `Qwen35FullAttentionLayerState`, preserving offsets of all old scratch members. No arithmetic or kernel behavior changed. This is only a plausible layout/locality correction; it has not yet been proven to resolve the prefill loss.
+- The paired workflow now removes the restored cache's existing Git `origin` before the benchmark helper adds its pinned origin. This fixes the prior workflow setup error.
+- Combined candidate commit: [39f3a4d](https://github.com/ThoroughSmile/NEW_1/commit/39f3a4dc4413aa80fad1b5e64fab5a253d83d385). Paired run [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378) and one redundant generic push run [52007224543](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224543) are in progress.
+- Keep candidate off main until the corrected paired run confirms every phase. Do not create further variants or repeat the measurement before this run completes.
