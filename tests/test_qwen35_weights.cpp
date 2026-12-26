@@ -668,6 +668,12 @@ void test_q6k_output_head_direct_vecdot_matches_dequantized_reference() {
     weight.byte_size = rows * (columns / 256U) * 210U;
     model.file.tensors.push_back(weight);
 
+    // An alias of the same Q6_K bytes exercises NEW_1's native R4 fallback
+    // without activating the tied-output-head direct dispatch.
+    inference::GGUFTensorInfo native_reference = weight;
+    native_reference.name = "test.q6.r4.reference.weight";
+    model.file.tensors.push_back(native_reference);
+
     for (std::size_t row = 0; row < rows; ++row) {
         for (std::size_t block = 0; block < columns / 256U; ++block) {
             append_q6k_row(
@@ -705,6 +711,9 @@ void test_q6k_output_head_direct_vecdot_matches_dequantized_reference() {
                 "direct Q6_K output-head avoids building the native R4 repack cache");
     }
 
+    std::vector<float> native_output(rows);
+    weights.linear("test.q6.r4.reference.weight", input, 1U, native_output);
+
     std::vector<float> decoded(256U);
     for (std::size_t row = 0; row < rows; ++row) {
         float expected = 0.0F;
@@ -720,8 +729,23 @@ void test_q6k_output_head_direct_vecdot_matches_dequantized_reference() {
             }
         }
         const float tolerance = 0.015F * absolute_dot_bound + 0.01F;
+        const float direct_error = std::abs(direct[row] - expected);
+        const float native_error = std::abs(native_output[row] - expected);
+        if (used_direct && direct_error > tolerance) {
+            std::cerr << "DIRECT_Q6K_DIAGNOSTIC row=" << row
+                      << " direct=" << direct[row]
+                      << " native_r4=" << native_output[row]
+                      << " expected=" << expected
+                      << " abs_bound=" << absolute_dot_bound
+                      << " tolerance=" << tolerance
+                      << " direct_error=" << direct_error
+                      << " native_error=" << native_error << '\n';
+        }
         require(
-            std::abs(output[row] - expected) <= tolerance,
+            std::abs(native_output[row] - expected) <= tolerance,
+            "native Q6_K R4 fallback matches the dequantized reference on direct-dot fixture rows");
+        require(
+            !used_direct || direct_error <= tolerance,
             "Q6_K direct output-head row dot matches the dequantized reference");
     }
 }
