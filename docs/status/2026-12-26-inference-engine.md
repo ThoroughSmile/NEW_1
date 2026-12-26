@@ -587,3 +587,14 @@ The repository's existing generic push workflow triggered on intermediate per-fi
 ## Mainline score remains unchanged
 
 No runtime change has been promoted from this candidate. Latest accepted full-model ratios remain: short prefill 63.98%, short decode 86.40%, long prefill 62.98%, long decode 69.88%; four-phase geometric mean 70.23%. Short decode remains the closest category to llama.cpp, 13.60 percentage points below parity. The promoted Q4_K AVX2 panel-unpack result of +10.90% short prefill versus its immediately preceding NEW_1 control remains intact.
+
+
+### Candidate validation update — build/correctness passed, performance pending
+
+Dedicated paired run [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513):
+- Both current-main control and candidate configured and built successfully with identical Windows Release/AVX2/four-worker settings.
+- Candidate \`inference_qwen35_attention_tests\` and \`inference_qwen35_layer_tests\` passed.
+- Exact Qwen3.5 0.8B Q4_K_M model SHA verified: \`fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526\`.
+- The five fresh short/long main/candidate process pairs are still running. Prompt-ID/path-marker validation, pinned llama.cpp references, and the median acceptance gate have not run yet.
+
+No measured speedup is claimed. Candidate remains off \`main\`; no further source variant or rerun is authorized unless this run reports a specific measurement-blocking failure.
