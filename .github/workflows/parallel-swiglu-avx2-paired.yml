@@ -1,0 +1,220 @@
+name: Paired main vs parallel AVX2 SwiGLU
+
+on:
+  push:
+    branches: [experiment/parallel-swiglu-avx2-20261226]
+    paths:
+      - ".github/workflows/parallel-swiglu-avx2-paired.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parallel-swiglu-avx2-paired-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paired-swiglu:
+    runs-on: windows-2022
+    timeout-minutes: 85
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          submodules: recursive
+
+      - name: Checkout current main control
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: control
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore pinned llama.cpp build cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+
+      - name: Build main and candidate with identical AVX2 settings
+        shell: pwsh
+        run: |
+          $flags = @(
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_ENABLE_AVX2=ON",
+            "-DINFERENCE_BUILD_TESTS=OFF",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_USE_GGML_CPU_MATMUL=OFF",
+            "-DINFERENCE_USE_GGML_CPU_GDN=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF"
+          )
+          cmake -S control -B control/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Current-main configure failed." }
+          cmake --build control/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Current-main build failed." }
+          cmake -S candidate -B candidate/build -A x64 @flags
+          if ($LASTEXITCODE -ne 0) { throw "Candidate configure failed." }
+          cmake --build candidate/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Candidate build failed." }
+
+      - name: Download and verify exact Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$MODEL" \
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          path = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          digest = hashlib.sha256()
+          with path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                  digest.update(chunk)
+          actual = digest.hexdigest()
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+
+      - name: Run paired short prefill and decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee control-short.log
+          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 128 32 2>&1 | tee candidate-short.log
+          python - <<'PY'
+          import pathlib, re
+          def last(path, pattern):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(pattern, text, re.M)
+              if not found: raise SystemExit(f"{path}: missing {pattern}")
+              return found[-1]
+          control_ids=last("control-short.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          candidate_ids=last("candidate-short.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          if control_ids != candidate_ids: raise SystemExit("Short prompt token IDs differ")
+          candidate_log=pathlib.Path("candidate-short.log").read_text(encoding="utf-8",errors="replace")
+          if "NEW1_PARALLEL_SWIGLU_AVX2=active" not in candidate_log:
+              raise SystemExit("Candidate did not activate parallel AVX2 SwiGLU")
+          pathlib.Path("short_token_ids.txt").write_text(control_ids+"\n",encoding="utf-8")
+          print(f"SHORT_MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+          PY
+
+      - name: Run paired long prefill and decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          ./control/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee control-long.log
+          ./candidate/build/Release/inference_generate.exe "$MODEL" "Hello" 32 1024 32 2>&1 | tee candidate-long.log
+          python - <<'PY'
+          import pathlib, re
+          def last(path, pattern):
+              text=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
+              found=re.findall(pattern,text,re.M)
+              if not found: raise SystemExit(f"{path}: missing {pattern}")
+              return found[-1]
+          control_ids=last("control-long.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          candidate_ids=last("candidate-long.log",r"^PROMPT_TOKEN_IDS=([0-9,]+)$")
+          if control_ids != candidate_ids: raise SystemExit("Long prompt token IDs differ")
+          pathlib.Path("long_token_ids.txt").write_text(control_ids+"\n",encoding="utf-8")
+          print(f"LONG_MATCHED_PROMPT_TOKENS={len(control_ids.split(','))}")
+          PY
+
+      - name: Benchmark pinned llama.cpp on exact short and long token IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          LLAMA_ARGS=()
+          if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+            LLAMA_ARGS+=(--reuse-existing)
+          fi
+          python candidate/tools/benchmark_llama_cpp.py \
+            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file short_token_ids.txt \
+            --threads 4 --generation-tokens 32 --repetitions 5 \
+            "${LLAMA_ARGS[@]}" 2>&1 | tee short-llama_cpp.log
+          python candidate/tools/benchmark_llama_cpp.py \
+            --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+            --work-dir llama-cpp-baseline \
+            --token-ids-file long_token_ids.txt \
+            --threads 4 --generation-tokens 32 --repetitions 5 --reuse-existing \
+            2>&1 | tee long-llama_cpp.log
+
+      - name: Compare throughput and enforce parallel SwiGLU gate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib,re
+          def metric(path,key):
+              text=pathlib.Path(path).read_text(encoding="utf-8",errors="replace")
+              values=re.findall(rf"^{re.escape(key)}=([0-9.]+)$",text,re.M)
+              if not values: raise SystemExit(f"{path}: missing {key}")
+              return float(values[-1])
+          def compare(phase):
+              main_path=f"control-{phase}.log"
+              candidate_path=f"candidate-{phase}.log"
+              prompt=int(metric(main_path,"PROMPT_TOKENS"))
+              if int(metric(candidate_path,"PROMPT_TOKENS")) != prompt:
+                  raise SystemExit(f"{candidate_path}: prompt count mismatch")
+              if int(metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PROMPT_TOKENS")) != prompt:
+                  raise SystemExit(f"{phase}: llama.cpp prompt count mismatch")
+              for path in (main_path,candidate_path):
+                  if int(metric(path,"CPU_WORKER_POOL_SIZE")) != 4: raise SystemExit(f"{path}: worker count mismatch")
+                  if int(metric(path,"DECODE_FORWARD_STEPS")) != 32: raise SystemExit(f"{path}: decode step mismatch")
+              main_prefill=prompt*1000.0/metric(main_path,"PREFILL_MS")
+              candidate_prefill=prompt*1000.0/metric(candidate_path,"PREFILL_MS")
+              llama_prefill=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+              main_decode=metric(main_path,"MODEL_DECODE_TOKENS_PER_SECOND")
+              candidate_decode=metric(candidate_path,"MODEL_DECODE_TOKENS_PER_SECOND")
+              llama_decode=metric(f"{phase}-llama_cpp.log","LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+              print(f"{phase.upper()}_MAIN_PREFILL={main_prefill:.2f}")
+              print(f"{phase.upper()}_CANDIDATE_PREFILL={candidate_prefill:.2f}")
+              print(f"{phase.upper()}_LLAMA_PREFILL={llama_prefill:.2f}")
+              print(f"{phase.upper()}_PREFILL_GAIN={(candidate_prefill/main_prefill-1)*100:+.2f}%")
+              print(f"{phase.upper()}_DECODE_CHANGE={(candidate_decode/main_decode-1)*100:+.2f}%")
+              return candidate_prefill/main_prefill-1.0,candidate_decode/main_decode-1.0
+          short=compare("short")
+          long=compare("long")
+          best=max(short[0],long[0])
+          if best>=0.03 and min(short[0],long[0])>=-0.01 and min(short[1],long[1])>=-0.01:
+              print("RESULT=PASS_PARALLEL_SWIGLU_AVX2_GATE")
+          elif best<0.01:
+              print("RESULT=REJECT_PARALLEL_SWIGLU_GAIN_BELOW_1_PERCENT")
+              raise SystemExit("Parallel SwiGLU gain below the 1% kill threshold.")
+          else:
+              print("RESULT=FAIL_PARALLEL_SWIGLU_ACCEPTANCE_GATE")
+              raise SystemExit("Parallel SwiGLU candidate failed its acceptance gate.")
+          PY
+
+      - name: Upload paired SwiGLU logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: parallel-swiglu-avx2-main-candidate-paired
+          path: |
+            control-short.log
+            candidate-short.log
+            short-llama_cpp.log
+            short_token_ids.txt
+            control-long.log
+            candidate-long.log
+            long-llama_cpp.log
+            long_token_ids.txt
+          if-no-files-found: error
+          retention-days: 30

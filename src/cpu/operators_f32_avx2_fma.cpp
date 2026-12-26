@@ -1,6 +1,9 @@
 #include "inference/cpu/operators_f32.hpp"
+#include "inference/cpu/cpu_thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <immintrin.h>
@@ -358,15 +361,46 @@ void swiglu_f32_avx2_fma(
     if (gate.size() != up.size() || gate.size() != output.size()) {
         throw std::invalid_argument("SwiGLU AVX2 input/output dimensions differ.");
     }
-    std::size_t index = 0;
-    for (; index + 7U < gate.size(); index += 8U) {
-        const __m256 gate_values = _mm256_loadu_ps(gate.data() + index);
-        const __m256 up_values = _mm256_loadu_ps(up.data() + index);
-        const __m256 activated = _mm256_mul_ps(
-            _mm256_mul_ps(gate_values, sigmoid_approx_ps(gate_values)), up_values);
-        _mm256_storeu_ps(output.data() + index, activated);
+
+    constexpr std::size_t vector_width = 8U;
+    constexpr std::size_t parallel_threshold = 8192U;
+    const std::size_t vector_blocks = gate.size() / vector_width;
+    const auto run_blocks = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t block = begin; block < end; ++block) {
+            const std::size_t index = block * vector_width;
+            const __m256 gate_values = _mm256_loadu_ps(gate.data() + index);
+            const __m256 up_values = _mm256_loadu_ps(up.data() + index);
+            const __m256 activated = _mm256_mul_ps(
+                _mm256_mul_ps(gate_values, sigmoid_approx_ps(gate_values)), up_values);
+            _mm256_storeu_ps(output.data() + index, activated);
+        }
+    };
+
+    // FFN SwiGLU handles millions of independent values per prompt. Share
+    // those AVX2 blocks across the persistent projection workers; small calls
+    // remain serial to avoid dispatch overhead.
+    if (gate.size() >= parallel_threshold) {
+        auto& pool = CpuThreadPool::instance();
+        const std::size_t workers = pool.concurrency();
+        if (workers > 1U && vector_blocks >= workers * 2U) {
+            static std::atomic_flag reported_parallel_swiglu = ATOMIC_FLAG_INIT;
+            if (!reported_parallel_swiglu.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_PARALLEL_SWIGLU_AVX2=active\\n", stderr);
+            }
+            const std::size_t target_chunks = workers * 4U;
+            const std::size_t grain = std::max<std::size_t>(
+                1U, (vector_blocks + target_chunks - 1U) / target_chunks);
+            pool.parallel_for(vector_blocks, grain, run_blocks);
+        } else {
+            run_blocks(0U, vector_blocks);
+        }
+    } else {
+        run_blocks(0U, vector_blocks);
     }
-    for (; index < gate.size(); ++index) {
+
+    // Process the final zero-to-seven values only after all vector workers
+    // have finished. Their output range is disjoint from the parallel blocks.
+    for (std::size_t index = vector_blocks * vector_width; index < gate.size(); ++index) {
         output[index] = (gate[index] * sigmoid_scalar(gate[index])) * up[index];
     }
 }

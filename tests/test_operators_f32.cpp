@@ -125,6 +125,42 @@ void test_simd_activation_accuracy_and_tails() {
 }
 
 
+void test_parallel_swiglu_large_batch_matches_scalar_reference() {
+    constexpr std::size_t count = 65'539U; // parallel threshold plus a three-value tail
+    std::vector<float> gate(count);
+    std::vector<float> up(count);
+    std::vector<float> output(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const int centered = static_cast<int>((i * 37U) % 401U) - 200;
+        gate[i] = static_cast<float>(centered) * 0.0375F;
+        up[i] = static_cast<float>(static_cast<int>((i * 19U) % 83U) - 41) * 0.0625F;
+    }
+    gate[0] = -80.0F;
+    gate[1] = -40.0F;
+    gate[2] = -1.0e-6F;
+    gate[3] = 0.0F;
+    gate[4] = 1.0e-6F;
+    gate[5] = 40.0F;
+    gate[6] = 80.0F;
+
+    inference::swiglu_f32(gate, up, output);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float sigmoid = gate[i] >= 0.0F
+            ? 1.0F / (1.0F + std::exp(-gate[i]))
+            : std::exp(gate[i]) / (1.0F + std::exp(gate[i]));
+        const float expected = (gate[i] * sigmoid) * up[i];
+        near(output[i], expected, 2.0e-5F,
+             "parallel AVX2 SwiGLU matches scalar reference, including the tail");
+    }
+
+    auto in_place = gate;
+    inference::swiglu_f32(in_place, up, in_place);
+    for (std::size_t i = 0; i < count; ++i) {
+        near(in_place[i], output[i], 2.0e-5F,
+             "parallel AVX2 SwiGLU preserves in-place gate output reuse");
+    }
+}
+
 void test_simd_normalization_accuracy_and_tails() {
     constexpr std::size_t count = 1031;
     std::array<float, count> input{};
@@ -254,4 +290,4 @@ void test_l2_validation_preserves_output() {
             "L2 normalization validates input before writing output");
 }
 }
-int main(){try{test_batched_feature_major_rms_norm();test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_batched_feature_major_rms_norm();test_norm();test_l2();test_activations();test_simd_activation_accuracy_and_tails();test_parallel_swiglu_large_batch_matches_scalar_reference();test_simd_normalization_accuracy_and_tails();test_softmax();test_softmax_long_simd_row_and_special_values();test_invalid();test_norm_validation_preserves_output();test_l2_validation_preserves_output();std::cout<<"CPU operators passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
