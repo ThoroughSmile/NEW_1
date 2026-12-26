@@ -175,8 +175,7 @@ jobs:
           print(f"Paired short-decode candidate/control gain: {(candidate_decode/control_decode-1)*100:+.2f}%")
           print("")
           print("Do not promote the candidate unless it beats main control by a repeatable, material margin.")
-          '@' | python -
-          if ($LASTEXITCODE -ne 0) { throw "Paired throughput comparison failed." }
+          PY
 
       - name: Upload paired comparison logs
         uses: actions/upload-artifact@v4
