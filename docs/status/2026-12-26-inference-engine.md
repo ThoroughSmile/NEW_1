@@ -737,3 +737,48 @@ Do not select Q5_K as the next isolated target yet. It is only 5.1% of long pref
 The next profile refinement splits the recurrent `conv_ms` aggregate into the actual causal-convolution kernel and the subsequent per-token Q/K normalization plus beta/decay preparation. Together those stages currently account for 686.402 ms (9.2%) of long prefill. A materially different optimization may exist inside either stage, but no implementation is authorized until the split identifies enough measured headroom to justify the ≥3% full-phase target.
 
 The profile workflow's warmup validation was corrected to enforce 24 layer records only on measured decode rounds. This refinement changes compile-time profile instrumentation only; default runtime behavior and arithmetic are unchanged.
+
+## Current-main GDN profile and full CPU validation — 26 December 2026
+
+The corrected profile workflow [52013105838](https://github.com/ThoroughSmile/NEW_1/actions/runs/52013105838) completed successfully on source commit `f7462aebdb20ed3b9ec738f74a9e071b8f905f18`; artifact [17936739706](https://github.com/ThoroughSmile/NEW_1/actions/runs/52013105838/artifacts/17936739706). It validated both 140-token and 1,036-token prompt profiles, all five measured prefill rounds, and 160 measured decode layer rounds per context. The profile-only recurrent instrumentation separates causal-convolution kernel time from Q/K normalization and beta/decay preparation.
+
+### Latest full-model CPU baseline
+
+The default configuration build/test/benchmark run [52013105846](https://github.com/ThoroughSmile/NEW_1/actions/runs/52013105846) completed successfully on the same source commit. All five targeted Qwen3.5 correctness suites passed; model SHA verified as `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+
+| Phase | NEW_1 | llama.cpp | Relative |
+|---|---:|---:|---:|
+| Short prefill | 114.65 tok/s | 170.05 tok/s | 67.4% |
+| Long prefill | 113.71 tok/s | 175.46 tok/s | 64.8% |
+| Short decode | 37.75 tok/s | 43.75 tok/s | 86.3% |
+| Long decode | 34.80 tok/s | 40.23 tok/s | 86.5% |
+
+Four-phase geometric mean: **75.56%**. This is a new same-run reference snapshot; raw hosted-runner tok/s must not be compared directly with earlier allocations.
+
+### Updated recurrent prefill breakdown
+
+| Stage | Short prefill | Long prefill |
+|---|---:|---:|
+| Recurrent projection | 241.397 ms | 1,505.095 ms |
+| Causal convolution kernel | 67.960 ms | 429.822 ms |
+| Q/K normalization + beta/decay preparation | 33.586 ms | 227.886 ms |
+| Gated DeltaNet recurrence | 100.105 ms | 664.973 ms |
+| Post-GDN norm/gating | 25.402 ms | 202.936 ms |
+| Recurrent output projection | 68.787 ms | 523.801 ms |
+| Recurrent FFN | 313.329 ms | 2,116.214 ms |
+
+Long-prefill full phase time was 7,852.488 ms (131.933 tok/s); short-prefill phase time was 1,160.318 ms (120.657 tok/s). The recurrent GDN stage alone is 8.47% of long prefill. To clear +3% whole-phase throughput from that stage, the GDN implementation must save approximately 229 ms net, or reduce its current 664.973 ms by about 34.4%. The Q/K preparation stage alone is only 2.90% of long prefill and cannot meet the gate by itself. This rules out a Q/K-prep-only optimization as the next experiment.
+
+### Selected single experiment — optional upstream ggml GDN prefill backend
+
+Existing code has a separately gated path under `INFERENCE_USE_GGML_CPU_GDN`. It calls upstream `ggml_gated_delta_net_ext` for prompt prefill (batch ≥8), packs NEW_1's feature-major Q/K/V into ggml token-major buffers, runs the upstream CPU operation with four workers, then restores outputs to NEW_1's layout. Single-token decode remains the existing NEW_1 path. The build option is currently OFF by default and previous paired comparisons explicitly kept broad ggml matmul/GDN disabled; the ledger contains no prior measurement of this GDN option enabled.
+
+**Hypothesis:** upstream ggml's optimized Gated DeltaNet CPU implementation may reduce the 664.973 ms long-prefill recurrence stage by at least 34.4% net of its layout conversions, producing the minimum +3% long-prefill improvement. It may also improve short prefill, where the GDN stage is 100.105 ms. This is an unproven candidate; no speedup is claimed.
+
+**Experiment scope:** no runtime source, GDN math, Q4_K/Q6_K kernels, AVX2 tile widths, task grain, attention/KV logic, or default build options change. The only candidate/control difference is `INFERENCE_USE_GGML_CPU_GDN=ON` versus `OFF`. Both are built from this exact main source commit, Windows Release/AVX2/FMA/F16C, four workers, same pinned llama.cpp dependency and model.
+
+**Correctness/activation:** candidate runs all five existing targeted Qwen3.5 recurrent, attention, weights, layer and CPU-operator suites with the option enabled. Every candidate benchmark process must emit `NEW1_GGML_GDN_PREFILL=active`; fallback-only runs are invalid. Both prompt token ID sequences must match the control and pinned llama.cpp inputs.
+
+**Kill/promotion gate:** one same-run five-sample paired A/B for 140- and 1,036-token prompts. Select the largest positive of the four phase changes as target; require at least +3%. Sum negative changes across all three other categories; that combined loss must not exceed target_gain_pct / 5. A target below +1% rejects immediately; +1–3% permits at most one controlled repeat. If this one backend-selection experiment misses, keep the flag OFF and close it; no backend, thread-count, scheduling, or kernel parameter sweep is authorized.
+
+The candidate branch and paired workflow are isolated. Main retains the default OFF setting and the accepted persistent KV implementation.
