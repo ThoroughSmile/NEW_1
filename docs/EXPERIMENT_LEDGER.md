@@ -67,3 +67,14 @@ Q4_K + Q6_K account for 89.53% of measured decode projection time. The single la
 Do not continue Q6_K R4 accumulator/layout/output-row variations already rejected in the dated status report. Do not continue GDN task-granularity variations or pre-scaled-key serial recurrence. Do not reopen the SwiGLU panel-copy path.
 
 The next candidate must be selected from the measured Q4_K/Q6_K projection workload and be architecturally different from those closed investigations. Before coding, document the predicted end-to-end upside, expected category, target-hardware compatibility, correctness risks, and a kill threshold. Benchmark only after a substantive implementation exists.
+
+### Planned candidate — EXP-2026-12-26-MIXED-Q4K-Q6K-DECODE-SCHEDULER
+
+- Base: current `main` runtime; model SHA-256 `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+- Target: short decode.
+- Measured opportunity: the Q6_K `attn_qkv` plus Q4_K `attn_gate` projection pair accounts for 43.47 ms of the 260.97 ms nine-step decode sample (16.66% of model decode time). This pair is called from the same normalized activation in recurrent blocks. In the current single-token path `linear_concat` falls back to two independent matvec dispatches, serializing the two kernels.
+- Hypothesis: one shared four-worker row-group queue, interleaving independent Q4_K R8 and Q6_K R4 work for this shape, can improve mixed-pair latency by at least 18%, which is the minimum needed to reach the 3% end-to-end decode gate (43.47 ms × 18% ≈ 7.82 ms; 7.82 / 260.97 ≈ 3.0%). It may also reduce duplicate activation-pack setup.
+- Scope: batch size 1, AVX2/FMA/F16C, mixed 12/Q4_K and 14/Q6_K only, only when row counts match the recurrent Qwen3.5 pair. Keep the existing prefill path and all Vulkan dispatch behavior unchanged. Retain serial fallback for unsupported shapes or CPUs.
+- Correctness risks: preserving Q4_K and Q6_K output values bit-for-bit; maintaining output order for either tensor order; avoiding cache aliasing/races; not re-entering the process-wide thread pool from a pool task.
+- Kill gates: focused differential test must match the two existing independent matvecs within current tolerances; all five targeted Windows suites must pass. The same-run pair must improve short decode by at least 3%, with no more than 1% regression in prefill. A <1% paired gain rejects immediately; 1–3% allows one controlled repeat only. If the new scheduler regresses the focused mixed-pair timing, do not run the full suite.
+- No benchmark fingerprint is reserved yet. A benchmark is launched only after the runtime implementation and focused differential test are committed on the experiment branch.
