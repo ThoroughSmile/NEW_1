@@ -947,180 +947,151 @@ void q6k_rows_r4_q8k(
     const __m256i scale_shuffle =
         _mm256_load_si256(reinterpret_cast<const __m256i*>(shuffle_bytes));
 
-    struct R4PreparedBlock {
-        const __m256i* ql;
-        const __m256i* qh;
-        const std::uint8_t* scale_words;
-        __m256 row_scales8;
-        float activation_scale;
+    // Activation values and sums are identical for every output-row group.
+    // Precompute all Q8_K lane broadcasts once per projection instead of
+    // reloading and reshuffling them for every four output rows.
+    struct alignas(32) R4ActivationBroadcasts {
+        float scale{0.0F};
+        __m256i sums[4];
+        __m256i q8[8][4];
     };
-
-    // Prepare the row scales and Q6_K's -32 offset correction once for one
-    // four-row group. Two groups share every Q8_K activation load below.
-    const auto prepare_block = [&](std::span<const std::byte> block,
-                                   const QuantizedQ8KBlock& activation,
-                                   __m256& accumulator) {
-        const __m128i half_scales = _mm_loadl_epi64(
-            reinterpret_cast<const __m128i*>(block.data()));
-        const __m128 row_scales = _mm_cvtph_ps(half_scales);
-        const __m256 row_scales8 = _mm256_set_m128(row_scales, row_scales);
-        const __m256 negative_offset = _mm256_mul_ps(
-            row_scales8, _mm256_set1_ps(-32.0F * activation.scale));
-
-        const auto* packed_scales =
-            reinterpret_cast<const std::uint8_t*>(block.data() + 8U);
-        const __m256i t1 = _mm256_shuffle_epi8(
-            _mm256_cvtepi8_epi16(_mm_loadu_si128(
-                reinterpret_cast<const __m128i*>(packed_scales + 0U))),
-            scale_shuffle);
-        const __m256i t2 = _mm256_shuffle_epi8(
-            _mm256_cvtepi8_epi16(_mm_loadu_si128(
-                reinterpret_cast<const __m128i*>(packed_scales + 16U))),
-            scale_shuffle);
-        const __m256i t3 = _mm256_shuffle_epi8(
-            _mm256_cvtepi8_epi16(_mm_loadu_si128(
-                reinterpret_cast<const __m128i*>(packed_scales + 32U))),
-            scale_shuffle);
-        const __m256i t4 = _mm256_shuffle_epi8(
-            _mm256_cvtepi8_epi16(_mm_loadu_si128(
-                reinterpret_cast<const __m128i*>(packed_scales + 48U))),
-            scale_shuffle);
-        const __m256i s1 = _mm256_set_m128i(
-            _mm256_extracti128_si256(t3, 0),
-            _mm256_extracti128_si256(t1, 0));
-        const __m256i s2 = _mm256_set_m128i(
-            _mm256_extracti128_si256(t3, 1),
-            _mm256_extracti128_si256(t1, 1));
-        const __m256i s3 = _mm256_set_m128i(
-            _mm256_extracti128_si256(t4, 0),
-            _mm256_extracti128_si256(t2, 0));
-        const __m256i s4 = _mm256_set_m128i(
-            _mm256_extracti128_si256(t4, 1),
-            _mm256_extracti128_si256(t2, 1));
-
-        const __m256i activation_sums = _mm256_loadu_si256(
+    std::vector<R4ActivationBroadcasts> broadcast_activations(blocks_per_row);
+    for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
+        const auto& activation = activations[block_index];
+        auto& prepared = broadcast_activations[block_index];
+        prepared.scale = activation.scale;
+        const __m256i sums = _mm256_loadu_si256(
             reinterpret_cast<const __m256i*>(activation.sums.data()));
-        __m256i offset_sum = _mm256_setzero_si256();
-        offset_sum = _mm256_add_epi32(
-            offset_sum, _mm256_madd_epi16(
-                s1, _mm256_shuffle_epi32(activation_sums, 0x00)));
-        offset_sum = _mm256_add_epi32(
-            offset_sum, _mm256_madd_epi16(
-                s2, _mm256_shuffle_epi32(activation_sums, 0x55)));
-        offset_sum = _mm256_add_epi32(
-            offset_sum, _mm256_madd_epi16(
-                s3, _mm256_shuffle_epi32(activation_sums, 0xaa)));
-        offset_sum = _mm256_add_epi32(
-            offset_sum, _mm256_madd_epi16(
-                s4, _mm256_shuffle_epi32(activation_sums, 0xff)));
-        accumulator = _mm256_fmadd_ps(
-            negative_offset, _mm256_cvtepi32_ps(offset_sum), accumulator);
-
-        return R4PreparedBlock{
-            reinterpret_cast<const __m256i*>(block.data() + 328U),
-            reinterpret_cast<const __m256i*>(block.data() + 72U),
-            reinterpret_cast<const std::uint8_t*>(block.data() + 8U),
-            row_scales8,
-            activation.scale};
-    };
-
-    // The Q8_K vector is loaded and broadcast once, then consumed by both
-    // four-row weight groups. This replaces two identical activation loads
-    // and their four lane-broadcast shuffles on the output-head hot path.
-    const auto accumulate_group32 = [&](const R4PreparedBlock& state,
-                                        std::size_t group32,
-                                        const __m256i q8,
-                                        __m256& accumulator) {
-        const __m256i low1 = _mm256_loadu_si256(state.ql + group32 * 2U);
-        const __m256i low2 = _mm256_loadu_si256(state.ql + group32 * 2U + 1U);
-        const __m256i high = _mm256_loadu_si256(state.qh + group32);
-        const __m256i qx0 = _mm256_or_si256(
-            _mm256_and_si256(low1, low_nibble),
-            _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 4)));
-        const __m256i qx1 = _mm256_or_si256(
-            _mm256_and_si256(low2, low_nibble),
-            _mm256_and_si256(scale_nibble, high));
-        const __m256i qx2 = _mm256_or_si256(
-            _mm256_and_si256(_mm256_srli_epi16(low1, 4), low_nibble),
-            _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 2)));
-        const __m256i qx3 = _mm256_or_si256(
-            _mm256_and_si256(_mm256_srli_epi16(low2, 4), low_nibble),
-            _mm256_and_si256(scale_nibble, _mm256_srli_epi16(high, 2)));
-
-        const __m256i p01 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(qx0, _mm256_shuffle_epi32(q8, 0x00)),
-            _mm256_maddubs_epi16(qx1, _mm256_shuffle_epi32(q8, 0x55)));
-        const __m256i p23 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(qx2, _mm256_shuffle_epi32(q8, 0xaa)),
-            _mm256_maddubs_epi16(qx3, _mm256_shuffle_epi32(q8, 0xff)));
-        const __m256i dot_sum = _mm256_add_epi32(
-            _mm256_madd_epi16(one16, p01),
-            _mm256_madd_epi16(one16, p23));
-
-        const __m128i scale_bytes = _mm_loadl_epi64(
-            reinterpret_cast<const __m128i*>(state.scale_words + 8U * group32));
-        const __m256i scale_i32 = _mm256_cvtepi8_epi32(scale_bytes);
-        const __m256 scales = _mm256_mul_ps(
-            state.row_scales8,
-            _mm256_mul_ps(
-                _mm256_cvtepi32_ps(scale_i32),
-                _mm256_set1_ps(state.activation_scale)));
-        accumulator = _mm256_fmadd_ps(
-            scales, _mm256_cvtepi32_ps(dot_sum), accumulator);
-    };
-
-    for (std::size_t group = group_begin; group < group_end; group += 2U) {
-        const bool has_second_group = group + 1U < group_end;
-        if (has_second_group) {
-            static std::atomic_flag reported_q6k_pair = ATOMIC_FLAG_INIT;
-            if (!reported_q6k_pair.test_and_set(std::memory_order_relaxed)) {
-                std::fputs("NEW1_Q6K_R4_PAIRED_GROUPS=active\\n", stderr);
-            }
+        prepared.sums[0] = _mm256_shuffle_epi32(sums, 0x00);
+        prepared.sums[1] = _mm256_shuffle_epi32(sums, 0x55);
+        prepared.sums[2] = _mm256_shuffle_epi32(sums, 0xaa);
+        prepared.sums[3] = _mm256_shuffle_epi32(sums, 0xff);
+        for (std::size_t group32 = 0; group32 < 8U; ++group32) {
+            const __m256i q8 = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(
+                    activation.values.data() + group32 * 32U));
+            prepared.q8[group32][0] = _mm256_shuffle_epi32(q8, 0x00);
+            prepared.q8[group32][1] = _mm256_shuffle_epi32(q8, 0x55);
+            prepared.q8[group32][2] = _mm256_shuffle_epi32(q8, 0xaa);
+            prepared.q8[group32][3] = _mm256_shuffle_epi32(q8, 0xff);
         }
-        __m256 accumulator0 = _mm256_setzero_ps();
-        __m256 accumulator1 = _mm256_setzero_ps();
-        const std::size_t group_offset0 = group * r4_group_bytes;
-        const std::size_t group_offset1 =
-            has_second_group ? group_offset0 + r4_group_bytes : 0U;
+    }
+
+    for (std::size_t group = group_begin; group < group_end; ++group) {
+        __m256 accumulator = _mm256_setzero_ps();
+        const std::size_t group_offset = group * r4_group_bytes;
 
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
-            const auto& activation = activations[block_index];
+            const auto block = repacked.subspan(
+                group_offset + block_index * q6k_r4_block_bytes,
+                q6k_r4_block_bytes);
+            const auto& activation = broadcast_activations[block_index];
             if (activation.scale == 0.0F) continue;
 
-            const auto block0 = repacked.subspan(
-                group_offset0 + block_index * q6k_r4_block_bytes,
-                q6k_r4_block_bytes);
-            const auto state0 = prepare_block(block0, activation, accumulator0);
+            const __m128i half_scales = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(block.data() + q6k_r4_d_offset));
+            const __m128 row_scales = _mm_cvtph_ps(half_scales);
+            // Low and high 128-bit halves each contain the four row scales.
+            const __m256 row_scales8 = _mm256_set_m128(row_scales, row_scales);
+            const __m256 negative_offset = _mm256_mul_ps(
+                row_scales8, _mm256_set1_ps(-32.0F * activation.scale));
 
-            R4PreparedBlock state1{};
-            if (has_second_group) {
-                const auto block1 = repacked.subspan(
-                    group_offset1 + block_index * q6k_r4_block_bytes,
-                    q6k_r4_block_bytes);
-                state1 = prepare_block(block1, activation, accumulator1);
-            }
+            const auto* packed_scales =
+                reinterpret_cast<const std::uint8_t*>(block.data() + q6k_r4_scales_offset);
+            const __m256i t1 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 0U))),
+                scale_shuffle);
+            const __m256i t2 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 16U))),
+                scale_shuffle);
+            const __m256i t3 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 32U))),
+                scale_shuffle);
+            const __m256i t4 = _mm256_shuffle_epi8(
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(packed_scales + 48U))),
+                scale_shuffle);
+            const __m256i s1 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t3, 0),
+                _mm256_extracti128_si256(t1, 0));
+            const __m256i s2 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t3, 1),
+                _mm256_extracti128_si256(t1, 1));
+            const __m256i s3 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t4, 0),
+                _mm256_extracti128_si256(t2, 0));
+            const __m256i s4 = _mm256_set_m128i(
+                _mm256_extracti128_si256(t4, 1),
+                _mm256_extracti128_si256(t2, 1));
+
+            // Q6_K stores unsigned 0..63 values. Correct the -32 offset
+            // before accumulating the four output rows in SIMD lanes.
+            __m256i offset_sum = _mm256_setzero_si256();
+            offset_sum = _mm256_add_epi32(
+                offset_sum, _mm256_madd_epi16(s1, activation.sums[0]));
+            offset_sum = _mm256_add_epi32(
+                offset_sum, _mm256_madd_epi16(s2, activation.sums[1]));
+            offset_sum = _mm256_add_epi32(
+                offset_sum, _mm256_madd_epi16(s3, activation.sums[2]));
+            offset_sum = _mm256_add_epi32(
+                offset_sum, _mm256_madd_epi16(s4, activation.sums[3]));
+            accumulator = _mm256_fmadd_ps(
+                negative_offset, _mm256_cvtepi32_ps(offset_sum), accumulator);
+
+            const auto* ql = reinterpret_cast<const __m256i*>(
+                block.data() + q6k_r4_ql_offset);
+            const auto* qh = reinterpret_cast<const __m256i*>(
+                block.data() + q6k_r4_qh_offset);
+            const auto* scale_words = reinterpret_cast<const std::uint8_t*>(
+                block.data() + q6k_r4_scales_offset);
 
             for (std::size_t group32 = 0; group32 < 8U; ++group32) {
-                const __m256i q8 = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i*>(
-                        activation.values.data() + group32 * 32U));
-                accumulate_group32(state0, group32, q8, accumulator0);
-                if (has_second_group) {
-                    accumulate_group32(state1, group32, q8, accumulator1);
-                }
+                const __m256i low1 = _mm256_loadu_si256(ql + group32 * 2U);
+                const __m256i low2 = _mm256_loadu_si256(ql + group32 * 2U + 1U);
+                const __m256i high = _mm256_loadu_si256(qh + group32);
+                const __m256i qx0 = _mm256_or_si256(
+                    _mm256_and_si256(low1, low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 4)));
+                const __m256i qx1 = _mm256_or_si256(
+                    _mm256_and_si256(low2, low_nibble),
+                    _mm256_and_si256(scale_nibble, high));
+                const __m256i qx2 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low1, 4), low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 2)));
+                const __m256i qx3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(low2, 4), low_nibble),
+                    _mm256_and_si256(scale_nibble, _mm256_srli_epi16(high, 2)));
+
+                const __m256i p01 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(qx0, activation.q8[group32][0]),
+                    _mm256_maddubs_epi16(qx1, activation.q8[group32][1]));
+                const __m256i p23 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(qx2, activation.q8[group32][2]),
+                    _mm256_maddubs_epi16(qx3, activation.q8[group32][3]));
+                const __m256i dot_sum = _mm256_add_epi32(
+                    _mm256_madd_epi16(one16, p01),
+                    _mm256_madd_epi16(one16, p23));
+
+                const __m128i scale_bytes = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(scale_words + 8U * group32));
+                const __m256i scale_i32 = _mm256_cvtepi8_epi32(scale_bytes);
+                const __m256 scales = _mm256_mul_ps(
+                    row_scales8,
+                    _mm256_mul_ps(
+                        _mm256_cvtepi32_ps(scale_i32),
+                        _mm256_set1_ps(activation.scale)));
+                accumulator = _mm256_fmadd_ps(
+                    scales, _mm256_cvtepi32_ps(dot_sum), accumulator);
             }
         }
 
-        const __m128 result0 = _mm_add_ps(
-            _mm256_castps256_ps128(accumulator0),
-            _mm256_extractf128_ps(accumulator0, 1));
-        _mm_storeu_ps(output.data() + group * 4U, result0);
-        if (has_second_group) {
-            const __m128 result1 = _mm_add_ps(
-                _mm256_castps256_ps128(accumulator1),
-                _mm256_extractf128_ps(accumulator1, 1));
-            _mm_storeu_ps(output.data() + (group + 1U) * 4U, result1);
-        }
+        const __m128 four_row_result = _mm_add_ps(
+            _mm256_castps256_ps128(accumulator),
+            _mm256_extractf128_ps(accumulator, 1));
+        _mm_storeu_ps(output.data() + group * 4U, four_row_result);
     }
 }
 
