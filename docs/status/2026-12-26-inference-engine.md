@@ -366,3 +366,10 @@ Decode changed +0.32% on the short prompt and -0.59% on the long prompt. Both st
 The Qwen3.5 FFN profile attributes approximately 92 ms per 140-token prefill to SwiGLU across 24 layers (about 6.8% of total prefill). The current AVX2 implementation is a single-thread loop over approximately 12.0 million values per prompt, even though the surrounding matrix projections use the persistent four-worker CPU pool.
 
 The proposed candidate parallelizes independent 8-float AVX2 blocks through that existing pool above an 8,192-element threshold; smaller calls remain serial, and the vector math is unchanged. The paired acceptance gate requires +3% prefill in one prompt phase, no worse than -1% in the other phase, and no worse than -1% decode. Exact implementation and kill criteria are in the experiment ledger.
+
+
+## Parallel AVX2 SwiGLU — validation in progress
+
+Candidate `83acb0d` parallelizes large SwiGLU AVX2 batches across NEW_1's persistent four-worker pool, preserving the AVX2 sigmoid math and serial behavior for small calls. A 65,539-value scalar-reference test covers the parallel path, in-place reuse, extreme inputs and a 3-value tail.
+
+Full Windows correctness: [51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628). Paired short/long main-vs-candidate test: [51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737). Both are active. The runtime marker must appear before a candidate benchmark is considered valid; no promotion before the recorded performance gate passes.

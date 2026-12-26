@@ -303,3 +303,15 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Correctness: add an activation fixture large enough to cross the parallel threshold, including scalar tail, negative/positive extremes, in-place gate output, and comparison with scalar exponential reference. Run all five Qwen3.5 correctness suites.
 - Acceptance: one paired same-run main-vs-candidate Windows Release/AVX2 test on the exact Qwen model, 140- and 1,036-token prompts, four workers and identical token IDs. Require at least +3% prefill in one phase, no worse than -1% in the other, and no worse than -1% decode in either. Below +1% best prefill gain is rejection; 1–3% permits one repeat only. Main remains the protected fallback until the gate passes.
 - No source/test candidate or performance claim exists yet; this entry specifies the hypothesis only.
+
+
+### EXP-2026-12-26-PARALLEL-SWIGLU-AVX2 — implementation checkpoint
+
+- Candidate branch/commit: `experiment/parallel-swiglu-avx2-20261226` / `83acb0d801b49cc7ab541a8573470cbdb601430d`.
+- Runtime change: `swiglu_f32_avx2_fma` now partitions contiguous 8-float AVX2 blocks through the existing `CpuThreadPool` when input size is at least 8,192 values and multiple workers exist. It uses four chunks per worker, keeps small calls serial, and processes the final 0–7 scalar values after the parallel region. The sigmoid approximation and multiply order are unchanged.
+- Runtime marker required for paired measurement: `NEW1_PARALLEL_SWIGLU_AVX2=active`.
+- Added correctness fixture: 65,539 values (crosses the parallel threshold and leaves a 3-value scalar tail), scalar exponential reference, extreme positive/negative inputs, and in-place gate-output reuse.
+- Full Windows Release build and correctness: [run 51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628).
+- Authoritative paired main-vs-candidate short+long benchmark: [run 51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737). Both use the same verified model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, 4 workers, Release/AVX2 and identical 140/1,036-token prompt IDs; pinned llama.cpp is benchmarked on both token sequences.
+- Acceptance: +3% prefill in either phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either. Reject below +1%; 1–3% allows one controlled repeat only. No promotion unless correctness and paired gate pass.
+- At this checkpoint, both workflows are active and no pass/fail or speedup claim is made.
