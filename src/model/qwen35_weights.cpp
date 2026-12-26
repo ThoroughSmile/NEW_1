@@ -334,6 +334,95 @@ void Qwen35WeightStore::linear_concat(
     return;
 #endif
 
+    // Q4_K gate/up or paired projections: prepare the interleaved eight-row
+    // panels and decoded scale/min sidecars once, then share one Q8_Kx4
+    // activation pack across both GEMMs.
+    if (first->ggml_type == 12U && second->ggml_type == 12U
+        && batch_size >= 4U && batch_size % 4U == 0U
+        && input_features % 256U == 0U
+        && first_rows % 8U == 0U && second_rows % 8U == 0U) {
+        const auto key = std::make_pair(
+            std::string(first_weight_name), std::string(second_weight_name));
+        const auto first_payload = model_.tensor_payload(*first);
+        const auto second_payload = model_.tensor_payload(*second);
+        constexpr std::uint64_t max_panel_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+        auto panel_cached = q4k_interleaved8_pair_cache_.find(key);
+        if (panel_cached == q4k_interleaved8_pair_cache_.end()) {
+            if (first_payload.size() > std::numeric_limits<std::size_t>::max() - second_payload.size()) {
+                fallback();
+                return;
+            }
+            const std::size_t joined_bytes = first_payload.size() + second_payload.size();
+            if (q4k_interleaved8_cached_bytes_ > max_panel_cache_bytes
+                || joined_bytes > max_panel_cache_bytes - q4k_interleaved8_cached_bytes_) {
+                fallback();
+                return;
+            }
+            std::vector<std::byte> joined(joined_bytes);
+            ggml_q4_k_repack_rows_interleaved8_avx2(
+                first_payload, first_rows, input_features,
+                std::span<std::byte>(joined).first(first_payload.size()));
+            ggml_q4_k_repack_rows_interleaved8_avx2(
+                second_payload, second_rows, input_features,
+                std::span<std::byte>(joined).subspan(first_payload.size()));
+            auto inserted = q4k_interleaved8_pair_cache_.emplace(key, std::move(joined));
+            panel_cached = inserted.first;
+            if (inserted.second) q4k_interleaved8_cached_bytes_ += panel_cached->second.size();
+        }
+
+        auto meta_cached = q4k_panel_pair_meta_cache_.find(key);
+        if (meta_cached == q4k_panel_pair_meta_cache_.end()) {
+            constexpr std::size_t meta_bytes_per_group_block = 448U;
+            const std::size_t blocks_per_row = input_features / 256U;
+            const std::size_t first_groups = first_rows / 8U;
+            const std::size_t second_groups = second_rows / 8U;
+            if (first_groups > std::numeric_limits<std::size_t>::max() / blocks_per_row
+                || second_groups > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+                fallback();
+                return;
+            }
+            const std::size_t first_meta_blocks = first_groups * blocks_per_row;
+            const std::size_t second_meta_blocks = second_groups * blocks_per_row;
+            if (first_meta_blocks > std::numeric_limits<std::size_t>::max() / meta_bytes_per_group_block
+                || second_meta_blocks > std::numeric_limits<std::size_t>::max() / meta_bytes_per_group_block) {
+                fallback();
+                return;
+            }
+            const std::size_t first_meta_bytes = first_meta_blocks * meta_bytes_per_group_block;
+            const std::size_t second_meta_bytes = second_meta_blocks * meta_bytes_per_group_block;
+            if (first_meta_bytes > std::numeric_limits<std::size_t>::max() - second_meta_bytes) {
+                fallback();
+                return;
+            }
+            const std::size_t joined_meta_bytes = first_meta_bytes + second_meta_bytes;
+            if (q4k_panel_pair_meta_cached_bytes_ > max_panel_cache_bytes
+                || joined_meta_bytes > max_panel_cache_bytes - q4k_panel_pair_meta_cached_bytes_) {
+                fallback();
+                return;
+            }
+            std::vector<std::byte> joined_meta(joined_meta_bytes);
+            ggml_q4_k_build_interleaved8_meta_avx2(
+                first_payload, first_rows, input_features,
+                std::span<std::byte>(joined_meta).first(first_meta_bytes));
+            ggml_q4_k_build_interleaved8_meta_avx2(
+                second_payload, second_rows, input_features,
+                std::span<std::byte>(joined_meta).subspan(first_meta_bytes));
+            auto inserted = q4k_panel_pair_meta_cache_.emplace(key, std::move(joined_meta));
+            meta_cached = inserted.first;
+            if (inserted.second) q4k_panel_pair_meta_cached_bytes_ += meta_cached->second.size();
+        }
+
+        static std::atomic_flag reported_q4_panel = ATOMIC_FLAG_INIT;
+        if (!reported_q4_panel.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_Q4K_PANEL_4X8=active\n", stderr);
+        }
+        ggml_q4_k_matmul_interleaved8_4x8_f32_avx2(
+            panel_cached->second, meta_cached->second,
+            total_rows, input_features, input, batch_size, output);
+        return;
+    }
+
     // Mixed Q6_K/Q4_K recurrent-attention projections consume the same
     // normalized activation batch. Prepare Q8_K activations once and share
     // the result between the two format-specific tiled GEMMs.
