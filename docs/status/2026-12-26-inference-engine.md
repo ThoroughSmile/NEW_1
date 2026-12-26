@@ -100,3 +100,9 @@ The same-run paired workflow [51907947224](https://github.com/ThoroughSmile/NEW_
 ## GDN grouped-tile scheduler experiment: in progress
 
 Commit 9ad4c8c on `experiment/gdn-4row-tile-decode-20261226` keeps the four-row kernel math but groups eight adjacent tiles into one scheduled task. For the Qwen3.5 target shape, this exposes 64 tasks instead of 16 head-sized tasks or 512 single-tile tasks. The new candidate has passed source checkout; the full acceptance build and paired main/candidate benchmark are running as [51908550013](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550013) and [51908550054](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550054). No speedup is claimed until both finish.
+
+## GDN grouped eight-tile task A/B: no improvement
+
+The grouped 64-task candidate in commit 9ad4c8c passed the paired Windows build, verified-model check, matched prompt-ID check, and llama.cpp reference. Paired workflow [51908550054](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550054) measured main at 36.900 t/s short decode and the candidate at 36.757 t/s: **−0.39%**. Prefill was 107.10 vs. 107.47 t/s. This is effectively neutral, not a useful promotion. The independent full-model workflow [51908550013](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550013) has passed the build, all five correctness suites, and model verification; its matched full-model comparison is still running.
+
+Decision so far: do not merge the GDN scheduler candidate. Keep the main head-level schedule unless the independent full-model run demonstrates a clear material benefit in another phase.
