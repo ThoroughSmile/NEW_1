@@ -60,3 +60,18 @@ To remove hosted-runner variance from the two-accumulator candidate result, work
 ## Next direction
 
 Stop iterating on the Q6_K R4 accumulator chain. The paired test showed that the hand-scheduled two-chain variant is effectively neutral. The next work should target a larger layer-execution scheduling bottleneck, especially recurrent Gated DeltaNet decode: compare the current per-head scheduling against the existing independent four-row tile scheduling experiment, with a fresh matched full-model benchmark on current main as the control.
+
+## Final paired two-accumulator decision
+
+The corrected same-run A/B workflow [51907391506](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907391506) completed successfully. It built current main and the experimental candidate independently on one Windows runner, verified identical prompt-token IDs, used the same Qwen GGUF and four-thread AVX2/FMA settings, and compared both against one pinned llama.cpp run.
+
+| Engine | Short prefill | vs llama.cpp | Short decode | vs llama.cpp |
+|---|---:|---:|---:|---:|
+| Main control | 131.42 t/s | 60.27% | 44.276 t/s | 87.66% |
+| Two-accumulator candidate | 132.30 t/s | 60.67% | 44.460 t/s | 88.02% |
+
+**Paired short-decode improvement: +0.42%.** This is too small to be a useful performance win, and the category remains below 100%. Decision: reject commit c7e4c23 and leave it off main.
+
+## Next experiment: recurrent decode work scheduling
+
+Stop tuning the Q6_K R4 accumulator chain. The next isolated candidate changes only Gated DeltaNet decode scheduling from one task per head (16 tasks for the target shape) to one task per independent four-value-row tile (512 tasks). The kernel math remains unchanged. This exposes more scheduling granularity but may add overhead; paired full-model short-decode measurement is required before promotion.
