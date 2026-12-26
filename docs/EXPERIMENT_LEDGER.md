@@ -290,3 +290,16 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
   - Pinned llama.cpp: short prefill/decode 233.552/48.124 tok/s; long 233.574/46.022 tok/s.
 - Acceptance gate passed: at least +3% prefill in one phase, the other phase no worse than -1%, and decode in both phases no worse than -1%. The short-prompt improvement is material; long-prompt gain is small but positive and within the predeclared gate.
 - Promotion: the exact tested AVX2 nibble-unpack change was copied to `main`; no other candidate workflow or runtime changes were merged. The candidate branch and raw artifact remain the audit trail.
+
+
+### Planned candidate — EXP-2026-12-26-PARALLEL-SWIGLU-AVX2
+
+- Target: the standalone batched SwiGLU stage inside `run_feed_forward_batch`.
+- Profile evidence: the five-run Qwen3.5 FFN profile [51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257) attributes a median approximately 92 ms per 140-token prefill to SwiGLU across 24 layers, about 6.8% of the 1,352 ms prefill. This activation code is unchanged by the Q4_K panel-unpack promotion.
+- Work size: 24 layers × 3,584 FFN channels × 140 tokens = 12,042,240 gate/up pairs per prefill. `swiglu_f32_avx2_fma` currently walks all vector blocks on the caller thread, while the surrounding matrix projections use the four-worker persistent `CpuThreadPool`.
+- Proposed change: partition the existing 8-float AVX2 vector blocks across the persistent pool when at least 8,192 elements are present. Keep a serial AVX2 path below the threshold and process the final non-vector tail exactly once after the parallel region. The sigmoid/SwiGLU polynomial and multiplication order remain unchanged; no new threading mechanism or nested projection scheduling is added.
+- Expected effect: parallelize the 92 ms single-thread activation stage. A 2× effective speedup of that stage would save ~46 ms, about 3.4% of total prefill; this is a hypothesis, not a benchmark claim. CPU memory bandwidth and existing worker-pool contention may limit scaling.
+- Risks: the global worker pool serializes dispatches and is not reentrant. This call site is top-level in the batched FFN path; tests must ensure no nested call or concurrent pool dispatch. Output ranges must not overlap across chunks; exact in-place gate output reuse remains supported.
+- Correctness: add an activation fixture large enough to cross the parallel threshold, including scalar tail, negative/positive extremes, in-place gate output, and comparison with scalar exponential reference. Run all five Qwen3.5 correctness suites.
+- Acceptance: one paired same-run main-vs-candidate Windows Release/AVX2 test on the exact Qwen model, 140- and 1,036-token prompts, four workers and identical token IDs. Require at least +3% prefill in one phase, no worse than -1% in the other, and no worse than -1% decode in either. Below +1% best prefill gain is rejection; 1–3% permits one repeat only. Main remains the protected fallback until the gate passes.
+- No source/test candidate or performance claim exists yet; this entry specifies the hypothesis only.

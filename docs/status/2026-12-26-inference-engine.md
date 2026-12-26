@@ -359,3 +359,10 @@ The paired comparison passed its recorded gate ([run 51925335991](https://github
 | 1,036 tokens | 157.32 tok/s | 158.01 tok/s | **+0.44%** |
 
 Decode changed +0.32% on the short prompt and -0.59% on the long prompt. Both stayed within the 1% guardrail. The exact tested source change was promoted to main; no rejected graph or direct-dot Q6_K experiments were merged. Raw paired artifact: `17903786160`.
+
+
+## Next candidate — parallel AVX2 SwiGLU
+
+The Qwen3.5 FFN profile attributes approximately 92 ms per 140-token prefill to SwiGLU across 24 layers (about 6.8% of total prefill). The current AVX2 implementation is a single-thread loop over approximately 12.0 million values per prompt, even though the surrounding matrix projections use the persistent four-worker CPU pool.
+
+The proposed candidate parallelizes independent 8-float AVX2 blocks through that existing pool above an 8,192-element threshold; smaller calls remain serial, and the vector math is unchanged. The paired acceptance gate requires +3% prefill in one prompt phase, no worse than -1% in the other phase, and no worse than -1% decode. Exact implementation and kill criteria are in the experiment ledger.
