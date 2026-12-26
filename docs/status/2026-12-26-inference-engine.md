@@ -437,3 +437,52 @@ The single permitted median-based repeat is running in [51932551191](https://git
 ## Controlled repeat workflow correction
 
 The first median-repeat attempt [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191) successfully built both binaries and verified the model, but the shell loop failed before launching inference because an escaped array variable was treated literally. No model measurements were collected. The workflow-only correction is `cd852326ebc7afb4220ec9a9da38b5f35e2221b0`; the kernel source is unchanged. The one authorized measurement repeat remains pending.
+
+
+---
+
+# Status correction and execution checkpoint — 26 December 2026
+
+## Q6_K AVX2 panel bias-sum — final rejection
+
+The one permitted controlled repeat completed its model runs, token-ID checks, candidate-path marker checks, and median comparisons in [run 51932935128](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932935128). The workflow conclusion is **failure because the acceptance gate rejected the candidate**, not because the build or measurement failed.
+
+| Metric | Main median | Candidate median | Change |
+|---|---:|---:|---:|
+| Short prefill | 206.80 tok/s | 211.22 tok/s | **+2.14%** |
+| Long prefill | 206.67 tok/s | 207.46 tok/s | **+0.38%** |
+| Short decode | — | — | +0.22% |
+| Long decode | — | — | +0.44% |
+
+The prefill target was +3% in at least one prompt phase, with no worse than -1% in any required phase. Neither prefill phase reached +3%. The single allowed repeat is consumed. Candidate source `ce5fcb4b52e86c49849cbeeecf845a93d630aee5` remains off main and is closed: no more variants, repeats, or workflow repairs for this candidate.
+
+The run's measured median samples were:
+- Short main: 206.03, 207.28, 206.80 tok/s; candidate: 211.22, 212.27, 210.70 tok/s.
+- Long main: 207.60, 206.51, 206.67 tok/s; candidate: 207.71, 207.46, 206.91 tok/s.
+
+## Current verified runtime checkpoint — promoted Q4_K panel unpack
+
+The +10.90% short-prefill improvement from the Q4_K AVX2 panel-unpack change remains in the mainline source. It is a paired gain against the immediately preceding NEW_1 build, not a claim that NEW_1 exceeds llama.cpp. The same accepted change delivered +0.44% long prefill, +0.32% short decode, and -0.59% long decode against its paired main control, all within the declared guardrail. The exact tested change was promoted; see [paired run 51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991).
+
+The latest available four-phase full-model comparison on that promoted source is [run 51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853), using the verified Qwen3.5 0.8B Q4_K_M model, four CPU workers, AVX2/FMA, and matched llama.cpp prompts:
+
+| End-to-end category | NEW_1 / llama.cpp | Gap to parity |
+|---|---:|---:|
+| Short prefill | 63.98% | 36.02 percentage points |
+| Short decode | **86.40%** | **13.60 percentage points** |
+| Long prefill | 62.98% | 37.02 percentage points |
+| Long decode | 69.88% | 30.12 percentage points |
+
+**Four-phase geometric mean: 70.23%. Best category: short decode at 86.40%.** No category has reached 100%.
+
+Since protected runtime baseline `4d8e78e0a7e1f47d674b55018f027146ec1fd1f3`, one validated runtime optimization has been promoted: Q4_K AVX2 tiled-panel nibble unpack. The 46 commits in the broader mainline history are not 46 runtime improvements; most are experiment records, status, workflow, or test changes. The latest Q6_K bias-sum experiment added no runtime change to main.
+
+## Process correction — unqualified Q4_K CPU_REPACK proposal withdrawn
+
+A proposed opt-in Q4_K gate/up CPU_REPACK route was started before a written estimate of its end-to-end upside and before the required four-category critical-path evidence was assembled. That did not satisfy the mandatory experiment-selection rules. The candidate was not validated, no workflow was committed or launched, no benchmark was run, and no runtime code was promoted. Its branch ref was reset to current main. The proposal is withdrawn and must not be counted as progress or resumed without new profile evidence and a quantified hypothesis.
+
+## Mandatory next step
+
+Do not begin another kernel-level or projection-backend variant yet. First complete one current-main end-to-end operator/layer profile covering short prefill, long prefill, short decode, and long decode. Rank the dominant costs by contribution to each complete phase, distinguish compute from activation/weight movement and scheduling overhead where instrumentation allows, and select one structural execution change only if the profile supports a plausible +3% end-to-end gain in a named category while protecting the other required phases within -1%.
+
+The next candidate must have one written quantified hypothesis before implementation, one implementation attempt, focused correctness, and one same-run paired median A/B against main. Rejected kernel families in this report and the experiment ledger remain closed unless new measurements identify a materially different critical path.
