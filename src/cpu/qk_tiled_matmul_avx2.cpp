@@ -1342,16 +1342,38 @@ void unpack_q6k_panel(
         auto* row_scales = tile.scales + row * 16U;
         auto* row_corrections = tile.mins + row * 16U;
         std::fill_n(row_corrections, 16U, 0);
-        for (std::size_t subblock = 0; subblock < 16U; ++subblock) {
-            const auto scale = static_cast<std::int32_t>(
-                std::bit_cast<std::int8_t>(scales[subblock]));
-            row_scales[subblock] = scale;
-            const auto* quantized = q + subblock * 16U;
-            std::int32_t centered_sum = 0;
-            for (std::size_t element = 0; element < 16U; ++element) {
-                centered_sum += static_cast<std::int32_t>(quantized[element]) - 32;
-            }
-            bias_correction += 128 * scale * centered_sum;
+        static std::atomic_flag reported_q6k_bias_sum_avx2 = ATOMIC_FLAG_INIT;
+        if (!reported_q6k_bias_sum_avx2.test_and_set(std::memory_order_relaxed)) {
+            std::fputs("NEW1_Q6K_PANEL_BIAS_SUM_AVX2=active\n", stderr);
+        }
+
+        // The decoded Q6_K panel stores unsigned 6-bit values (0..63).
+        // One AVX2 PSADBW reduction sums two adjacent 16-value subblocks:
+        // its four 8-byte partials form the exact sums of bytes [0..15]
+        // and [16..31]. This replaces 16 scalar reductions per weight block
+        // without changing the integer correction or its rounding behavior.
+        const __m256i zero_bytes = _mm256_setzero_si256();
+        alignas(32) std::uint64_t partial_sums[4];
+        for (std::size_t pair = 0; pair < 8U; ++pair) {
+            const __m256i quantized = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(q + pair * 32U));
+            const __m256i sum8 = _mm256_sad_epu8(quantized, zero_bytes);
+            _mm256_store_si256(
+                reinterpret_cast<__m256i*>(partial_sums), sum8);
+
+            const std::int32_t first_sum = static_cast<std::int32_t>(
+                partial_sums[0] + partial_sums[1]);
+            const std::int32_t second_sum = static_cast<std::int32_t>(
+                partial_sums[2] + partial_sums[3]);
+            const std::int32_t first_scale = static_cast<std::int32_t>(
+                std::bit_cast<std::int8_t>(scales[pair * 2U]));
+            const std::int32_t second_scale = static_cast<std::int32_t>(
+                std::bit_cast<std::int8_t>(scales[pair * 2U + 1U]));
+            row_scales[pair * 2U] = first_scale;
+            row_scales[pair * 2U + 1U] = second_scale;
+
+            bias_correction += 128 * first_scale * (first_sum - 512);
+            bias_correction += 128 * second_scale * (second_sum - 512);
         }
         row_corrections[0] = bias_correction;
     }
