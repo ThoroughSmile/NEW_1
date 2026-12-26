@@ -436,3 +436,28 @@ The next required measurement is one current-main operator/layer profile across 
 - Required correctness: compare cached decode against the existing repack-per-step reference around 64-token panel boundaries (63/64/65, 127/128/129, longer tails), and verify reset/new-prefill invalidation.
 - Required performance: one same-run main/candidate Windows Release/AVX2 A/B, exact model and prompt-token fingerprints, four workers, five measured samples/medians. Long decode must improve ≥3%; short decode and both prefill categories may not regress more than 1%.
 - No implementation has been tested yet. If the candidate misses the gate, close the line without parameter or tile-size variants.
+
+
+---
+
+## EXP-2026-12-26-ATTENTION-PERSISTENT-KV-PANELS — implementation checkpoint
+
+**Selection evidence:** current-main four-phase operator/layer profiles [51998647996](https://github.com/ThoroughSmile/NEW_1/actions/runs/51998647996) and [51999470104](https://github.com/ThoroughSmile/NEW_1/actions/runs/51999470104). At long context, the six full-attention layers average 10.886 ms per model forward; the attention calculation itself averages 7.396 ms, versus 0.799 ms at short context. The existing AVX2 decode route re-transposes and copies the full K/V prefix into temporary panels for every generated token.
+
+**Hypothesis:** persist transposed K panels per full-attention layer, append only the latest K row on each token, and read V directly from the current KV cache. At 1,036 tokens the old path rearranges about 25.5 MB of K+V per model forward across six attention layers (~0.8 GB over 32 decode tokens). Target: save at least ~0.9 ms per long-context forward (~12% of measured attention time), which corresponds to the required ≥3% improvement over the 33.484 tok/s long-decode baseline from [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853).
+
+**Scope is limited:** no change to dot4, four-head grouping, online softmax, GDN, projection kernels, tile widths, task granularity or float arithmetic. The portable fallback remains available. Packed K state is invalidated on reset and before a new prefill.
+
+**Candidate branch:** \`experiment/attention-persistent-kv-panels-20261226\`.
+
+**Runtime/test commits:** \`4277fe60da4c31c8430e23d3cef44d018bb68ff1\`, \`e944d850d80038367c04bd6b607d42821343e473\`, \`eb0f56009f53cf0a283eb0136266f61a7c065f0c\`, \`16af90a1dd87dd984696a3966d086eb8c669376b\`, \`9e2b75e1ac106f2b3f0cb763287de4fa822d6f36\`.
+
+Focused tests compare persistent decode against full-prefix repacking through positions 0–130 (including both 64-token panel boundaries), after cache invalidation, and at positions 1,035 and 1,036. The layer-state test verifies reset invalidates the persistent K cache.
+
+**Authoritative paired workflow:** [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513), workflow commit \`a9c69266e1dcfd278c4f966410979bdb60c800bd\`. It builds main and candidate on the same Windows runner, runs focused correctness tests, then five fresh pairs per prompt length in alternating engine order. Prompt IDs, four workers, 32 decode steps and the candidate marker are checked. Pinned llama.cpp is benchmarked against those exact IDs.
+
+**Acceptance:** long decode ≥ +3% versus main; short decode, short prefill and long prefill ≥ 99% of main. Compare medians. If the candidate misses, close it without changing tile size, cache block width, softmax, or scheduling as a follow-up variant.
+
+**Status at this record:** build step is active; no correctness, activation, performance or promotion result exists. The candidate stays off \`main\`.
+
+**CI overhead note:** broad existing push triggers launched redundant generic runs for intermediate source commits: \`52000334956\`, \`52000363219\`, \`52000412992\`, \`52000460810\`, \`52000623836\`. They are not acceptance results. Do not create more candidate source commits until paired run 52000806513 finishes; batch any required fixes into one commit.
