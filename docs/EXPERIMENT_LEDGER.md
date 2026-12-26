@@ -472,3 +472,17 @@ Dedicated paired run [52000806513](https://github.com/ThoroughSmile/NEW_1/action
 - Five fresh short and long paired inference processes per engine are still running. Prompt-ID/activation-marker validation, pinned llama.cpp measurements and performance gate remain pending.
 
 The source passed compilation and focused correctness. No performance result or promotion decision is available yet. Do not create another candidate variant or repeat this workflow.
+
+
+## EXP-2026-12-26-ATTENTION-PERSISTENT-KV-PANELS — first paired result; llama helper blocked
+
+- Paired run [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513), candidate head `a9c69266e1dcfd278c4f966410979bdb60c800bd), compared main control `2f5864b2595d270209234f056eadfa0463da67f9` with the candidate.
+- Both builds passed; focused attention and layer correctness tests passed. Five fresh alternating-order matched pairs per context completed. The log-validation step confirmed exact prompt IDs (140 and 1,036 tokens), four workers, 32 decode steps and candidate cache activation.
+- Medians reconstructed from the run logs:
+  - Short prefill: main 163.72, candidate 158.43 tok/s (**-3.23%**).
+  - Long prefill: main 154.79, candidate 150.45 tok/s (**-2.81%**).
+  - Short decode: main 45.540, candidate 45.971 tok/s (**+0.95%**).
+  - Long decode: main 35.770, candidate 43.734 tok/s (**+22.26%**).
+- The KV design delivered a substantial long-decode gain against main, but the candidate misses the required no-worse-than-1% floor in both prefill categories. It is **not accepted and must not be promoted**.
+- The run failed at the pinned llama.cpp reference step because the cached clone already had a Git `origin`, while `tools/benchmark_llama_cpp.py` unconditionally ran `git remote add origin`. Therefore no same-run llama.cpp relative ratios or uploaded artifacts exist. The custom A/B samples remain in the job log; this infrastructure failure must not be described as a performance failure.
+- Next: inspect why both prefill medians are consistently slower before any runtime-source change. Make the benchmark helper's remote setup idempotent before another reference benchmark. No repeated kernel experiments, no panel/tile-width variants, and no promotion until all four phase gates pass.
