@@ -2485,4 +2485,373 @@ void ggml_q4_k_matmul_interleaved8_f32_avx2(
     }
 }
 
+
+namespace {
+
+struct Q4KInterleavedBlock8Meta {
+    float d[8]{};
+    float dmin[8]{};
+    std::int16_t scales[192]{};
+};
+static_assert(sizeof(Q4KInterleavedBlock8Meta) == 448U);
+
+inline __m256i q4k_panel_broadcast_q8(const std::int64_t* value) noexcept {
+    return _mm256_broadcastq_epi64(
+        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(value)));
+}
+
+inline __m256 q4k_panel_row_sum(
+    __m256i low,
+    __m256i high,
+    __m256i scales) noexcept {
+    return _mm256_cvtepi32_ps(
+        _mm256_madd_epi16(_mm256_hadd_epi16(low, high), scales));
+}
+
+void q4k_panel_gemm_one_group(
+    const Q4KInterleavedBlock8* weights,
+    const Q4KInterleavedBlock8Meta* meta,
+    const Q8KInterleavedBlock4* activations,
+    std::size_t blocks_per_row,
+    std::size_t output_group,
+    std::size_t token_group,
+    std::size_t batch_size,
+    float* output) noexcept {
+    const Q4KInterleavedBlock8* b_ptr = weights + output_group * blocks_per_row;
+    const Q4KInterleavedBlock8Meta* meta_ptr = meta + output_group * blocks_per_row;
+    const Q8KInterleavedBlock4* a_ptr =
+        activations + token_group * blocks_per_row;
+
+    const __m256i nibble_mask = _mm256_set1_epi8(0x0f);
+    const __m256i column_permutation =
+        _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    __m256 min0 = _mm256_setzero_ps();
+    __m256 min1 = _mm256_setzero_ps();
+    __m256 min2 = _mm256_setzero_ps();
+    __m256 min3 = _mm256_setzero_ps();
+
+    for (std::size_t block = 0; block < blocks_per_row; ++block) {
+        const __m256 col_scale = _mm256_permutevar8x32_ps(
+            _mm256_loadu_ps(meta_ptr[block].d), column_permutation);
+        const __m128 row_scale4 = _mm_loadu_ps(a_ptr[block].d);
+        const __m256 row_scale = _mm256_set_m128(row_scale4, row_scale4);
+        const __m256 cs0 = _mm256_mul_ps(col_scale, _mm256_shuffle_ps(row_scale, row_scale, 0));
+        const __m256 cs1 = _mm256_mul_ps(col_scale, _mm256_shuffle_ps(row_scale, row_scale, 85));
+        const __m256 cs2 = _mm256_mul_ps(col_scale, _mm256_shuffle_ps(row_scale, row_scale, 170));
+        const __m256 cs3 = _mm256_mul_ps(col_scale, _mm256_shuffle_ps(row_scale, row_scale, 255));
+
+        const std::uint8_t* qs = b_ptr[block].qs;
+        const std::int8_t* aqs = a_ptr[block].qs;
+        const std::int16_t* scale_ptr = meta_ptr[block].scales;
+
+        for (std::size_t pair = 0; pair < 4; ++pair) {
+            // Low nibble of the first Q4_K sub-block.
+            const std::uint8_t* q = qs;
+            const std::int64_t* a = reinterpret_cast<const std::int64_t*>(aqs);
+            __m256i r0123 = _mm256_and_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), nibble_mask);
+            __m256i r4567 = _mm256_and_si256(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32)), nibble_mask);
+
+            __m256i i0a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a));
+            __m256i i0b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a));
+            __m256i i1a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 1));
+            __m256i i1b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 1));
+            __m256i i2a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 2));
+            __m256i i2b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 2));
+            __m256i i3a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 3));
+            __m256i i3b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 3));
+            q += 64;
+            a += 4;
+
+            for (std::size_t step = 1; step < 4; ++step) {
+                r0123 = _mm256_and_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), nibble_mask);
+                r4567 = _mm256_and_si256(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32)), nibble_mask);
+                i0a = _mm256_add_epi16(i0a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a)));
+                i0b = _mm256_add_epi16(i0b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a)));
+                i1a = _mm256_add_epi16(i1a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 1)));
+                i1b = _mm256_add_epi16(i1b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 1)));
+                i2a = _mm256_add_epi16(i2a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 2)));
+                i2b = _mm256_add_epi16(i2b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 2)));
+                i3a = _mm256_add_epi16(i3a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 3)));
+                i3b = _mm256_add_epi16(i3b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 3)));
+                q += 64;
+                a += 4;
+            }
+
+            const __m256i scales_lo =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale_ptr));
+            acc0 = _mm256_fmadd_ps(q4k_panel_row_sum(i0a, i0b, scales_lo), cs0, acc0);
+            acc1 = _mm256_fmadd_ps(q4k_panel_row_sum(i1a, i1b, scales_lo), cs1, acc1);
+            acc2 = _mm256_fmadd_ps(q4k_panel_row_sum(i2a, i2b, scales_lo), cs2, acc2);
+            acc3 = _mm256_fmadd_ps(q4k_panel_row_sum(i3a, i3b, scales_lo), cs3, acc3);
+
+            // High nibble of the same packed Q4_K bytes. The Q8 pointer now
+            // addresses the second 32-value sub-block for each activation row.
+            q = qs;
+            r0123 = _mm256_and_si256(
+                _mm256_srli_epi16(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), 4),
+                nibble_mask);
+            r4567 = _mm256_and_si256(
+                _mm256_srli_epi16(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32)), 4),
+                nibble_mask);
+
+            i0a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a));
+            i0b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a));
+            i1a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 1));
+            i1b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 1));
+            i2a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 2));
+            i2b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 2));
+            i3a = _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 3));
+            i3b = _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 3));
+            q += 64;
+            a += 4;
+
+            for (std::size_t step = 1; step < 4; ++step) {
+                r0123 = _mm256_and_si256(
+                    _mm256_srli_epi16(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), 4),
+                    nibble_mask);
+                r4567 = _mm256_and_si256(
+                    _mm256_srli_epi16(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32)), 4),
+                    nibble_mask);
+                i0a = _mm256_add_epi16(i0a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a)));
+                i0b = _mm256_add_epi16(i0b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a)));
+                i1a = _mm256_add_epi16(i1a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 1)));
+                i1b = _mm256_add_epi16(i1b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 1)));
+                i2a = _mm256_add_epi16(i2a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 2)));
+                i2b = _mm256_add_epi16(i2b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 2)));
+                i3a = _mm256_add_epi16(i3a, _mm256_maddubs_epi16(r0123, q4k_panel_broadcast_q8(a + 3)));
+                i3b = _mm256_add_epi16(i3b, _mm256_maddubs_epi16(r4567, q4k_panel_broadcast_q8(a + 3)));
+                q += 64;
+                a += 4;
+            }
+
+            const __m256i scales_hi =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale_ptr + 16));
+            acc0 = _mm256_fmadd_ps(q4k_panel_row_sum(i0a, i0b, scales_hi), cs0, acc0);
+            acc1 = _mm256_fmadd_ps(q4k_panel_row_sum(i1a, i1b, scales_hi), cs1, acc1);
+            acc2 = _mm256_fmadd_ps(q4k_panel_row_sum(i2a, i2b, scales_hi), cs2, acc2);
+            acc3 = _mm256_fmadd_ps(q4k_panel_row_sum(i3a, i3b, scales_hi), cs3, acc3);
+
+            qs += 256;
+            aqs += 256;
+            scale_ptr += 48;
+        }
+
+        __m256i min_acc0 = _mm256_setzero_si256();
+        __m256i min_acc1 = _mm256_setzero_si256();
+        __m256i min_acc2 = _mm256_setzero_si256();
+        __m256i min_acc3 = _mm256_setzero_si256();
+        const std::int16_t* bs = a_ptr[block].bsums;
+        const std::int16_t* mins = meta_ptr[block].scales + 32;
+        for (std::size_t pair = 0; pair < 4; ++pair) {
+            const __m256i bsums =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bs));
+            const __m128i bsum_h = _mm_hadd_epi16(
+                _mm256_castsi256_si128(bsums),
+                _mm256_extractf128_si256(bsums, 1));
+            const __m256i bsum_dup = _mm256_set_m128i(bsum_h, bsum_h);
+            const __m256i mins01 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins));
+            min_acc0 = _mm256_add_epi32(
+                min_acc0, _mm256_madd_epi16(_mm256_shuffle_epi32(bsum_dup, 0), mins01));
+            min_acc1 = _mm256_add_epi32(
+                min_acc1, _mm256_madd_epi16(_mm256_shuffle_epi32(bsum_dup, 85), mins01));
+            min_acc2 = _mm256_add_epi32(
+                min_acc2, _mm256_madd_epi16(_mm256_shuffle_epi32(bsum_dup, 170), mins01));
+            min_acc3 = _mm256_add_epi32(
+                min_acc3, _mm256_madd_epi16(_mm256_shuffle_epi32(bsum_dup, 255), mins01));
+            bs += 16;
+            mins += 48;
+        }
+
+        const __m256 col_dmin = _mm256_loadu_ps(meta_ptr[block].dmin);
+        const __m256 min_scale0 =
+            _mm256_mul_ps(col_dmin, _mm256_shuffle_ps(row_scale, row_scale, 0));
+        const __m256 min_scale1 =
+            _mm256_mul_ps(col_dmin, _mm256_shuffle_ps(row_scale, row_scale, 85));
+        const __m256 min_scale2 =
+            _mm256_mul_ps(col_dmin, _mm256_shuffle_ps(row_scale, row_scale, 170));
+        const __m256 min_scale3 =
+            _mm256_mul_ps(col_dmin, _mm256_shuffle_ps(row_scale, row_scale, 255));
+        min0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(min_acc0), min_scale0, min0);
+        min1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(min_acc1), min_scale1, min1);
+        min2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(min_acc2), min_scale2, min2);
+        min3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(min_acc3), min_scale3, min3);
+    }
+
+    const __m256 output_tile[4] = {
+        _mm256_sub_ps(_mm256_permutevar8x32_ps(acc0, column_permutation), min0),
+        _mm256_sub_ps(_mm256_permutevar8x32_ps(acc1, column_permutation), min1),
+        _mm256_sub_ps(_mm256_permutevar8x32_ps(acc2, column_permutation), min2),
+        _mm256_sub_ps(_mm256_permutevar8x32_ps(acc3, column_permutation), min3)
+    };
+    q4k_store_output_4x8_avx2(
+        output, batch_size, output_group * 8U, token_group * 4U, output_tile);
+}
+
+void validate_q4k_interleaved8_meta(
+    std::size_t rows,
+    std::size_t columns,
+    std::size_t supplied_bytes) {
+    if (rows == 0U || rows % 8U != 0U || columns == 0U || columns % 256U != 0U) {
+        throw std::invalid_argument("Q4_K interleaved metadata dimensions are invalid.");
+    }
+    const std::size_t groups = rows / 8U;
+    const std::size_t blocks = columns / 256U;
+    if (groups > std::numeric_limits<std::size_t>::max() / blocks
+        || groups * blocks > std::numeric_limits<std::size_t>::max()
+            / sizeof(Q4KInterleavedBlock8Meta)
+        || supplied_bytes != groups * blocks * sizeof(Q4KInterleavedBlock8Meta)) {
+        throw std::invalid_argument("Q4_K interleaved metadata storage size is invalid.");
+    }
+}
+
+} // namespace
+
+void ggml_q4_k_build_interleaved8_meta_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<std::byte> meta_output) {
+    if (rows == 0U || rows % 8U != 0U || columns == 0U || columns % 256U != 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns) {
+        throw std::invalid_argument("Q4_K interleaved metadata source dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(12U, rows * columns);
+    if (!required || encoded.size() != *required) {
+        throw std::invalid_argument("Q4_K interleaved metadata source payload size is invalid.");
+    }
+    validate_q4k_interleaved8_meta(rows, columns, meta_output.size());
+
+    constexpr std::array<std::size_t, 16> scale_order{
+        0, 0, 1, 1, 4, 4, 5, 5, 2, 2, 3, 3, 6, 6, 7, 7};
+    constexpr std::size_t row_bytes = 144U;
+    const std::size_t blocks_per_row = columns / 256U;
+    auto* destination = reinterpret_cast<Q4KInterleavedBlock8Meta*>(meta_output.data());
+
+    for (std::size_t group = 0; group < rows / 8U; ++group) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            auto& target = destination[group * blocks_per_row + block];
+            std::array<std::uint8_t, 8> scales{};
+            std::array<std::uint8_t, 8> mins{};
+
+            for (std::size_t row = 0; row < 8U; ++row) {
+                const std::size_t offset = (group * 8U + row) * columns / 256U * row_bytes
+                    + block * row_bytes;
+                target.d[row] = q4_half_to_float(q4_u16(encoded, offset));
+                target.dmin[row] = q4_half_to_float(q4_u16(encoded, offset + 2U));
+            }
+
+            for (std::size_t pair = 0; pair < 4U; ++pair) {
+                std::int16_t* scale_lo = target.scales + pair * 48U;
+                std::int16_t* scale_hi = scale_lo + 16U;
+                std::int16_t* pair_mins = scale_lo + 32U;
+                for (std::size_t half = 0; half < 2U; ++half) {
+                    const std::size_t sub_block = pair * 2U + half;
+                    for (std::size_t row = 0; row < 8U; ++row) {
+                        const std::size_t offset = (group * 8U + row) * columns / 256U * row_bytes
+                            + block * row_bytes + 4U;
+                        std::uint8_t scale = 0, minimum = 0;
+                        q4_get_scale_min(
+                            static_cast<int>(sub_block),
+                            encoded.subspan(offset, 12U), scale, minimum);
+                        scales[row] = scale;
+                        mins[row] = minimum;
+                    }
+                    std::int16_t* packed = half == 0U ? scale_lo : scale_hi;
+                    for (std::size_t lane = 0; lane < 16U; ++lane) {
+                        packed[lane] = static_cast<std::int16_t>(scales[scale_order[lane]]);
+                    }
+                    for (std::size_t row = 0; row < 8U; ++row) {
+                        pair_mins[row * 2U + half] = static_cast<std::int16_t>(mins[row]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_q4_k_matmul_interleaved8_4x8_f32_avx2(
+    std::span<const std::byte> interleaved,
+    std::span<const std::byte> meta,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    const std::size_t max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (rows == 0U || rows % 8U != 0U
+        || columns == 0U || columns % 256U != 0U
+        || batch_size == 0U || batch_size % 4U != 0U
+        || rows > max_int || columns > max_int || batch_size > max_int
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q4_K interleaved 4x8 GEMM dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(12U, rows * columns);
+    if (!required || interleaved.size() != *required) {
+        throw std::invalid_argument("Q4_K interleaved 4x8 GEMM weight payload size is invalid.");
+    }
+    validate_q4k_interleaved8_meta(rows, columns, meta.size());
+
+    const std::size_t blocks_per_row = columns / 256U;
+    const std::size_t row_groups = rows / 8U;
+    const std::size_t token_groups = batch_size / 4U;
+    if (token_groups > std::numeric_limits<std::size_t>::max() / blocks_per_row) {
+        throw std::invalid_argument("Q4_K interleaved 4x8 activation dimensions overflow size_t.");
+    }
+
+    std::vector<Q8KInterleavedBlock4> activations(token_groups * blocks_per_row);
+    alignas(32) std::array<float, 1024> token_major_tile{};
+    for (std::size_t group = 0; group < token_groups; ++group) {
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            q4k_transpose_feature_major_x4(
+                input, batch_size, group * 4U, block * 256U,
+                token_major_tile.data());
+            q4k_quantize_q8k_4x8_avx2(
+                token_major_tile.data(),
+                &activations[group * blocks_per_row + block],
+                256U);
+        }
+    }
+
+    const auto* weights = reinterpret_cast<const Q4KInterleavedBlock8*>(interleaved.data());
+    const auto* metadata = reinterpret_cast<const Q4KInterleavedBlock8Meta*>(meta.data());
+    auto& pool = CpuThreadPool::instance();
+    const std::size_t operations = rows * columns * batch_size;
+    const auto run_output_groups = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t output_group = begin; output_group < end; ++output_group) {
+            for (std::size_t token_group = 0; token_group < token_groups; ++token_group) {
+                q4k_panel_gemm_one_group(
+                    weights, metadata, activations.data(), blocks_per_row,
+                    output_group, token_group, batch_size, output.data());
+            }
+        }
+    };
+    if (operations >= 750'000U && row_groups >= pool.concurrency() * 2U) {
+        const std::size_t grain = std::max<std::size_t>(
+            1U, (row_groups + pool.concurrency() * 4U - 1U)
+                / (pool.concurrency() * 4U));
+        pool.parallel_for(row_groups, grain, run_output_groups);
+    } else {
+        run_output_groups(0U, row_groups);
+    }
+}
+
+
 } // namespace inference
