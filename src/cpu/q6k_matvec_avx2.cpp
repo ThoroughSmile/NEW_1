@@ -1071,6 +1071,12 @@ void q6k_rows_r4_q8k(
 
     for (std::size_t group = group_begin; group < group_end; group += 2U) {
         const bool has_second_group = group + 1U < group_end;
+        if (has_second_group) {
+            static std::atomic_flag reported_q6k_pair = ATOMIC_FLAG_INIT;
+            if (!reported_q6k_pair.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_Q6K_R4_PAIRED_GROUPS=active\\n", stderr);
+            }
+        }
         __m256 accumulator0 = _mm256_setzero_ps();
         __m256 accumulator1 = _mm256_setzero_ps();
         const std::size_t group_offset0 = group * r4_group_bytes;
