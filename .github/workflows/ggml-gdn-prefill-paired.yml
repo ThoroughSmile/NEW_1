@@ -1,0 +1,278 @@
+name: Paired main vs upstream ggml GDN prefill
+
+on:
+  push:
+    branches:
+      - experiment/upstream-ggml-gdn-prefill-20261226
+    paths:
+      - ".github/workflows/ggml-gdn-prefill-paired.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ggml-gdn-prefill-paired
+  cancel-in-progress: true
+
+jobs:
+  paired-gdn:
+    name: Correctness and paired four-phase upstream GDN A/B
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          submodules: recursive
+
+      - name: Checkout current main control
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: control
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore pinned llama.cpp benchmark cache
+        uses: actions/cache@v4
+        with:
+          path: llama-cpp-baseline
+          key: custom-cpu-vs-llama-windows-d0a75b311e636c2aee571ba7ef0b555a60370523-avx2-v1
+
+      - name: Configure control OFF and candidate ON
+        shell: pwsh
+        run: |
+          $common = @(
+            "-A", "x64",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERENCE_ENABLE_VULKAN=OFF",
+            "-DINFERENCE_ENABLE_AVX2=ON",
+            "-DINFERENCE_BUILD_TESTS=ON",
+            "-DINFERENCE_BUILD_RUNTIME=ON",
+            "-DINFERENCE_BUILD_BENCHMARKS=OFF",
+            "-DINFERENCE_ENABLE_WEIGHT_PROFILING=OFF",
+            "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON",
+            "-DINFERENCE_USE_GGML_CPU_MATMUL=OFF",
+            "-DINFERENCE_LLAMA_CPP_NATIVE=OFF",
+            "-DINFERENCE_LLAMA_CPP_CPU_REPACK=ON",
+            "-DGGML_AVX2=ON",
+            "-DGGML_FMA=ON",
+            "-DGGML_F16C=ON",
+            "-DGGML_AVX512=OFF",
+            "-DGGML_AVX512_VNNI=OFF",
+            "-DGGML_AVX512_VBMI=OFF",
+            "-DGGML_AVX_VNNI=OFF",
+            "-DGGML_OPENMP=ON"
+          )
+          cmake -S control -B control/build @common "-DINFERENCE_USE_GGML_CPU_GDN=OFF"
+          if ($LASTEXITCODE -ne 0) { throw "Main control configure failed." }
+          cmake -S candidate -B candidate/build @common "-DINFERENCE_USE_GGML_CPU_GDN=ON"
+          if ($LASTEXITCODE -ne 0) { throw "Upstream GDN candidate configure failed." }
+
+      - name: Build main control and candidate with correctness tests
+        shell: pwsh
+        run: |
+          cmake --build control/build --config Release --parallel 4 --target inference_generate
+          if ($LASTEXITCODE -ne 0) { throw "Main control build failed." }
+          cmake --build candidate/build --config Release --parallel 4 --target inference_generate inference_qwen35_recurrent_tests inference_qwen35_attention_tests inference_qwen35_weights_tests inference_qwen35_layer_tests inference_cpu_operator_tests
+          if ($LASTEXITCODE -ne 0) { throw "Upstream GDN candidate/test build failed." }
+
+      - name: Run candidate correctness suites with upstream GDN enabled
+        shell: pwsh
+        run: |
+          ctest --test-dir candidate/build -C Release --output-on-failure -R "^(inference_qwen35_(recurrent|attention|weights|layer)_tests|inference_cpu_operator_tests)$"
+          if ($LASTEXITCODE -ne 0) { throw "Candidate correctness suites failed with upstream GDN enabled." }
+
+      - name: Download and verify exact Qwen3.5 model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$MODEL" \
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          p = Path("Qwen_Qwen3.5-0.8B-Q4_K_M.gguf")
+          h = hashlib.sha256()
+          with p.open("rb") as f:
+              for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                  h.update(chunk)
+          actual = h.hexdigest()
+          expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if actual != expected:
+              raise SystemExit(f"Model SHA-256 mismatch: {actual}")
+          print(f"MODEL_BYTES={p.stat().st_size}")
+          print(f"MODEL_SHA256={actual}")
+          PY
+
+      - name: Run five alternating matched main/candidate pairs per prompt
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL="./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          for phase in short long; do
+            if [[ "$phase" == "short" ]]; then repetitions=128; else repetitions=1024; fi
+            for repetition in 1 2 3 4 5; do
+              if (( repetition % 2 == 0 )); then first=candidate; second=control; else first=control; second=candidate; fi
+              for engine in "$first" "$second"; do
+                "./$engine/build/Release/inference_generate.exe" "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "$engine-$phase-r$repetition.log"
+              done
+            done
+          done
+
+      - name: Verify prompt identity and upstream GDN activation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib
+          import re
+
+          expected = {"short": 140, "long": 1036}
+          for phase, expected_tokens in expected.items():
+              expected_ids = None
+              for repetition in range(1, 6):
+                  for engine in ("control", "candidate"):
+                      path = pathlib.Path(f"{engine}-{phase}-r{repetition}.log")
+                      text = path.read_text(encoding="utf-8", errors="replace")
+                      def last(pattern, label):
+                          matches = re.findall(pattern, text, re.M)
+                          if not matches:
+                              raise SystemExit(f"{path}: missing {label}")
+                          return matches[-1]
+                      ids = last(r"^PROMPT_TOKEN_IDS=([0-9,]+)$", "prompt token IDs")
+                      if expected_ids is None:
+                          expected_ids = ids
+                      if ids != expected_ids:
+                          raise SystemExit(f"{path}: prompt token IDs differ")
+                      tokens = int(last(r"^PROMPT_TOKENS=(\d+)$", "prompt token count"))
+                      workers = int(last(r"^CPU_WORKER_POOL_SIZE=(\d+)$", "worker count"))
+                      steps = int(last(r"^DECODE_FORWARD_STEPS=(\d+)$", "decode steps"))
+                      if tokens != expected_tokens or workers != 4 or steps != 32:
+                          raise SystemExit(f"{path}: workload, worker or step count mismatch")
+                      if engine == "candidate" and "NEW1_GGML_GDN_PREFILL=active" not in text:
+                          raise SystemExit(f"{path}: upstream ggml GDN path did not activate")
+              pathlib.Path(f"{phase}_token_ids.txt").write_text(expected_ids + "\n", encoding="utf-8")
+              print(f"{phase.upper()}_MATCHED_PROMPT_TOKENS={expected_tokens}")
+              print(f"{phase.upper()}_MATCHED_PROMPT_IDS=1")
+          print("CANDIDATE_UPSTREAM_GDN_MARKER_VERIFIED=10")
+          PY
+
+      - name: Benchmark pinned llama.cpp on the exact matched prompt IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          for phase in short long; do
+            LLAMA_ARGS=()
+            if [[ -d llama-cpp-baseline/llama.cpp/.git && -d llama-cpp-baseline/llama.cpp/build ]]; then
+              LLAMA_ARGS+=(--reuse-existing)
+            fi
+            python candidate/tools/benchmark_llama_cpp.py \
+              --model "./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf" \
+              --work-dir llama-cpp-baseline \
+              --token-ids-file "./${phase}_token_ids.txt" \
+              --threads 4 --generation-tokens 32 --repetitions 5 \
+              "${LLAMA_ARGS[@]}" 2>&1 | tee "${phase}_llama_cpp.log"
+          done
+
+      - name: Compare paired medians and enforce combined regression budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import math
+          import pathlib
+          import re
+          import statistics
+
+          def metric(path, key):
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              values = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", text, re.M)
+              if not values:
+                  raise SystemExit(f"{path}: missing {key}")
+              return float(values[-1])
+
+          def median_prefill(engine, phase, tokens):
+              return statistics.median(
+                  tokens * 1000.0 / metric(f"{engine}-{phase}-r{n}.log", "PREFILL_MS")
+                  for n in range(1, 6)
+              )
+
+          def median_decode(engine, phase):
+              return statistics.median(
+                  metric(f"{engine}-{phase}-r{n}.log", "MODEL_DECODE_TOKENS_PER_SECOND")
+                  for n in range(1, 6)
+              )
+
+          phase_data = {}
+          for phase, tokens in (("short", 140), ("long", 1036)):
+              control_prefill = median_prefill("control", phase, tokens)
+              candidate_prefill = median_prefill("candidate", phase, tokens)
+              control_decode = median_decode("control", phase)
+              candidate_decode = median_decode("candidate", phase)
+              llama_prefill = metric(f"{phase}_llama_cpp.log", "LLAMA_CPP_MATCHED_PREFILL_TOKENS_PER_SECOND")
+              llama_decode = metric(f"{phase}_llama_cpp.log", "LLAMA_CPP_MATCHED_DECODE_TOKENS_PER_SECOND")
+              phase_data[f"{phase}_prefill"] = (control_prefill, candidate_prefill, candidate_prefill / llama_prefill)
+              phase_data[f"{phase}_decode"] = (control_decode, candidate_decode, candidate_decode / llama_decode)
+
+          gains = {}
+          print("| Phase | Main OFF | Candidate ON | Change | Candidate / llama.cpp |")
+          print("|---|---:|---:|---:|---:|")
+          for phase, (control, candidate, llama_ratio) in phase_data.items():
+              change = (candidate / control - 1.0) * 100.0
+              gains[phase] = change
+              print(f"| {phase} | {control:.3f} tok/s | {candidate:.3f} tok/s | {change:+.2f}% | {llama_ratio*100:.2f}% |")
+
+          target_phase, target_gain_pct = max(gains.items(), key=lambda item: item[1])
+          combined_regression_pct = sum(
+              max(0.0, -gain_pct)
+              for phase, gain_pct in gains.items()
+              if phase != target_phase
+          )
+          max_combined_regression_pct = target_gain_pct / 5.0
+          scores = [value[2] for value in phase_data.values()]
+          geometric_mean = math.prod(scores) ** 0.25 * 100.0
+
+          print(f"TARGET_PHASE={target_phase}")
+          print(f"TARGET_GAIN={target_gain_pct:+.2f}%")
+          print(f"COMBINED_NON_TARGET_REGRESSION={combined_regression_pct:.2f}%")
+          print(f"MAX_COMBINED_NON_TARGET_REGRESSION={max_combined_regression_pct:.2f}%")
+          print(f"CANDIDATE_GGML_RELATIVE_GEOMEAN={geometric_mean:.2f}%")
+          for phase, gain in gains.items():
+              print(f"{phase.upper()}_CHANGE={gain:+.2f}%")
+
+          if target_gain_pct >= 3.0 and combined_regression_pct <= max_combined_regression_pct:
+              print("RESULT=PASS_UPSTREAM_GGML_GDN_COMBINED_GATE")
+          else:
+              print("RESULT=REJECT_UPSTREAM_GGML_GDN_COMBINED_GATE")
+              if target_gain_pct < 1.0:
+                  raise SystemExit("No category reached the +1% minimum signal threshold.")
+              if target_gain_pct < 3.0:
+                  raise SystemExit("Target gain is below +3%; one controlled repeat is the maximum allowed.")
+              raise SystemExit("Combined non-target regression exceeded the shared budget.")
+          PY
+
+      - name: Upload all paired logs and token IDs
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-ggml-gdn-main-candidate-paired
+          path: |
+            control-short-r*.log
+            candidate-short-r*.log
+            control-long-r*.log
+            candidate-long-r*.log
+            short-llama_cpp.log
+            long-llama_cpp.log
+            short_token_ids.txt
+            long_token_ids.txt
+          if-no-files-found: error
+          retention-days: 30
