@@ -869,11 +869,13 @@ namespace {
 
 // IK llama's Q6_K_R4 block layout. Four ordinary Q6_K rows are interleaved
 // without changing their quantized values or total encoded byte count.
+// 32-byte-aligned Q6_K R4 packed block. The 24-byte gap after d
+// moves scales, qh, and ql onto AVX2 cache-line-friendly boundaries.
 constexpr std::size_t q6k_r4_d_offset = 0U;
-constexpr std::size_t q6k_r4_scales_offset = 8U;
-constexpr std::size_t q6k_r4_qh_offset = 72U;
-constexpr std::size_t q6k_r4_ql_offset = 328U;
-constexpr std::size_t q6k_r4_block_bytes = 840U;
+constexpr std::size_t q6k_r4_scales_offset = 32U;
+constexpr std::size_t q6k_r4_qh_offset = 96U;
+constexpr std::size_t q6k_r4_ql_offset = 352U;
+constexpr std::size_t q6k_r4_block_bytes = 864U;
 
 void q6k_decode_unsigned_lanes(
     std::span<const std::byte> block,
@@ -1003,9 +1005,9 @@ void q6k_rows_r4_q8k(
                 block.data() + q6k_r4_scales_offset);
 
             for (std::size_t group32 = 0; group32 < 8U; ++group32) {
-                const __m256i low1 = _mm256_loadu_si256(ql + group32 * 2U);
-                const __m256i low2 = _mm256_loadu_si256(ql + group32 * 2U + 1U);
-                const __m256i high = _mm256_loadu_si256(qh + group32);
+                const __m256i low1 = _mm256_load_si256(ql + group32 * 2U);
+                const __m256i low2 = _mm256_load_si256(ql + group32 * 2U + 1U);
+                const __m256i high = _mm256_load_si256(qh + group32);
                 const __m256i qx0 = _mm256_or_si256(
                     _mm256_and_si256(low1, low_nibble),
                     _mm256_and_si256(scale_nibble, _mm256_slli_epi16(high, 4)));
@@ -1071,16 +1073,26 @@ void ggml_q6_k_repack_rows_interleaved4_avx2(
         throw std::invalid_argument("Q6_K_R4 repack size overflows size_t.");
     }
     const std::size_t row_bytes = blocks_per_row * source_block_bytes;
-    const std::size_t required = rows * row_bytes;
-    if (encoded.size() != required || repacked.size() != required) {
-        throw std::invalid_argument("Q6_K_R4 repack spans do not match tensor dimensions.");
+    if (rows > std::numeric_limits<std::size_t>::max() / row_bytes) {
+        throw std::invalid_argument("Q6_K_R4 source size overflows size_t.");
+    }
+    const std::size_t required_source = rows * row_bytes;
+    const std::size_t output_blocks = (rows / 4U) * blocks_per_row;
+    if (output_blocks > std::numeric_limits<std::size_t>::max() / q6k_r4_block_bytes) {
+        throw std::invalid_argument("Q6_K_R4 packed size overflows size_t.");
+    }
+    const std::size_t required_repacked = output_blocks * q6k_r4_block_bytes;
+    if (encoded.size() != required_source || repacked.size() != required_repacked
+        || (reinterpret_cast<std::uintptr_t>(repacked.data()) & 31U) != 0U) {
+        throw std::invalid_argument("Q6_K_R4 repack spans do not match aligned tensor dimensions.");
     }
 
     for (std::size_t group = 0; group < rows / 4U; ++group) {
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
             const std::size_t out_offset =
-                group * row_bytes * 4U + block_index * q6k_r4_block_bytes;
+                (group * blocks_per_row + block_index) * q6k_r4_block_bytes;
             auto out = repacked.subspan(out_offset, q6k_r4_block_bytes);
+            std::fill(out.begin(), out.end(), std::byte{0});
             auto* out_bytes = reinterpret_cast<std::uint8_t*>(out.data());
             for (std::size_t row_in_group = 0; row_in_group < 4U; ++row_in_group) {
                 const std::size_t row = group * 4U + row_in_group;
@@ -1151,9 +1163,17 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
         || input.size() != columns || output.size() != rows) {
         throw std::invalid_argument("Q6_K_R4 matrix-vector dimensions are invalid.");
     }
-    const auto required = ggml_storage_size_bytes(14U, rows * columns);
-    if (!required || repacked.size() != *required) {
-        throw std::invalid_argument("Q6_K_R4 matrix-vector payload size is invalid.");
+    const std::size_t blocks_per_row = columns / 256U;
+    const std::size_t groups = rows / 4U;
+    if (groups > std::numeric_limits<std::size_t>::max() / blocks_per_row
+        || groups * blocks_per_row
+            > std::numeric_limits<std::size_t>::max() / q6k_r4_block_bytes) {
+        throw std::invalid_argument("Q6_K_R4 matrix-vector payload size overflows size_t.");
+    }
+    const std::size_t required = groups * blocks_per_row * q6k_r4_block_bytes;
+    if (repacked.size() != required
+        || (reinterpret_cast<std::uintptr_t>(repacked.data()) & 31U) != 0U) {
+        throw std::invalid_argument("Q6_K_R4 matrix-vector payload is not correctly aligned.");
     }
     const auto activations = quantize_q8k(input);
     auto& pool = CpuThreadPool::instance();
