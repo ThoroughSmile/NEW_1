@@ -2,6 +2,7 @@
 
 #include "inference/cpu/matmul_f32.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
+#include "inference/cpu/q4k_matvec_avx2.hpp"
 
 #ifndef INFERENCE_HAS_GGML_CPU_MATMUL
 #define INFERENCE_HAS_GGML_CPU_MATMUL 0
@@ -339,6 +340,113 @@ void Qwen35WeightStore::linear_concat(
     // the result between the two format-specific tiled GEMMs.
     if (first->ggml_type != second->ggml_type) {
         if (!use_tiled_batch) {
+            const bool first_is_q4 = first->ggml_type == 12U;
+            const bool second_is_q4 = second->ggml_type == 12U;
+            const bool pair_is_q4k_q6k =
+                (first_is_q4 && second->ggml_type == 14U)
+                || (second_is_q4 && first->ggml_type == 14U);
+            const std::size_t q4_rows = first_is_q4
+                ? first_rows : (second_is_q4 ? second_rows : 0U);
+            const std::size_t q6_rows = first->ggml_type == 14U
+                ? first_rows : (second->ggml_type == 14U ? second_rows : 0U);
+            const std::size_t q4_groups = q4_rows / 8U;
+
+            // The recurrent Qwen3.5 decode pair has one Q4_K group for every
+            // six Q6_K groups. This path schedules those groups together.
+            if (batch_size == 1U && pair_is_q4k_q6k
+                && q4_rows % 8U == 0U && q6_rows % 4U == 0U
+                && q4_groups > 0U && q4_groups <= std::numeric_limits<std::size_t>::max() / 6U
+                && q6_rows / 4U == q4_groups * 6U
+                && input_features % 256U == 0U) {
+                constexpr std::uint64_t max_interleaved_cache_bytes =
+                    2ULL * 1024ULL * 1024ULL * 1024ULL;
+                const auto q4_name = first_is_q4 ? first_weight_name : second_weight_name;
+                const auto q6_name = first->ggml_type == 14U
+                    ? first_weight_name : second_weight_name;
+                const auto q4_descriptor = first_is_q4 ? first : second;
+                const auto q6_descriptor = first->ggml_type == 14U ? first : second;
+                const auto q4_payload = model_.tensor_payload(*q4_descriptor);
+                const auto q6_payload = model_.tensor_payload(*q6_descriptor);
+
+                auto q4_cached = q4k_interleaved8_cache_.find(q4_name);
+                auto q6_cached = q6k_interleaved4_cache_.find(q6_name);
+                const std::uint64_t q4_additional = q4_cached == q4k_interleaved8_cache_.end()
+                    ? static_cast<std::uint64_t>(q4_payload.size()) : 0U;
+                const std::uint64_t q6_additional = q6_cached == q6k_interleaved4_cache_.end()
+                    ? static_cast<std::uint64_t>(q6_payload.size()) : 0U;
+                if (q4_additional <= max_interleaved_cache_bytes
+                        - std::min(q4k_interleaved8_cached_bytes_, max_interleaved_cache_bytes)
+                    && q6_additional <= max_interleaved_cache_bytes
+                        - std::min(q6k_interleaved4_cached_bytes_, max_interleaved_cache_bytes)) {
+                    if (q4_cached == q4k_interleaved8_cache_.end()) {
+                        std::vector<std::byte> repacked(q4_payload.size());
+                        ggml_q4_k_repack_rows_interleaved8_avx2(
+                            q4_payload, q4_rows, input_features, repacked);
+                        auto inserted = q4k_interleaved8_cache_.emplace(
+                            std::string(q4_name), std::move(repacked));
+                        q4_cached = inserted.first;
+                        if (inserted.second) q4k_interleaved8_cached_bytes_ += q4_cached->second.size();
+                    }
+                    if (q6_cached == q6k_interleaved4_cache_.end()) {
+                        std::vector<std::byte> repacked(q6_payload.size());
+                        ggml_q6_k_repack_rows_interleaved4_avx2(
+                            q6_payload, q6_rows, input_features, repacked);
+                        auto inserted = q6k_interleaved4_cache_.emplace(
+                            std::string(q6_name), std::move(repacked));
+                        q6_cached = inserted.first;
+                        if (inserted.second) q6k_interleaved4_cached_bytes_ += q6_cached->second.size();
+                    }
+
+                    const auto activations =
+                        ggml_q6_k_prepare_q8k_activations_avx2(input);
+                    const std::span<float> first_output = output.first(first_output_count);
+                    const std::span<float> second_output = output.subspan(
+                        first_output_count, second_rows * batch_size);
+                    const std::span<float> q4_output =
+                        first_is_q4 ? first_output : second_output;
+                    const std::span<float> q6_output =
+                        first->ggml_type == 14U ? first_output : second_output;
+
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+                    const auto mixed_started = std::chrono::steady_clock::now();
+#endif
+                    auto& pool = CpuThreadPool::instance();
+                    pool.parallel_for(q4_groups, 1U,
+                        [&](std::size_t group_begin, std::size_t group_end) {
+                            for (std::size_t group = group_begin; group < group_end; ++group) {
+                                ggml_q4_k_matvec_interleaved8_run_groups_avx2(
+                                    q4_cached->second, q4_rows, input_features,
+                                    activations, q4_output, group, group + 1U);
+                                ggml_q6_k_matvec_interleaved4_run_groups_avx2(
+                                    q6_cached->second, q6_rows, input_features,
+                                    activations, q6_output, group * 6U, (group + 1U) * 6U);
+                            }
+                        });
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+                    const auto mixed_elapsed = static_cast<std::uint64_t>(
+                        std::max<std::int64_t>(
+                            0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - mixed_started).count()));
+                    {
+                        const std::string first_profile_name(first_weight_name);
+                        const std::string second_profile_name(second_weight_name);
+                        std::lock_guard lock(kernel_profile_mutex_);
+                        const auto first_share = mixed_elapsed / 2U;
+                        auto& first_profile = kernel_profile_[first_profile_name];
+                        first_profile.ggml_type = first->ggml_type;
+                        ++first_profile.calls;
+                        first_profile.elapsed_nanoseconds += first_share;
+                        first_profile.logical_encoded_bytes += first->byte_size.value_or(0U);
+                        auto& second_profile = kernel_profile_[second_profile_name];
+                        second_profile.ggml_type = second->ggml_type;
+                        ++second_profile.calls;
+                        second_profile.elapsed_nanoseconds += mixed_elapsed - first_share;
+                        second_profile.logical_encoded_bytes += second->byte_size.value_or(0U);
+                    }
+#endif
+                    return;
+                }
+            }
             fallback();
             return;
         }
