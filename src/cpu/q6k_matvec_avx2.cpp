@@ -275,6 +275,7 @@ std::vector<Q6KActivationTile> q6k_quantize_feature_major_tiles_avx2(
         }
     };
 
+    // Small prompt batches may not create enough independent tiles to amortize pool dispatch.
     const std::size_t workers = pool.concurrency();
     if (workers > 1U && tile_count >= workers * 2U) {
         const std::size_t grain = std::max<std::size_t>(
