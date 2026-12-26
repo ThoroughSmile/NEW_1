@@ -228,3 +228,11 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Test-only diagnostic run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) compares the direct-dot result, native R4 result, and dequantized reference for the first failing rows. It does not launch another paired benchmark. Its purpose is to identify the numerical discrepancy for the record, not to reopen the design.
 - Decision: **reject and close**. No promotion, no rerun, and no grain/parameter tuning variants. The direct per-row ggml Q6_K output-head route is not faster than the native four-row R4 path on this runner.
 
+
+
+#### Direct vecdot diagnostic closeout — run 51924567943
+
+- The diagnostic full validation run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943), test-only commit `bb871c0834383812819555256a108899c93459b0`, completed with the same numeric failure.
+- On the first failing output row (row 1), direct ggml Q6_K vecdot returned **0.0**, native R4 returned **-925.274**, and the dequantized reference was **-928.426**. Absolute dot bound 30,791.1; allowed tolerance 461.877. The native R4 error was 3.15149; direct error was 928.426.
+- The failure is therefore not the fixture or reference tolerance: native R4 is correct, while the direct row-dot integration is returning a zero result for a nonzero row. The direct path was confirmed active.
+- Decision remains **closed and rejected**. Do not debug through another benchmark cycle or build parameter variants. A future direct-dot attempt would require a separately justified correction to its low-level ABI / format wiring and a fresh correctness-only proof before any performance test; otherwise use the existing R4 kernel.

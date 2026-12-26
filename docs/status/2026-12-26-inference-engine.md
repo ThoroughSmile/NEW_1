@@ -312,3 +312,8 @@ The direct row-dot candidate compiled but failed its new dequantized-reference c
 | pinned llama.cpp | 168.45 tok/s | 34.774 tok/s |
 
 The direct path was confirmed active. It regressed 3.96% prefill and 1.55% decode; it is rejected and will not be retested. A test-only diagnostic [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) is comparing its output to the native R4 fallback and dequantized reference to identify the exact numerical mismatch; that run is not a performance test. The ledger contains the source and run fingerprints.
+
+
+### Direct vecdot numeric diagnostic — final
+
+Diagnostic run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) confirms the direct Q6_K integration is numerically wrong: on the first failing row, direct output was 0.0, native R4 output -925.274, and dequantized reference -928.426 (allowed error 461.877; native R4 error 3.151). The fixture/reference are valid; the direct call returns zero. The experiment remains rejected and is closed, with no further benchmark run.
