@@ -208,6 +208,112 @@ void test_attention_grouped_simd_primitives_accuracy_and_tails() {
     }
 }
 
+void test_persistent_kv_key_panels_match_repacked_reference() {
+    constexpr std::size_t context = 192U;
+    constexpr std::size_t kv_heads = 2U;
+    constexpr std::size_t query_heads = 8U;
+    constexpr std::size_t dimension = 256U;
+    constexpr std::size_t stride = kv_heads * dimension;
+    std::vector<float> queries(query_heads * dimension);
+    std::vector<float> keys(context * stride, 0.0F);
+    std::vector<float> values(context * stride, 0.0F);
+    std::vector<float> cached_output(queries.size()), reference_output(queries.size());
+    inference::Qwen35AttentionKeyPanelCache cache;
+
+    const auto fill_position = [&](std::size_t position, std::size_t sequence) {
+        for (std::size_t kvh = 0; kvh < kv_heads; ++kvh) {
+            for (std::size_t d = 0; d < dimension; ++d) {
+                const std::size_t offset = position * stride + kvh * dimension + d;
+                keys[offset] = static_cast<float>(
+                    static_cast<int>((position * 13U + kvh * 7U + d * 3U + sequence * 11U) % 127U)
+                    - 63) * 0.0011F;
+                values[offset] = static_cast<float>(
+                    static_cast<int>((position * 5U + kvh * 17U + d * 11U + sequence * 19U) % 131U)
+                    - 65) * 0.0013F;
+            }
+        }
+    };
+    const auto fill_query = [&](std::size_t position, std::size_t sequence) {
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            queries[i] = static_cast<float>(
+                static_cast<int>((i * 17U + position * 7U + sequence * 5U) % 101U) - 50)
+                * 0.0017F;
+        }
+    };
+    const auto compare_position = [&](std::size_t position) {
+        require(inference::qwen35_attention_decode_grouped_cached_avx2(
+                    queries, keys, values, context, position, cache, cached_output),
+                "persistent grouped attention cache must execute on the AVX2 test runner");
+        require(inference::qwen35_attention_prefill_grouped_avx2(
+                    queries, keys, values, context, position, 1U, reference_output),
+                "full-prefix repack reference must execute on the AVX2 test runner");
+        require(cache.valid && cache.max_context == context
+                    && cache.end_position == position + 1U
+                    && cache.blocks == (position + 64U) / 64U,
+                "persistent K cache tracks the appended position and 64-token panel count");
+        for (std::size_t i = 0; i < cached_output.size(); ++i) {
+            require(std::abs(cached_output[i] - reference_output[i]) < 2.0e-5F,
+                    "persistent K panels and direct V reads match full-prefix repacking");
+        }
+    };
+
+    // Exercise every position through two 64-token panel boundaries, including
+    // the exact boundary entries where a new packed panel must be allocated.
+    for (std::size_t position = 0; position <= 130U; ++position) {
+        fill_position(position, 0U);
+        fill_query(position, 0U);
+        compare_position(position);
+    }
+
+    // A new sequence must invalidate the old cache even when the context
+    // length and token positions overlap with the previous sequence.
+    cache.invalidate();
+    for (std::size_t position = 0; position <= 65U; ++position) {
+        fill_position(position, 1U);
+    }
+    fill_query(65U, 1U);
+    compare_position(65U);
+}
+
+void test_persistent_kv_cache_long_prefix_and_incremental_append() {
+    constexpr std::size_t context = 1038U;
+    constexpr std::size_t kv_heads = 2U;
+    constexpr std::size_t query_heads = 8U;
+    constexpr std::size_t dimension = 256U;
+    constexpr std::size_t stride = kv_heads * dimension;
+    constexpr std::size_t prefix_position = 1035U;
+    std::vector<float> queries(query_heads * dimension);
+    std::vector<float> keys(context * stride), values(context * stride);
+    std::vector<float> cached_output(queries.size()), reference_output(queries.size());
+    inference::Qwen35AttentionKeyPanelCache cache;
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = static_cast<float>(
+            static_cast<int>((i * 11U + 5U) % 71U) - 35) * 0.0013F;
+        values[i] = static_cast<float>(
+            static_cast<int>((i * 23U + 7U) % 83U) - 41) * 0.0011F;
+    }
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        queries[i] = static_cast<float>(
+            static_cast<int>((i * 17U + 3U) % 67U) - 33) * 0.0017F;
+    }
+
+    for (const std::size_t position : {prefix_position, prefix_position + 1U}) {
+        require(inference::qwen35_attention_decode_grouped_cached_avx2(
+                    queries, keys, values, context, position, cache, cached_output),
+                "persistent grouped attention handles a 1,036-token prefix and next token");
+        require(inference::qwen35_attention_prefill_grouped_avx2(
+                    queries, keys, values, context, position, 1U, reference_output),
+                "repacked reference handles the long-context decode position");
+        for (std::size_t i = 0; i < cached_output.size(); ++i) {
+            require(std::abs(cached_output[i] - reference_output[i]) < 2.0e-5F,
+                    "long-context persistent KV output matches the reference");
+        }
+        require(cache.end_position == position + 1U,
+                "long-context K cache advances exactly one token");
+    }
+}
+
 void test_query_gate_projection_is_split_per_head(){
  std::vector<float> interleaved{
   1.0F,2.0F, 10.0F,20.0F,
@@ -230,9 +336,12 @@ void test_zero_weights_preserve_residual_and_cache_position(){
  inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
  for(std::size_t i=0;i<x.size();++i)require(std::abs(x[i]-y[i])<1e-5F,"zero attention/FFN weights preserve residual");
  require(state.position==1,"full-attention cache advances by one token");
+ require(state.packed_key_cache.valid,"first decode token initializes persistent K panels");
  require(weights.cached_tensor_count()==9,"only the current attention block tensors are materialized");
  inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
  require(state.position==2,"second token extends the same sequence cache");
+ state.reset();
+ require(state.position==0&&!state.packed_key_cache.valid,"sequence reset invalidates persistent K panels");
 }
 void test_cache_limit_and_layer_validation(){
  auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(1);
@@ -245,4 +354,4 @@ void test_cache_limit_and_layer_validation(){
  require(rejected,"recurrent layer cannot enter full attention");
 }
 }
-int main(){try{test_tiled_attention_single_token_decode_matches_scalar_reference();test_tiled_attention_matches_scalar_causal_reference();test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{test_tiled_attention_single_token_decode_matches_scalar_reference();test_tiled_attention_matches_scalar_causal_reference();test_persistent_kv_key_panels_match_repacked_reference();test_persistent_kv_cache_long_prefix_and_incremental_append();test_attention_simd_primitives_accuracy_and_tails();test_attention_grouped_simd_primitives_accuracy_and_tails();test_query_gate_projection_is_split_per_head();test_zero_weights_preserve_residual_and_cache_position();test_cache_limit_and_layer_validation();std::cout<<"Qwen3.5 full attention block tests passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -23,10 +23,14 @@ void qwen35_attention_weighted_accumulate4_f32_avx2(
 bool qwen35_attention_prefill_grouped_tiled_avx2_unchecked(
     std::span<const float>, std::span<const float>, std::span<const float>,
     std::size_t, std::size_t, std::span<float>);
+bool qwen35_attention_decode_grouped_cached_tiled_avx2_unchecked(
+    std::span<const float>, std::span<const float>, std::span<const float>,
+    std::size_t, std::size_t, Qwen35AttentionKeyPanelCache&, std::span<float>);
 }
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -243,6 +247,7 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
 void Qwen35FullAttentionLayerState::reset() noexcept {
     std::fill(keys.begin(), keys.end(), 0.0F);
     std::fill(values.begin(), values.end(), 0.0F);
+    packed_key_cache.invalidate();
     position = 0;
 }
 
@@ -367,6 +372,56 @@ bool qwen35_attention_prefill_grouped_avx2(
 #else
     (void)queries;(void)keys;(void)values;(void)max_context;
     (void)initial_position;(void)batch_size;(void)output;
+    return false;
+#endif
+}
+
+bool qwen35_attention_decode_grouped_cached_avx2(
+    std::span<const float> queries,
+    std::span<const float> keys,
+    std::span<const float> values,
+    std::size_t max_context,
+    std::size_t position,
+    Qwen35AttentionKeyPanelCache& cache,
+    std::span<float> output) {
+#if INFERENCE_HAS_AVX2_KERNEL
+    constexpr std::size_t query_heads = 8U;
+    constexpr std::size_t kv_heads = 2U;
+    constexpr std::size_t head_dimension = 256U;
+    constexpr std::size_t kv_stride = kv_heads * head_dimension;
+    if (max_context == 0U
+        || position >= max_context
+        || max_context > std::numeric_limits<std::size_t>::max() / kv_stride
+        || queries.size() != query_heads * head_dimension
+        || keys.size() != max_context * kv_stride
+        || values.size() != keys.size()
+        || output.size() != queries.size()) {
+        return false;
+    }
+
+    static const CpuCapabilities capabilities = detect_cpu_capabilities();
+    if (capabilities.avx2 != FeatureSupport::Supported
+        || capabilities.fma != FeatureSupport::Supported) {
+        return false;
+    }
+    if (!qwen35_attention_decode_grouped_cached_tiled_avx2_unchecked(
+            queries, keys, values, max_context, position, cache, output)) {
+        return false;
+    }
+
+    static std::atomic_flag reported_cache = ATOMIC_FLAG_INIT;
+    if (!reported_cache.test_and_set(std::memory_order_relaxed)) {
+        std::fputs("NEW1_ATTENTION_PERSISTENT_KV_KEY_CACHE=active\\n", stderr);
+    }
+    return true;
+#else
+    (void)queries;
+    (void)keys;
+    (void)values;
+    (void)max_context;
+    (void)position;
+    (void)cache;
+    (void)output;
     return false;
 #endif
 }
@@ -522,9 +577,9 @@ void qwen35_full_attention_block_step_f32(
     std::fill(attended.begin(), attended.end(), 0.0F);
     // The tiled GQA kernel handles batch_size=1 as well: it shares each
     // KV-head tile across four query heads instead of rereading K/V eight times.
-    const bool tiled_decode_done = qwen35_attention_prefill_grouped_avx2(
+    const bool tiled_decode_done = qwen35_attention_decode_grouped_cached_avx2(
         queries, state.keys, state.values,
-        state.max_context, position, 1U, attended);
+        state.max_context, position, state.packed_key_cache, attended);
     if (!tiled_decode_done) {
         auto scores = std::span<float>(state.scores).first(position + 1U);
         auto probabilities = std::span<float>(state.probabilities).first(position + 1U);
@@ -648,6 +703,10 @@ void qwen35_full_attention_block_prefill_f32(
     if (state.keys.size() != expected_cache || state.values.size() != expected_cache) {
         throw std::invalid_argument("Qwen3.5 KV cache storage does not match its declared dimensions.");
     }
+
+    // A new prefill sequence overwrites K/V history, so any previous decoded
+    // key panels must be rebuilt on the first subsequent single-token step.
+    state.packed_key_cache.invalidate();
 
     const auto name = [&](const char* base, const char* suffix = nullptr) {
         return tensor_name(layer_index, base, suffix);

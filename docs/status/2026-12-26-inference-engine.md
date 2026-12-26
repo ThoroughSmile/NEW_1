@@ -1,10 +1,11 @@
 # Inference engine status report — 26 December 2026
 
 **Repository:** ThoroughSmile/NEW_1  
-**Main HEAD before this addendum:** 2f58cc0b601785e2eac33a880cbc28602de34197  
-**Last runtime-code baseline on main:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
-**Experimental branch:** experiment/q6k-r4-multiacc-20261226  
-**Status:** Experimental optimization rejected. Main remains on the protected compact Q6_K R4 implementation.
+**Main HEAD before persistent-KV promotion:** b71e43e1a04117e4f1dfe49bf9a13148dbccf246  
+**Prior protected runtime baseline:** 4d8e78e0a7e1f47d674b55018f027146ec1fd1f3  
+**Accepted candidate branch:** experiment/attention-persistent-kv-panels-20261226  
+**Accepted candidate source checkpoint:** 39f3a4dc4413aa80fad1b5e64fab5a253d83d385  
+**Status:** Persistent decode K-panel caching passed the paired four-phase gate and is promoted to `main` in the commit containing this report. Long decode improved 22.60% versus the paired `main` control.
 
 ## Current mainline baseline
 
@@ -652,3 +653,24 @@ The currently running workflow was launched before this rule amendment and conta
 - Current paired run [52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378) remains in its five matched short/long inference pairs. It was launched from candidate source commit [39f3a4d](https://github.com/ThoroughSmile/NEW_1/commit/39f3a4dc4413aa80fad1b5e64fab5a253d83d385), before the workflow-gate edit, so its old fixed-1% assertion is not authoritative; calculate the proportional gate from its raw medians when available.
 - Separate full candidate-vs-llama validation [52007224543](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224543) completed successfully on the same candidate source and verified model SHA. Ratios: short prefill 67.34%, short decode 87.31%, long prefill 65.43%, long decode 89.57%; geometric mean 76.62%. These are same-run candidate/llama ratios, **not** a paired delta versus main.
 - No runtime code has been promoted. Current `main` runtime remains unchanged; the KV candidate stays isolated pending paired results and the proportional gate.
+
+## Accepted optimization — persistent KV-panel cache (26 December 2026)
+
+**Paired validation:** [run 52007224378](https://github.com/ThoroughSmile/NEW_1/actions/runs/52007224378), candidate source commit [39f3a4d](https://github.com/ThoroughSmile/NEW_1/commit/39f3a4dc4413aa80fad1b5e64fab5a253d83d385). The runner built the contemporaneous `main` control and candidate with identical Windows Release/AVX2 settings, Vulkan disabled, four CPU workers, exact Qwen3.5 0.8B Q4_K_M model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, five fresh paired samples per context, alternating engine order, 32 decode steps, and verified matching prompt IDs (140 and 1,036 tokens). Focused attention and layer correctness suites passed. Pinned llama.cpp reference measurements completed for both exact prompts (commit `d0a75b311e636c2aee571ba7ef0b555a60370523`). The candidate activation marker was present in all candidate samples.
+
+Five-sample median throughput versus the contemporaneous `main` control:
+
+| Category | Main | Candidate | Candidate change |
+|---|---:|---:|---:|
+| Short prefill | 115.031 tok/s | 115.299 tok/s | **+0.23%** |
+| Long prefill | 114.948 tok/s | 115.455 tok/s | **+0.44%** |
+| Short decode | 37.609 tok/s | 38.328 tok/s | **+1.91%** |
+| Long decode | 29.753 tok/s | 36.477 tok/s | **+22.60%** |
+
+**Combined regression rule (clarification):** choose the largest positive category change as the target; require at least +3%. The shared regression ceiling is `target_gain_pct / 5`. Add the magnitudes of all negative changes among the other three categories; this combined total must be no greater than the shared ceiling. Positive changes in other categories do not cancel or hide a regression. Here long decode is the target at +22.60%, the shared allowance is 4.52%, and the combined regression is 0.00% because all four categories improved. **Gate: PASS.**
+
+Candidate versus pinned llama.cpp in the same run: short prefill 67.87%, short decode 85.48%, long prefill 65.75%, and long decode 87.82% (approximately 76.08% four-phase geometric mean from the reported ratios). The 22.60% result is a gain versus the paired `main` control, not a 22.60% gain versus llama.cpp. No category has yet reached 100% parity; long decode is now the closest at 87.82% in this same-run comparison.
+
+**Promotion:** the validated attention header, attention implementation, AVX2 attention implementation, and focused attention tests were promoted together with this status/ledger update in one atomic `main` commit. The experimental workflow file remains on the experiment branch. No new runtime variant or duplicate benchmark was launched for the promotion.
+
+**Next focus:** preserve the accepted persistent-KV path. The largest remaining gaps are prefill (65.75–67.87% of llama.cpp) and decode (85.48–87.82%). Any next candidate must be structurally distinct, profile-backed, and pass the same four-phase paired test under the shared aggregate regression rule.
