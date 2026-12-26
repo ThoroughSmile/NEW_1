@@ -345,3 +345,17 @@ The paired same-run comparison [51925335991](https://github.com/ThoroughSmile/NE
 | 1,036-token prompt | +0.44% | -0.59% |
 
 Both prefill phases stayed within the -1% regression limit and both decode phases stayed within the -1% limit. The short-prefill gain exceeded the +3% requirement. The runtime change is now promoted to `main`; the paired workflow remains experiment-only. The standard mainline Windows acceptance run will verify the promoted commit.
+
+
+## Q4_K AVX2 panel unpack — passed and promoted
+
+The candidate replaced scalar Q4_K low/high nibble expansion with four existing AVX2 unpack calls per 256-value Q4_K block. Full Windows correctness passed: all five targeted suites green, model SHA verified, full candidate-vs-llama benchmark completed ([run 51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853)).
+
+The paired comparison passed its recorded gate ([run 51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991)):
+
+| Prompt | Main prefill | Promoted change | Gain |
+|---|---:|---:|---:|
+| 140 tokens | 144.71 tok/s | 160.40 tok/s | **+10.90%** |
+| 1,036 tokens | 157.32 tok/s | 158.01 tok/s | **+0.44%** |
+
+Decode changed +0.32% on the short prompt and -0.59% on the long prompt. Both stayed within the 1% guardrail. The exact tested source change was promoted to main; no rejected graph or direct-dot Q6_K experiments were merged. Raw paired artifact: `17903786160`.

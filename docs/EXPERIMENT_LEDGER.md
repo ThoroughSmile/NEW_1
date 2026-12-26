@@ -276,3 +276,17 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Runtime implementation: Q4_K tiled panel nibble expansion now uses four AVX2 unpack operations per 256-value block, using the pre-existing `tiled_unpk_nib4_avx2` helper. Scale/minimum extraction, Q4_K dot math, activation quantization, microtile layout and thread scheduling did not change.
 - Promotion: copied only `src/cpu/qk_tiled_matmul_avx2.cpp` to `main`. The experiment-only paired workflow stays on the experiment branch. Main promotion commit also updates this ledger and the status report atomically.
 - No repeat of these same paired or full-validation tests is warranted. The main push will trigger the repository's standard single Windows acceptance run for the promoted commit; track that run rather than launching a new manual comparison.
+
+
+### EXP-2026-12-26-Q4K-AVX2-PANEL-UNPACK — passed and promoted
+
+- Candidate runtime commit: `165ec3b4daca3bf444034c58bc51214fbcd14291`; promoted source change is limited to `src/cpu/qk_tiled_matmul_avx2.cpp`.
+- Full Windows Release/AVX2 validation: [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853). All five targeted correctness suites passed, the exact model SHA verified (`fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`), and the full model-vs-llama benchmark completed.
+- Authoritative paired same-run Windows comparison: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991), artifact `17903786160` (SHA-256 `328d196e7da0eeeb40b14aceebd45f7f6fc3ff871afe38757a283a8daffd6ffe`). Main and candidate were built separately with identical Release/AVX2 settings, four workers, same model SHA, identical prompt IDs (140 and 1,036 tokens), and pinned llama.cpp on each exact token sequence.
+  - 140-token prefill: main 144.71 tok/s (967.436 ms); candidate 160.40 tok/s (872.346 ms); **+10.90%**.
+  - 140-token decode: main 45.502 tok/s; candidate 45.646 tok/s; **+0.32%**.
+  - 1,036-token prefill: main 157.32 tok/s (6,584.483 ms); candidate 158.01 tok/s (6,555.813 ms); **+0.44%**.
+  - 1,036-token decode: main 35.539 tok/s; candidate 35.330 tok/s; **-0.59%**.
+  - Pinned llama.cpp: short prefill/decode 233.552/48.124 tok/s; long 233.574/46.022 tok/s.
+- Acceptance gate passed: at least +3% prefill in one phase, the other phase no worse than -1%, and decode in both phases no worse than -1%. The short-prompt improvement is material; long-prompt gain is small but positive and within the predeclared gate.
+- Promotion: the exact tested AVX2 nibble-unpack change was copied to `main`; no other candidate workflow or runtime changes were merged. The candidate branch and raw artifact remain the audit trail.
