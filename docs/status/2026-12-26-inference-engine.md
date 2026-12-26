@@ -252,3 +252,16 @@ A new experimental candidate has been implemented on `experiment/mixed-q4k-q6k-d
 **Not yet validated:** performance. A separate paired main-vs-candidate workflow is building both runtimes with the same settings and will compare short decode with identical prompt token IDs: [51917821247](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917821247). Do not promote this candidate unless short decode improves by at least 3% and prefill does not regress by more than 1%. It remains experimental and the main runtime is unchanged.
 
 The push trigger on the existing acceptance workflow caused duplicate runs for intermediate per-file commits. The experiment ledger records every run and identifies the final-source run as authoritative. Future multi-file updates will be committed in one Git tree/commit to avoid repeating acceptance on intermediate states. See [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md) for the experiment, fingerprints, results, and no-repeat rules.
+
+
+## Mixed Q4_K/Q6_K decode scheduler — final result and rejection
+
+The candidate compiled successfully and all five targeted correctness suites passed, but the paired performance test rejected it. In [run 51917821247](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917821247), same-run 4-worker Windows results were:
+
+| Engine | Short prefill | Short decode |
+|---|---:|---:|
+| current main | 103.08 tok/s | 39.375 tok/s |
+| mixed Q4_K/Q6_K candidate | 100.31 tok/s | 37.435 tok/s |
+| pinned llama.cpp | 170.64 tok/s | 44.835 tok/s |
+
+The candidate regressed **2.69% in prefill and 4.93% in decode** relative to main. It is rejected, stays off main, and will not be retested as-is. This is a measured negative result, not a pending test. The independent run [51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832) confirms its build and all five targeted suites passed; its model/prompt results are kept separately from the paired comparison. The append-only experiment ledger contains the full run fingerprints and measurements.

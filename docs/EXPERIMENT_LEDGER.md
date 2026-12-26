@@ -100,3 +100,19 @@ Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 ker
 **Automation duplication incident:** the existing `custom-cpu-vs-llama.yml` triggers on every push to any branch touching `include/**`, `src/cpu/**`, `src/model/**`, or `tests/**`. Separate file commits therefore triggered redundant runs `51917482552`, `51917485341`, `51917488375`, `51917502823`, `51917516127`, `51917574278`, and final-source run `51917614832`. The GitHub connector exposes no workflow-cancel action, so those jobs could not be cancelled here. Only `51917614832` is treated as the authoritative final-source build/test result; the others are retained for audit and must not be counted as independent performance replications. Future multi-file changes must use one Git tree + one commit to avoid triggering CI for intermediate source states.
 
 **Decision state:** candidate remains experimental. Promotion requires the corrected same-run paired result to show at least +3% short-decode throughput vs current main and no worse than -1% short-prefill throughput. Results below 1% reject immediately; 1–3% permit at most one controlled repeat. Main runtime code is unchanged.
+
+
+### EXP-2026-12-26-MIXED-Q4K-Q6K-DECODE-SCHEDULER — rejected by paired A/B
+
+- Final runtime/test source commit: `2bee3254ea165042c6d194f7cb3829fdca809653`; final workflow revision: `1e089d7607d67b2ea18eea81a773274f93dcd938`.
+- Full validation: [51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832) completed successfully. Windows Release/AVX2 build passed; all five targeted test suites passed; model SHA-256 matched.
+- Authoritative same-run paired comparison: [51917821247](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917821247). Same Windows runner, Release/AVX2, four workers, Qwen3.5 0.8B Q4_K_M model SHA above, 140-token prompt IDs, 32 decode steps:
+  - Current main: prefill 1,358.140 ms = 103.08 tok/s; decode 39.375 tok/s.
+  - Candidate: prefill 1,395.625 ms = 100.31 tok/s; decode 37.435 tok/s.
+  - Pinned llama.cpp: prefill 170.636 tok/s; decode 44.835 tok/s.
+  - Candidate vs main: **−2.69% prefill throughput and −4.93% decode throughput**.
+  - Main vs llama.cpp: approximately 60.4% prefill and 87.8% decode. Candidate vs llama.cpp: approximately 58.9% prefill and 83.5% decode.
+- Independent full candidate run in [51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832): 140-token short prompt prefill 1,392.239 ms, decode 27.792 tok/s; 1,036-token prompt prefill 10,479.030 ms, decode 20.304 tok/s. Same run's pinned llama.cpp: short prefill 162.938 tok/s/decode 33.799 tok/s; long prefill 165.498 tok/s/decode 31.974 tok/s. These are separate engine measurements, not the paired main-vs-candidate comparison, so do not use them to claim a causal candidate delta.
+- Decision: **reject and close**. The shared Q8_K activation plus interleaved row-group queue loses to main in both categories. Do not rerun this implementation or merge it. All its runtime changes remain isolated on the experiment branch.
+- The first pair workflow revision, [51917800511](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917800511), failed on checkout due to escaped GitHub expressions. It was replaced by 51917821247; only the corrected run supplies the paired decision.
+- Future mixed-format work must replace the per-group serial Q4_K-then-Q6_K execution with a genuinely fused compute kernel or use a different measured bottleneck. Do not make further queue/grain variants of this scheduler.
