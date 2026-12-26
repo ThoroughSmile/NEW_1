@@ -898,6 +898,11 @@ constexpr std::size_t q6k_r4_qh_offset = 96U;
 constexpr std::size_t q6k_r4_ql_offset = 352U;
 constexpr std::size_t q6k_r4_block_bytes = 864U;
 
+std::size_t q6k_r4_alignment_padding(const std::byte* data) noexcept {
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    return static_cast<std::size_t>((32U - (address & 31U)) & 31U);
+}
+
 void q6k_decode_unsigned_lanes(
     std::span<const std::byte> block,
     std::span<std::uint8_t, 256> lanes) noexcept {
@@ -1097,7 +1102,11 @@ std::optional<std::size_t> ggml_q6_k_interleaved4_size_bytes(
     if (blocks > std::numeric_limits<std::size_t>::max() / q6k_r4_block_bytes) {
         return std::nullopt;
     }
-    return blocks * q6k_r4_block_bytes;
+    const std::size_t packed_bytes = blocks * q6k_r4_block_bytes;
+    if (packed_bytes > std::numeric_limits<std::size_t>::max() - 31U) {
+        return std::nullopt;
+    }
+    return packed_bytes + 31U;
 }
 
 void ggml_q6_k_repack_rows_interleaved4_avx2(
@@ -1124,13 +1133,19 @@ void ggml_q6_k_repack_rows_interleaved4_avx2(
         || repacked.size() != *repacked_required) {
         throw std::invalid_argument("Q6_K_R4 repack spans do not match tensor dimensions.");
     }
+    const std::size_t leading_padding =
+        q6k_r4_alignment_padding(repacked.data());
+    std::fill(
+        repacked.begin(),
+        repacked.begin() + static_cast<std::ptrdiff_t>(leading_padding),
+        std::byte{0});
     const std::size_t r4_group_bytes =
         blocks_per_row * q6k_r4_block_bytes;
 
     for (std::size_t group = 0; group < rows / 4U; ++group) {
         for (std::size_t block_index = 0; block_index < blocks_per_row; ++block_index) {
-            const std::size_t out_offset =
-                group * r4_group_bytes + block_index * q6k_r4_block_bytes;
+            const std::size_t out_offset = leading_padding
+                + group * r4_group_bytes + block_index * q6k_r4_block_bytes;
             auto out = repacked.subspan(out_offset, q6k_r4_block_bytes);
             auto* out_bytes = reinterpret_cast<std::uint8_t*>(out.data());
             std::fill(
@@ -1211,6 +1226,9 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
     if (!required || repacked.size() != *required) {
         throw std::invalid_argument("Q6_K_R4 matrix-vector payload size is invalid.");
     }
+    const std::size_t leading_padding =
+        q6k_r4_alignment_padding(repacked.data());
+    const auto aligned_repacked = repacked.subspan(leading_padding);
     const auto activations = quantize_q8k(input);
     auto& pool = CpuThreadPool::instance();
     const std::size_t groups = rows / 4U;
@@ -1222,11 +1240,11 @@ void ggml_q6_k_matvec_interleaved4_f32_avx2(
                 / (pool.concurrency() * 4U));
         pool.parallel_for(groups, grain, [&](std::size_t begin, std::size_t end) {
             q6k_rows_r4_q8k(
-                repacked, rows, columns, activations, output, begin, end);
+                aligned_repacked, rows, columns, activations, output, begin, end);
         });
     } else {
         q6k_rows_r4_q8k(
-            repacked, rows, columns, activations, output, 0U, groups);
+            aligned_repacked, rows, columns, activations, output, 0U, groups);
     }
 }
 
