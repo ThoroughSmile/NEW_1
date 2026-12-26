@@ -232,3 +232,12 @@ The historical checkpoint `ead469817b91db61c84616d50bd251ecf8b5056c` had an earl
 ## Isolated GDN pre-scaled-key decode test: in progress
 
 Commit d68d055 on `experiment/gdn-serial-prescaled-key-step-20261226` replaces only the current four-row Gated DeltaNet decode-step function with the historical pre-scaled-key serial state-column implementation; current state structures, GDN prefill, attention, Q6_K, Q4_K, and runtime remain unchanged. The independent Windows full-model run is [51913288890](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913288890), which passed the Release build and all five targeted correctness suites and reported 69.12% overall. A same-run main/candidate A/B is [51913315670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913315670); its two Release builds passed and it is still verifying/downloading the matched model before the short-decode comparison. No speedup is claimed yet.
+
+
+## Status correction and experiment ledger — December 26, 2026
+
+The previously pending GDN pre-scaled-key A/B is complete. In [run 51913315670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913315670), current main measured 29.925 decode tok/s and the candidate measured 29.144 tok/s (**−2.61%**); prefill was effectively unchanged and slightly slower. The GDN pre-scaled-key candidate is rejected and must not be retested as-is.
+
+The Q4_K streaming-SwiGLU candidate is also closed. Its long paired test improved prefill only 0.50% and regressed decode 1.19%; its short-prompt results were not repeatable. It remains off main. The long llama.cpp reference step had a workflow command-line formatting failure, but that does not change the candidate-vs-main rejection.
+
+The append-only test and experiment record is now maintained at [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md). It contains source/runtime fingerprints, model and prompt hashes, build/thread settings, run IDs, test results, and explicit no-repeat decisions. New tests must be checked against that ledger before launch.
