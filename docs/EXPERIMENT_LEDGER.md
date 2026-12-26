@@ -414,3 +414,25 @@ Latest available four-phase full-model comparison on the promoted Q4_K AVX2 pane
 Four-phase geometric mean: **70.23%**. Best category: short decode, **86.40%**. The paired +10.90% short-prefill gain from the Q4_K AVX2 panel-unpack promotion is a gain over its immediately preceding NEW_1 control and remains in the current source; it is not the llama.cpp-relative score.
 
 The next required measurement is one current-main operator/layer profile across all four categories. No new kernel/backend implementation is eligible until that profile supports a quantified structural hypothesis with at least +3% end-to-end upside in its target category and no worse than -1% in other required categories.
+
+
+---
+
+## Current-main four-phase operator/layer profile — completed
+
+- Projection profile run [51998647996](https://github.com/ThoroughSmile/NEW_1/actions/runs/51998647996), artifact `17931701447`; Windows Release, AVX2/FMA/F16C, four workers, Vulkan off, exact model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526), 140- and 1,036-token prompts, 32 decode steps.
+- Decode-layer follow-up [51999470104](https://github.com/ThoroughSmile/NEW_1/actions/runs/51999470104), artifact `17932281508`; profile-only instrumentation compiled successfully and validated 192 decode groups for each context (six runs × 32 forward steps × 24 layers). Decode model throughput printed by this second run is diagnostic only because each decode step emitted per-layer log records.
+- Projection totals from the first run: short prefill 480.364/762.095 ms (63.0%); long prefill 3,329.817/5,464.297 ms (60.9%); short decode 528.191 ms/~667.7 ms (79.1%); long decode 526.229 ms/~827.7 ms (63.6%). Q4_K+Q6_K are 53.7%, 51.6%, 71.3%, and 57.6% of the respective phases.
+- Decode layer times from the second run, averaged over five measured 32-forward runs:
+  - Short context: recurrent layers 14.451 ms/model step; full-attention layers 4.562 ms; attention calculation inside full-attention layers 0.799 ms.
+  - Long context: recurrent layers 14.166 ms/model step; full-attention layers 10.886 ms; attention calculation 7.396 ms.
+- The attention implementation already uses four-query-head grouped online softmax. Do not create another softmax/math variation. Inspection of `qwen35_attention_prefill_grouped_tiled_avx2_unchecked` found that each batch-one decode call allocates temporary packed K and V panels and repacks the complete prefix, even though only one K/V token is new.
+- At 1,036 tokens, six full-attention layers rearrange approximately 25.5 MB of K/V data per forward step, roughly 0.8 GB across 32 generated tokens. This is a strong, context-dependent memory-movement hypothesis, not a measured speedup.
+
+## Selected next candidate — persistent decode K panels, direct V-cache reads
+
+- Architectural change: retain transposed 64-token K panels per full-attention layer; initialize once on first decode after prefill; append only the new K row on following steps. Read V values directly from the existing token-major KV cache with its natural head stride, removing the per-step temporary V copy. Keep grouped dot4 and online-softmax arithmetic unchanged.
+- Current long-decode baseline: 33.484 tok/s from four-phase run [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853). A +3% throughput improvement corresponds to approximately 0.9 ms per forward step, about 12% of the measured 7.396 ms attention section.
+- Required correctness: compare cached decode against the existing repack-per-step reference around 64-token panel boundaries (63/64/65, 127/128/129, longer tails), and verify reset/new-prefill invalidation.
+- Required performance: one same-run main/candidate Windows Release/AVX2 A/B, exact model and prompt-token fingerprints, four workers, five measured samples/medians. Long decode must improve ≥3%; short decode and both prefill categories may not regress more than 1%.
+- No implementation has been tested yet. If the candidate misses the gate, close the line without parameter or tile-size variants.
