@@ -136,3 +136,13 @@ The same-run Windows comparison [51910555670](https://github.com/ThoroughSmile/N
 The first full correctness run [51910573071](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910573071) exposed a test-fixture sizing mistake after expanding the Q6_K R4 fixture from 8 to 16 output rows: the fixture was 16 rows while the test still allocated an 8-element output span. The fixture consumer was corrected in commit b0295e9; the corrected full acceptance run is [51910890037](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910890037). The corrected run passed the build, recurrent, attention, CPU operator, and expanded Q6_K weight tests, then entered the four-phase matched benchmark.
 
 Decision: the R8 paired-output design is rejected on paired performance. Keep the R4 implementation on main. Do not merge any R8 code.
+
+## Q6_K R8 paired-output kernel: final rejection
+
+The corrected 16-row Q6_K R4/R8 correctness run [51910890037](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910890037) passed the Windows Release build, recurrent/attention/CPU-operator tests, and the expanded Q6_K weight test covering two paired eight-row groups. Its four-phase matched run scored **65.83%** overall: short prefill 61.24%, short decode 75.62% (34.080 vs. 45.073 t/s), long prefill 62.69%, and long decode 64.67% (27.077 vs. 41.873 t/s).
+
+Paired same-run workflow [51910555670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910555670) measured main at 36.824 t/s short decode and the R8 candidate at 33.426 t/s: **−9.23%**. Decision: reject the paired R8 kernel and leave the R4 kernel on main. Do not merge branch `experiment/q6k-r8-paired-output-20261226`.
+
+## Next investigation
+
+The R8 attempt increased simultaneous weight streams and accumulator state without paying back its saved Q8 load. Stop widening the output-row tile. The next investigation should focus on the R4 output-head weight stream itself (address alignment and cache-line behavior), while retaining one four-row accumulator group. Any repacked-layout change must account for the actual base-pointer alignment of the weight cache; merely moving offsets inside an unaligned byte vector does not guarantee aligned AVX2 loads.
