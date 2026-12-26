@@ -488,3 +488,61 @@ The unqualified candidate failed the mandatory experiment-selection rules and wa
 Do not begin another kernel-level or projection-backend variant yet. First complete one current-main end-to-end operator/layer profile covering short prefill, long prefill, short decode, and long decode. Rank the dominant costs by contribution to each complete phase, distinguish compute from activation/weight movement and scheduling overhead where instrumentation allows, and select one structural execution change only if the profile supports a plausible +3% end-to-end gain in a named category while protecting the other required phases within -1%.
 
 The next candidate must have one written quantified hypothesis before implementation, one implementation attempt, focused correctness, and one same-run paired median A/B against main. Rejected kernel families in this report and the experiment ledger remain closed unless new measurements identify a materially different critical path.
+
+
+---
+
+# Four-phase profile complete — select persistent KV-panel reuse for long decode
+
+## Profile runs and validation
+
+- First four-phase current-main operator profile: [run 51998647996](https://github.com/ThoroughSmile/NEW_1/actions/runs/51998647996), artifact `17931701447`. Windows Release, AVX2/FMA/F16C, four workers, Vulkan disabled, Qwen3.5 0.8B Q4_K_M SHA-256 `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, 140/1,036-token prompts, 32 decode forward steps.
+- Decode-layer timing follow-up: [run 51999470104](https://github.com/ThoroughSmile/NEW_1/actions/runs/51999470104), artifact `17932281508`. It added compile-time-only per-layer decode timers, compiled successfully, and validated exactly 192 decode rounds per prompt (one warmup plus five 32-step measured runs, 24 block layers per step). The profile-only timers are disabled in normal builds.
+- The second run's printed decode throughput is not used as a performance benchmark: it emits approximately 9,200 diagnostic layer records during the timed decode. Use it for internal phase breakdown only. The first profile run's throughput is also a diagnostic profile, not a new comparison against llama.cpp.
+
+## Projection costs by phase
+
+Run 51998647996 measured these aggregate projection totals:
+
+| Phase | Projection sum | Phase time | Projection share |
+|---|---:|---:|---:|
+| Short prefill (140 tokens) | 480.364 ms | 762.095 ms | 63.0% |
+| Long prefill (1,036 tokens) | 3,329.817 ms | 5,464.297 ms | 60.9% |
+| Short decode (32 steps) | 528.191 ms | about 667.7 ms | 79.1% |
+| Long decode (32 steps) | 526.229 ms | about 827.7 ms | 63.6% |
+
+Q4_K and Q6_K are the main projection costs. Their combined projection shares are 53.7% short prefill, 51.6% long prefill, 71.3% short decode, and 57.6% long decode. This does not authorize another Q4_K or Q6_K microkernel variant: the previous 8x8 Q4_K gate/up route, Q6_K bias-sum reduction, and Q6_K R4 output-head variants remain closed.
+
+## Decode layer breakdown and new bottleneck
+
+Run 51999470104 measured average per-forward layer times over five measured 32-step runs:
+
+| Layer category | Short context | Long context |
+|---|---:|---:|
+| All recurrent layers | 14.451 ms | 14.166 ms |
+| All full-attention layers | 4.562 ms | 10.886 ms |
+| Full-attention calculation within those layers | 0.799 ms | **7.396 ms** |
+
+The recurrent layer cost is nearly unchanged with context length. Full-attention cost rises sharply with context, and the attention call itself accounts for most of that increase. This is separate from the Q6_K R4 output-head work and from the previously rejected GDN scheduling experiments.
+
+Source inspection establishes why this is a plausible structural target: every single-token full-attention step calls the grouped AVX2 attention entry point with `batch_size=1`. The tiled implementation allocates fresh `packed_keys` and `packed_values` vectors and re-transposes/copies the entire KV prefix into 64-token panels before running its existing four-head online-softmax kernel. That work repeats on every generated token even though only one new K/V entry has been appended.
+
+At 1,036 cached tokens, six full-attention layers rearrange approximately:
+
+`6 layers × 1,036 tokens × 2 KV heads × 256 values × 4 bytes × 2 (K and V) ≈ 25.5 MB per forward step`.
+
+Across a 32-token decode this is roughly 0.8 GB of repeated KV re-layout. The current implementation already has the desired grouped online-softmax mathematics; the candidate must not replace or retune that algorithm.
+
+## One authorized candidate hypothesis — persistent key panels and direct V reads
+
+Implement one structurally different decode path:
+1. Keep each full-attention layer's transposed 64-token K panels in its persistent layer state.
+2. Build those panels once on the first decode step after prefill; on subsequent steps, write only the newly appended K token into its panel.
+3. Read V directly from the existing token-major KV cache using its natural `KVH × D` stride instead of copying the entire V prefix into a temporary packed vector for each step.
+4. Preserve the existing QK dot, four-query-head sharing, online softmax, output normalization, and portable scalar fallback. Invalidate the persistent packed-key cache when the attention state is reset or a new prefill begins.
+
+**Quantified pass threshold:** latest paired long-decode baseline is 33.484 tok/s (run 51925335853). A +3% throughput gain requires approximately 0.9 ms saved per forward step. That is about 12% of the measured 7.396 ms full-attention calculation. The hypothesis is that eliminating repeated prefix K transpose and V copy can clear that threshold at long context. Short decode, both prefill phases, and all other required categories must stay within -1% of same-run main.
+
+**Validation plan:** one focused differential test compares the persistent cache output against the current full-prefix repack path across block boundaries (63/64/65, 127/128/129 and a long-context tail) and after cache invalidation. Then one same-run Windows Release/AVX2 paired A/B against current `main` uses the same model SHA, exact prompt-token IDs, four workers, pinned llama.cpp reference and five measured samples/medians. If long decode does not improve at least 3%, or any other required phase regresses over 1%, reject the candidate and do not create another variant.
+
+No implementation or performance improvement is claimed at this checkpoint. This is the single next experiment selected from the completed four-phase profile.
