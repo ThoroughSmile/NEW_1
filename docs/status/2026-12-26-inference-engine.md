@@ -224,3 +224,11 @@ The first deliverable for that work is not another status-only commit or another
 - **Next success condition:** a materially different, correctness-tested runtime implementation that beats the same-run llama.cpp baseline in at least one end-to-end category and is then promoted to `main`.
 
 This addendum supersedes earlier forward-looking "next experiment" notes in this report where those notes propose additional variations of the rejected Q6_K R4 or GDN scheduling approaches.
+
+## Historical measured-candidate checkpoint: same-run result rejected
+
+The historical checkpoint `ead469817b91db61c84616d50bd251ecf8b5056c` had an earlier separate-run report of 100.47% short decode and 94.88% long decode. A controlled same-run Windows A/B against current main in [run 51912745841](https://github.com/ThoroughSmile/NEW_1/actions/runs/51912745841) did not reproduce that result: main measured 36.210 t/s short decode and the historical candidate 35.080 t/s, **−3.12%**. Against the same pinned llama.cpp run, main was 83.07% and the historical candidate 80.48%. Do not restore the old branch wholesale.
+
+## Isolated GDN pre-scaled-key decode test: in progress
+
+Commit d68d055 on `experiment/gdn-serial-prescaled-key-step-20261226` replaces only the current four-row Gated DeltaNet decode-step function with the historical pre-scaled-key serial state-column implementation; current state structures, GDN prefill, attention, Q6_K, Q4_K, and runtime remain unchanged. The independent Windows full-model run is [51913288890](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913288890), which passed the Release build and all five targeted correctness suites and reported 69.12% overall. A same-run main/candidate A/B is [51913315670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51913315670); its two Release builds passed and it is still verifying/downloading the matched model before the short-decode comparison. No speedup is claimed yet.
