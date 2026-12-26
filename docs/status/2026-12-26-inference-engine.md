@@ -90,3 +90,13 @@ Workflow [51907947224](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907
 ## Next direction
 
 The last two paired experiments both regressed or were effectively neutral: Q6_K R4 named accumulators (+0.42%, rejected as immaterial) and GDN four-row task partitioning (-2.86%). Do not continue changing task granularity without profile evidence. Reassess the quantized projection kernels, which account for nearly all measured decode projection time, and select a structurally different Q4_K/Q6_K path with a plausible double-digit improvement before running another full acceptance cycle.
+
+## GDN 512-task scheduler experiment: rejected
+
+The independent full-model run [51907947193](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947193) passed the Windows Release build, all five Qwen3.5 recurrent/attention/quantized correctness suites, model verification, and matched benchmark. It measured 69.11% geometric-mean performance against pinned llama.cpp: 83.27% short decode (36.422 vs. 43.747 t/s), 70.41% long decode (28.272 vs. 40.153 t/s), with prefill at 60.61% short and 62.45% long.
+
+The same-run paired workflow [51907947224](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947224) compared the 512-task GDN tile scheduler with main: main delivered 37.784 t/s short decode, while the candidate delivered 36.704 t/s, a **2.86% regression**. Candidate/main relative-to-llama.cpp ratios were 82.25% vs. 84.67%. Decision: reject the 512-task scheduler; do not merge it.
+
+## GDN grouped-tile scheduler experiment: in progress
+
+Commit 9ad4c8c on `experiment/gdn-4row-tile-decode-20261226` keeps the four-row kernel math but groups eight adjacent tiles into one scheduled task. For the Qwen3.5 target shape, this exposes 64 tasks instead of 16 head-sized tasks or 512 single-tile tasks. The new candidate has passed source checkout; the full acceptance build and paired main/candidate benchmark are running as [51908550013](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550013) and [51908550054](https://github.com/ThoroughSmile/NEW_1/actions/runs/51908550054). No speedup is claimed until both finish.
