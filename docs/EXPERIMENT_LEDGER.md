@@ -315,3 +315,15 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Authoritative paired main-vs-candidate short+long benchmark: [run 51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737). Both use the same verified model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, 4 workers, Release/AVX2 and identical 140/1,036-token prompt IDs; pinned llama.cpp is benchmarked on both token sequences.
 - Acceptance: +3% prefill in either phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either. Reject below +1%; 1–3% allows one controlled repeat only. No promotion unless correctness and paired gate pass.
 - At this checkpoint, both workflows are active and no pass/fail or speedup claim is made.
+
+
+### EXP-2026-12-26-PARALLEL-SWIGLU-AVX2 — rejected by paired A/B
+
+- Candidate commit: `83acb0d801b49cc7ab541a8573470cbdb601430d`.
+- Full validation [51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628): Windows Release build passed; all five correctness suites passed, including the new 65,539-value parallel-SwiGLU reference/in-place test; exact model SHA verified (`fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`).
+- Paired run [51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737): same Windows runner, Release/AVX2, four workers, same model SHA, identical prompt IDs at 140 and 1,036 tokens, and pinned llama.cpp references. Candidate marker `NEW1_PARALLEL_SWIGLU_AVX2=active` was present in both candidate runs, confirming the parallel path executed.
+- Same-run metrics:
+  - 140 tokens: main 115.17 tok/s prefill / 37.367 tok/s decode; candidate 115.43 / 37.372. **+0.23% prefill, +0.01% decode**.
+  - 1,036 tokens: main 113.73 tok/s prefill / 28.727 tok/s decode; candidate 114.27 / 28.697. **+0.48% prefill, -0.10% decode**.
+  - Pinned llama.cpp: short 170.395 tok/s prefill / 44.304 tok/s decode; long 175.789 / 40.732.
+- Decision: **reject and close**. Both prefill gains are below the 1% kill threshold despite the path executing, and decode is flat. Do not promote, rerun, or create task-grain variants. This shows that scheduling the SIMD SwiGLU stage over four workers is not a meaningful end-to-end bottleneck reduction on this runner.

@@ -373,3 +373,8 @@ The proposed candidate parallelizes independent 8-float AVX2 blocks through that
 Candidate `83acb0d` parallelizes large SwiGLU AVX2 batches across NEW_1's persistent four-worker pool, preserving the AVX2 sigmoid math and serial behavior for small calls. A 65,539-value scalar-reference test covers the parallel path, in-place reuse, extreme inputs and a 3-value tail.
 
 Full Windows correctness: [51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628). Paired short/long main-vs-candidate test: [51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737). Both are active. The runtime marker must appear before a candidate benchmark is considered valid; no promotion before the recorded performance gate passes.
+
+
+## Parallel AVX2 SwiGLU — rejected
+
+The candidate compiled and passed all five correctness suites, including its 65,539-value scalar-reference and in-place test. The runtime marker confirmed parallel SwiGLU actually ran. However, the paired same-run benchmark [51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737) showed only +0.23% short-prefill and +0.48% long-prefill throughput; decode changed +0.01% and -0.10%. Both prefill gains are below the 1% kill threshold. Candidate is rejected and remains off main; no grain-size variants will be tried. Full correctness run: [51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628).
