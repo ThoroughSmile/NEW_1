@@ -265,3 +265,8 @@ The candidate compiled successfully and all five targeted correctness suites pas
 | pinned llama.cpp | 170.64 tok/s | 44.835 tok/s |
 
 The candidate regressed **2.69% in prefill and 4.93% in decode** relative to main. It is rejected, stays off main, and will not be retested as-is. This is a measured negative result, not a pending test. The independent run [51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832) confirms its build and all five targeted suites passed; its model/prompt results are kept separately from the paired comparison. The append-only experiment ledger contains the full run fingerprints and measurements.
+
+
+## D3D11 Windows bridge validation — December 26, 2026
+
+The new D3D11 bridge startup/fallback tests passed. The hosted benchmark completed, but the runner exposed only Microsoft Hyper-V video and software WARP. It did not expose a physical GPU. WARP prefill/decode were 6.00/0.46 tok/s versus 158.44/44.43 tok/s on CPU; these figures do not predict R7 M460 performance. Physical-GPU operator correctness was skipped by the workflow as designed. No target Radeon performance claim is made. See [docs/HARDWARE_GPU_EXECUTION.md](../HARDWARE_GPU_EXECUTION.md) and [the experiment ledger](../EXPERIMENT_LEDGER.md).

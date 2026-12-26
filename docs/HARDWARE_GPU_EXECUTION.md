@@ -51,3 +51,8 @@ The bridge binds only to loopback by default. It starts llama.cpp as a child pro
 ## Validation status
 
 The D3D11 runtime integration and packaging source are committed. The pinned upstream Windows binaries are not compiled by NEW_1, and the resulting package has not yet been launched against the target Radeon R7 M460. No GPU speedup or hardware correctness claim is made until a real Qwen3.5 model completes inference and produces correct output on that machine. The previous custom Vulkan benchmark package is retired and is not part of the D3D11 runtime.
+
+
+## December 26, 2026 — hosted D3D11 smoke result
+
+The Windows D3D11 workflow completed and passed its bridge startup/fallback tests and a software-renderer Qwen3.5 smoke run ([run 51922206219](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206219)). This hosted runner exposed only Microsoft Hyper-V video and the Microsoft Basic Render Driver (WARP), not a physical GPU. The shortened WARP sample produced 6.00 tok/s prefill and 0.46 tok/s decode, against 158.44 and 44.43 tok/s on CPU. The workflow intentionally skipped physical-GPU MUL_MAT correctness tests. This is **not** a Radeon R7 M460 performance result and does not validate that target GPU. The D3D11 full-graph route remains the intended Windows GPU path; physical R7 M460 validation is still open.

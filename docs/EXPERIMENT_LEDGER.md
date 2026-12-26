@@ -141,3 +141,14 @@ Implementation reuses the existing Q4_K interleaved-8 and Q6_K interleaved-4 ker
 **Windows unit-test checkpoint:** the D3D11 workflow [51922206219](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206219) passed the new server startup/fallback test step on the first attempt. This includes success with Radeon selected, D3D11 process exit followed by CPU fallback, and explicit CPU-only startup. The Qwen3.5 D3D11-vs-CPU benchmark step is still running; physical-vs-WARP device class and throughput are not yet known.
 
 The same main push triggered generic CPU acceptance [51922206244](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206244) because the new tests live under `tests/`. It contains no runtime changes; treat it as CI correctness/build verification only, not a new inference benchmark or engine performance result.
+
+
+### EXP-2026-12-26-D3D11-WINDOWS-WARP-SMOKE — completed, target GPU not present
+
+- Main commit under test: `702018442840329c65dba9955d769896ef853669`; workflow: [51922206219](https://github.com/ThoroughSmile/NEW_1/actions/runs/51922206219); artifact: `17902416143`.
+- The three bridge tests passed: Radeon selection on D3D11 startup, D3D11 startup failure followed by CPU fallback, and explicit CPU-only launch.
+- The matched benchmark runner reported only `Microsoft Hyper-V Video` and enumerated D3D11's `Microsoft Basic Render Driver` (software WARP). It did **not** expose a physical GPU.
+- The test correctly reduced its software-only sample to a 64-token prompt, 16 generated tokens, one repetition. The checked Qwen3.5 0.8B Q4_K_M model SHA-256 was `2c49cd8cb9c15a451dd6087b8ae9676f1fc2556501bb0717cc1ba3fcae413c27`; D3D11 release v0.8.3 SHA-256 verified.
+- WARP vs CPU throughput: prefill 6.00 vs 158.44 tok/s; decode 0.46 vs 44.43 tok/s. These are software-renderer timings and are not an estimate of the Radeon R7 M460.
+- D3D11 MUL_MAT backend ops correctness tests were explicitly not run because WARP is software-only.
+- Decision: bridge and software backend smoke path pass. No physical Radeon validation, no GPU speedup claim, and no inference-performance promotion. The only valid target-hardware conclusion is still pending a machine with the R7 M460.
