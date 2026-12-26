@@ -317,3 +317,10 @@ The direct path was confirmed active. It regressed 3.96% prefill and 1.55% decod
 ### Direct vecdot numeric diagnostic — final
 
 Diagnostic run [51924567943](https://github.com/ThoroughSmile/NEW_1/actions/runs/51924567943) confirms the direct Q6_K integration is numerically wrong: on the first failing row, direct output was 0.0, native R4 output -925.274, and dequantized reference -928.426 (allowed error 461.877; native R4 error 3.151). The fixture/reference are valid; the direct call returns zero. The experiment remains rejected and is closed, with no further benchmark run.
+
+
+## Next measured prefill candidate — Q4_K AVX2 panel unpack
+
+The mainline Qwen3.5 projection profile shows 48 FFN gate/up Q4_K tensors consume 94.512 MiB of encoded weights (about 176.18 million Q4_K values) and 251.398 ms in the 140-token prompt pass. The current tiled kernel expands those packed nibbles with scalar loops despite an existing AVX2 helper that expands low/high nibbles from a 32-byte block at once.
+
+The next experiment replaces only that scalar Q4_K panel-unpack loop with the existing AVX2 nibble-unpack primitive. Its paired acceptance gate is +3% short-prefill throughput with no worse than -1% decode regression. Existing dequantized-reference tests cover the tiled Q4_K path. Details and no-repeat rules are in the experiment ledger.

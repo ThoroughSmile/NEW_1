@@ -236,3 +236,16 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - On the first failing output row (row 1), direct ggml Q6_K vecdot returned **0.0**, native R4 returned **-925.274**, and the dequantized reference was **-928.426**. Absolute dot bound 30,791.1; allowed tolerance 461.877. The native R4 error was 3.15149; direct error was 928.426.
 - The failure is therefore not the fixture or reference tolerance: native R4 is correct, while the direct row-dot integration is returning a zero result for a nonzero row. The direct path was confirmed active.
 - Decision remains **closed and rejected**. Do not debug through another benchmark cycle or build parameter variants. A future direct-dot attempt would require a separately justified correction to its low-level ABI / format wiring and a fresh correctness-only proof before any performance test; otherwise use the existing R4 kernel.
+
+
+### Planned candidate — EXP-2026-12-26-Q4K-AVX2-PANEL-UNPACK
+
+- Target: 140-token Qwen3.5 Q4_K prefill, specifically FFN `ffn_gate` and `ffn_up` matrices.
+- Profile evidence: the five-repetition mainline profile [51901523257](https://github.com/ThoroughSmile/NEW_1/actions/runs/51901523257) has 24 layers. Across 48 FFN gate/up Q4_K tensors, the 140-token pass processes 94.512 MiB encoded weights (about 176.18 million Q4_K values) and attributes 251.398 ms to those projections (sum of per-tensor kernel profile timings). Separately measured FFN layer profiles show roughly 269 ms gate/up time across 24 layers; the 541 ms FFN total includes SwiGLU and Q6_K down projections. These numbers are distinct profiling views and must not be added together.
+- Bottleneck: `unpack_q4k_metadata_panel` currently expands each Q4_K block with scalar nested loops over eight 32-value nibble groups, even though the same file already has `tiled_unpk_nib4_avx2`, which converts one 32-byte packed group into both 32-value low/high nibble vectors.
+- Proposed change: replace only the scalar 8×32 nibble extraction in `unpack_q4k_metadata_panel` with four calls to the existing AVX2 helper per 256-value block. Keep scale/minimum decoding, packed-weight layouts, activation panels, microkernel, row scheduling, and all other paths unchanged.
+- Expected effect: process the 176.18 million gate/up Q4_K values using 4 vector nibble-unpack operations per block rather than 256 scalar iterations; targeted opportunity is the 251.4 ms FFN gate/up projection budget. The unpack substage has not yet been separately timed; therefore the performance gate, not the operation-count reduction, decides value.
+- Correctness: existing `inference_qwen35_weights_tests` include Q4_K tiled multi-block, token-tail, and concatenated large-batch dequantized-reference checks. Run all five existing targeted suites; no duplicate microbenchmarks.
+- Acceptance: one paired same-run main-vs-candidate Windows Release/AVX2 test, same model SHA/prompt IDs, four workers, with pinned llama.cpp reference. Require at least +3% short-prefill throughput and no worse than -1% decode. If gain is below 1%, reject immediately; 1–3% permits one controlled repeat only. No grain-size or parameter-variant sweep.
+- Model SHA: `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`.
+- Runtime scope: Q4_K panel unpack helper only. No GGML backend enablement, no Q6_K changes, no GPU changes.
