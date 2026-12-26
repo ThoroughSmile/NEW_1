@@ -188,25 +188,28 @@ jobs:
           gains_pct = {name: (ratio - 1.0) * 100.0 for name, ratio in ratios.items()}
           target_phase, target_gain_pct = max(gains_pct.items(), key=lambda item: item[1])
           max_regression_pct = target_gain_pct / 5.0
+          non_target_regressions = {
+              phase: -gain_pct
+              for phase, gain_pct in gains_pct.items()
+              if phase != target_phase and gain_pct < 0.0
+          }
+          combined_regression_pct = sum(non_target_regressions.values())
           print(f"TARGET_PHASE={target_phase}")
           print(f"TARGET_GAIN={target_gain_pct:+.2f}%")
-          print(f"MAX_OTHER_PHASE_REGRESSION={max_regression_pct:.2f}%")
+          print(f"MAX_COMBINED_OTHER_PHASE_REGRESSION={max_regression_pct:.2f}%")
+          print(f"COMBINED_OTHER_PHASE_REGRESSION={combined_regression_pct:.2f}%")
           for phase, gain_pct in gains_pct.items():
               print(f"{phase.upper()}_CHANGE={gain_pct:+.2f}%")
-          regressions = {
-              phase: gain_pct
-              for phase, gain_pct in gains_pct.items()
-              if phase != target_phase and gain_pct < -max_regression_pct
-          }
-          if target_gain_pct >= 3.0 and not regressions:
-              print("RESULT=PASS_PERSISTENT_KV_PROPORTIONAL_GATE")
+          print(f"OTHER_PHASE_REGRESSION_BREAKDOWN={non_target_regressions}")
+          if target_gain_pct >= 3.0 and combined_regression_pct <= max_regression_pct:
+              print("RESULT=PASS_PERSISTENT_KV_COMBINED_REGRESSION_GATE")
           else:
-              print("RESULT=REJECT_PERSISTENT_KV_PROPORTIONAL_GATE")
+              print("RESULT=REJECT_PERSISTENT_KV_COMBINED_REGRESSION_GATE")
               if target_gain_pct < 3.0:
                   raise SystemExit("No category reached the minimum +3% target gain.")
               raise SystemExit(
-                  "A non-target category exceeded the proportional regression budget: "
-                  + repr(regressions)
+                  "The combined non-target category regressions exceeded the shared budget: "
+                  + repr(non_target_regressions)
               )
           PY
       - name: Upload all paired logs and matched token IDs
