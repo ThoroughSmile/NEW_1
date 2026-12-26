@@ -191,7 +191,7 @@ inference::GGUFLoadedModel make_q6k_model() {
 
 inference::GGUFLoadedModel make_q6k_r4_model() {
     constexpr std::size_t columns = 512U;
-    constexpr std::size_t rows = 8U;
+    constexpr std::size_t rows = 16U;
     inference::GGUFLoadedModel model;
     model.file.tensor_ranges_validated = true;
     model.file.tensor_data_offset = 64U;
