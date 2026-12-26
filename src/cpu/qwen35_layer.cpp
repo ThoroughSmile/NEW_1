@@ -98,6 +98,7 @@ void run_feed_forward_batch(
     double ffn_gate_up_ms = 0.0;
     double ffn_swiglu_ms = 0.0;
     double ffn_down_ms = 0.0;
+    double ffn_fused_swiglu_down_ms = 0.0;
 #endif
     const auto embedding = static_cast<std::size_t>(config.embedding_length);
     const auto ffn = static_cast<std::size_t>(config.feed_forward_length);
@@ -132,21 +133,33 @@ void run_feed_forward_batch(
         FfnProfileClock::now() - ffn_phase_started).count();
     ffn_phase_started = FfnProfileClock::now();
 #endif
-    // Reuse the gate half as the SwiGLU output after its source values are consumed.
-    swiglu_f32(gate, up, gate);
-#if INFERENCE_ENABLE_WEIGHT_PROFILING
-    ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
-        FfnProfileClock::now() - ffn_phase_started).count();
-    ffn_phase_started = FfnProfileClock::now();
-#endif
-
     std::vector<float> down(embedding * batch_size);
-    weights.linear(down_name, gate, batch_size, down);
+    const bool fused_swiglu_down =
+        weights.linear_swiglu(down_name, gate, up, batch_size, down);
 #if INFERENCE_ENABLE_WEIGHT_PROFILING
-    ffn_down_ms = std::chrono::duration<double, std::milli>(
-        FfnProfileClock::now() - ffn_phase_started).count();
-    ffn_phase_started = FfnProfileClock::now();
+    if (fused_swiglu_down) {
+        ffn_fused_swiglu_down_ms = std::chrono::duration<double, std::milli>(
+            FfnProfileClock::now() - ffn_phase_started).count();
+        ffn_phase_started = FfnProfileClock::now();
+    } else
 #endif
+    {
+        // Preserve the standard path for non-Q6_K weights, GPU builds and
+        // single-token decode. CPU Q6_K prefill can fuse the activation into
+        // the Q8_K tile pack and avoid writing a full SwiGLU matrix.
+        swiglu_f32(gate, up, gate);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        ffn_swiglu_ms = std::chrono::duration<double, std::milli>(
+            FfnProfileClock::now() - ffn_phase_started).count();
+        ffn_phase_started = FfnProfileClock::now();
+#endif
+        weights.linear(down_name, gate, batch_size, down);
+#if INFERENCE_ENABLE_WEIGHT_PROFILING
+        ffn_down_ms = std::chrono::duration<double, std::milli>(
+            FfnProfileClock::now() - ffn_phase_started).count();
+        ffn_phase_started = FfnProfileClock::now();
+#endif
+    }
     for (std::size_t i = 0; i < output.size(); ++i) {
         output[i] = residual[i] + down[i];
     }
@@ -156,9 +169,10 @@ void run_feed_forward_batch(
     const double ffn_total_ms = std::chrono::duration<double, std::milli>(
         FfnProfileClock::now() - ffn_total_started).count();
     std::fprintf(stderr,
-        "QWEN_FFN_PROFILE layer=%zu batch=%zu norm_ms=%.3f gate_up_ms=%.3f swiglu_ms=%.3f down_ms=%.3f residual_ms=%.3f total_ms=%.3f\n",
+        "QWEN_FFN_PROFILE layer=%zu batch=%zu norm_ms=%.3f gate_up_ms=%.3f swiglu_ms=%.3f down_ms=%.3f fused_swiglu_down_ms=%.3f residual_ms=%.3f total_ms=%.3f\n",
         layer_index, batch_size, ffn_norm_ms, ffn_gate_up_ms,
-        ffn_swiglu_ms, ffn_down_ms, ffn_residual_ms, ffn_total_ms);
+        ffn_swiglu_ms, ffn_down_ms, ffn_fused_swiglu_down_ms,
+        ffn_residual_ms, ffn_total_ms);
 #endif
 }
 
