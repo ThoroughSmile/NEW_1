@@ -573,6 +573,25 @@ void Qwen35WeightStore::linear(
 
         const auto payload = model_.tensor_payload(*descriptor);
 
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+        // Isolate the largest decode projection: token_embd.weight is the
+        // Q6_K vocabulary matrix and dominates measured single-token output
+        // projection time. Test ggml's AVX2 CPU kernel for this matrix only;
+        // all other single-token projections retain NEW_1's native kernels.
+        if (batch_size == 1U && descriptor->ggml_type == 14U
+            && weight_name == "token_embd.weight"
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            static std::atomic_flag reported_q6_output_head = ATOMIC_FLAG_INIT;
+            if (!reported_q6_output_head.test_and_set(std::memory_order_relaxed)) {
+                std::fputs("NEW1_GGML_Q6K_OUTPUT_HEAD=active\\n", stderr);
+            }
+            return;
+        }
+#endif
+
 #if INFERENCE_HAS_GGML_VULKAN
         if (vulkan_linear_backend_
             && batch_size >= vulkan_linear_backend_->minimum_batch_size()
@@ -592,12 +611,6 @@ void Qwen35WeightStore::linear(
                 input, batch_size, output, 4)) {
             return;
         }
-
-        // Long Q6_K prefill is dispatched to NEW_1's native AVX2 tiled
-        // kernel below. Do not route it through ggml_cpu_matmul here: that
-        // bypasses the feature-major Q8_K packer and its parallel tile work.
-        // Keep upstream ggml as the fallback when the native AVX2 path is not
-        // available, and retain the cached R4 kernel for single-token decode.
 
         if (batch_size >= 64U && descriptor->ggml_type == 13U
             && ggml_cpu_matmul(
@@ -798,6 +811,18 @@ void Qwen35WeightStore::linear(
             }
 #endif
         }
+
+#if INFERENCE_HAS_GGML_CPU_MATMUL
+        // Preserve the upstream Q6_K fallback when the native AVX2 kernel
+        // cannot run, without intercepting the native path on supported CPUs.
+        if (batch_size >= 64U && descriptor->ggml_type == 14U
+            && ggml_cpu_matmul(
+                payload, descriptor->ggml_type,
+                input_features, output_features,
+                input, batch_size, output, 4)) {
+            return;
+        }
+#endif
 
         // Quantized matrices stay compressed. Decode only a bounded row tile,
         // then multiply that tile against one or more activation columns.
