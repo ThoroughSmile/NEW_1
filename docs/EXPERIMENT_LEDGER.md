@@ -461,3 +461,14 @@ Focused tests compare persistent decode against full-prefix repacking through po
 **Status at this record:** build step is active; no correctness, activation, performance or promotion result exists. The candidate stays off \`main\`.
 
 **CI overhead note:** broad existing push triggers launched redundant generic runs for intermediate source commits: \`52000334956\`, \`52000363219\`, \`52000412992\`, \`52000460810\`, \`52000623836\`. They are not acceptance results. Do not create more candidate source commits until paired run 52000806513 finishes; batch any required fixes into one commit.
+
+
+### EXP-2026-12-26-ATTENTION-PERSISTENT-KV-PANELS — build/correctness gate completed
+
+Dedicated paired run [52000806513](https://github.com/ThoroughSmile/NEW_1/actions/runs/52000806513):
+- Main control and candidate configured and built successfully with identical Windows Release/AVX2 settings.
+- Focused \`inference_qwen35_attention_tests\` and \`inference_qwen35_layer_tests\` both passed, including the new persistent-cache boundary, long-prefix and reset tests.
+- Model SHA verified as \`fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526\`.
+- Five fresh short and long paired inference processes per engine are still running. Prompt-ID/activation-marker validation, pinned llama.cpp measurements and performance gate remain pending.
+
+The source passed compilation and focused correctness. No performance result or promotion decision is available yet. Do not create another candidate variant or repeat this workflow.
