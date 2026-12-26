@@ -260,3 +260,19 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 - Authoritative paired main-vs-candidate short+long run: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991). Same model SHA, Release AVX2, four workers, matched prompt IDs (140 and 1,036 tokens), and pinned llama.cpp reference for both phases. Broad ggml matmul/GDN are disabled.
 - Paired gate: at least +3% prefill in either short or long phase, no worse than -1% prefill in the other phase, and no worse than -1% decode in either phase. Below +1% best prefill gain is immediate rejection; 1–3% permits at most one controlled repeat. Do not rerun these IDs if they complete or produce a valid result.
 - At ledger update, both jobs were active in their build/setup steps and no pass/fail or performance claim is yet made.
+
+
+### EXP-2026-12-26-Q4K-AVX2-PANEL-UNPACK — accepted and promoted
+
+- Candidate branch/source commit: `experiment/q4k-avx2-panel-unpack-20261226` / `165ec3b4daca3bf444034c58bc51214fbcd14291`.
+- Full Windows validation: [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853) completed successfully: Release build, all five targeted Qwen3.5 suites, exact model SHA verification, and full custom-vs-llama benchmark.
+- Authoritative same-run paired comparison: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991), Release/AVX2, four workers, model SHA `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`, identical prompt IDs at 140 and 1,036 tokens, pinned llama.cpp references for both.
+- Candidate vs current main:
+  - 140-token prefill: **+10.90%**.
+  - 1,036-token prefill: **+0.44%**.
+  - 140-token decode: **+0.32%**.
+  - 1,036-token decode: **-0.59%**.
+- Gate: best prefill gain +10.90% ≥ +3%; the other prefill phase is above -1%; both decode phases are above -1%. **PASS**.
+- Runtime implementation: Q4_K tiled panel nibble expansion now uses four AVX2 unpack operations per 256-value block, using the pre-existing `tiled_unpk_nib4_avx2` helper. Scale/minimum extraction, Q4_K dot math, activation quantization, microtile layout and thread scheduling did not change.
+- Promotion: copied only `src/cpu/qk_tiled_matmul_avx2.cpp` to `main`. The experiment-only paired workflow stays on the experiment branch. Main promotion commit also updates this ledger and the status report atomically.
+- No repeat of these same paired or full-validation tests is warranted. The main push will trigger the repository's standard single Windows acceptance run for the promoted commit; track that run rather than launching a new manual comparison.

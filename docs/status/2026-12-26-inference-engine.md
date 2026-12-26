@@ -331,3 +331,17 @@ The next experiment replaces only that scalar Q4_K panel-unpack loop with the ex
 The new candidate replaces the scalar low/high nibble expansion inside the Q4_K tiled panel loader with four calls to the existing AVX2 nibble-unpack primitive per 256-value Q4_K block. It does not change Q4_K arithmetic or scheduling. The profile shows the 48 FFN gate/up Q4_K weights process 94.512 MiB per 140-token prompt and consume 251.398 ms across their individual projections.
 
 Full validation: [51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853). Paired main-vs-candidate, short and long prefill: [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991). Both are active; no speedup is claimed until the paired gate passes.
+
+
+## Q4_K AVX2 tiled panel unpack — accepted and promoted
+
+The scalar Q4_K nibble-expansion loop has been replaced with the existing AVX2 nibble-unpack helper. Windows Release build and all five targeted Qwen3.5 test suites passed in [full validation run 51925335853](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335853).
+
+The paired same-run comparison [51925335991](https://github.com/ThoroughSmile/NEW_1/actions/runs/51925335991) passed the acceptance gate:
+
+| Phase | Prefill vs main | Decode vs main |
+|---|---:|---:|
+| 140-token prompt | **+10.90%** | +0.32% |
+| 1,036-token prompt | +0.44% | -0.59% |
+
+Both prefill phases stayed within the -1% regression limit and both decode phases stayed within the -1% limit. The short-prefill gain exceeded the +3% requirement. The runtime change is now promoted to `main`; the paired workflow remains experiment-only. The standard mainline Windows acceptance run will verify the promoted commit.
