@@ -750,31 +750,58 @@ void Qwen35WeightStore::linear(
                 && capabilities.fma == FeatureSupport::Supported
                 && capabilities.f16c == FeatureSupport::Supported) {
                 // The tied embedding/output projection is repeatedly read at
-                // decode. Repack Q6_K four rows together once, then compute
-                // four logits per AVX2 vector while sharing each Q8_K input.
+                // decode. Repack four rows together in a padded R4 layout so
+                // qh/ql arrays land on 32-byte boundaries for AVX2 loads.
                 constexpr std::uint64_t max_q6k_r4_cache_bytes =
                     2ULL * 1024ULL * 1024ULL * 1024ULL;
+                constexpr std::size_t cache_alignment_slack = 31U;
                 if (output_features % 4U == 0U) {
+                    const std::size_t packed_size =
+                        ggml_q6_k_interleaved4_repacked_size(
+                            output_features, input_features);
+                    const bool allocation_size_valid =
+                        packed_size != 0U
+                        && packed_size <= std::numeric_limits<std::size_t>::max()
+                            - cache_alignment_slack;
+                    const std::size_t allocation_size =
+                        allocation_size_valid ? packed_size + cache_alignment_slack : 0U;
                     auto cached = q6k_interleaved4_cache_.find(weight_name);
                     if (cached == q6k_interleaved4_cache_.end()
+                        && allocation_size_valid
                         && q6k_interleaved4_cached_bytes_ <= max_q6k_r4_cache_bytes
-                        && payload.size() <= max_q6k_r4_cache_bytes
+                        && allocation_size <= max_q6k_r4_cache_bytes
                             - q6k_interleaved4_cached_bytes_) {
-                        std::vector<std::byte> repacked(payload.size());
+                        std::vector<std::byte> repacked(allocation_size);
+                        const auto address = reinterpret_cast<std::uintptr_t>(repacked.data());
+                        const std::size_t aligned_offset =
+                            static_cast<std::size_t>((32U - (address & 31U)) & 31U);
+                        std::span<std::byte> aligned_payload(
+                            repacked.data() + aligned_offset, packed_size);
                         ggml_q6_k_repack_rows_interleaved4_avx2(
-                            payload, output_features, input_features, repacked);
+                            payload, output_features, input_features, aligned_payload);
+                        const std::string cache_key(weight_name);
                         auto inserted = q6k_interleaved4_cache_.emplace(
-                            std::string(weight_name), std::move(repacked));
+                            cache_key, std::move(repacked));
                         cached = inserted.first;
                         if (inserted.second) {
+                            q6k_interleaved4_cache_offsets_.emplace(
+                                cache_key, aligned_offset);
                             q6k_interleaved4_cached_bytes_ += cached->second.size();
                         }
                     }
                     if (cached != q6k_interleaved4_cache_.end()) {
-                        ggml_q6_k_matvec_interleaved4_f32_avx2(
-                            cached->second, output_features, input_features,
-                            input, output);
-                        return;
+                        const auto offset = q6k_interleaved4_cache_offsets_.find(weight_name);
+                        if (offset != q6k_interleaved4_cache_offsets_.end()
+                            && packed_size != 0U
+                            && offset->second <= cached->second.size()
+                            && packed_size <= cached->second.size() - offset->second) {
+                            const std::span<const std::byte> aligned_payload(
+                                cached->second.data() + offset->second, packed_size);
+                            ggml_q6_k_matvec_interleaved4_f32_avx2(
+                                aligned_payload, output_features, input_features,
+                                input, output);
+                            return;
+                        }
                     }
                 }
                 // Non-multiple-of-four tensors or a full repack cache retain
