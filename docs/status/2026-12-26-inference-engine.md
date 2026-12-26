@@ -36,3 +36,12 @@ Windows CI run [51905624729](https://github.com/ThoroughSmile/NEW_1/actions/runs
 3. Keep short-context decode as the nearest parity target. The requirement remains at least one category at or above 100% of llama.cpp; the current best measured short-decode result is 88.1%.
 4. Promote only changes that pass the full Windows correctness and matched-throughput gates. Keep reports dated and include exact commit and run IDs.
 
+## Follow-up profile: four-accumulator diagnosis
+
+Candidate profile run [51906244874](https://github.com/ThoroughSmile/NEW_1/actions/runs/51906244874) completed successfully on the four-accumulator branch. Its nine-step decode profile recorded 274.852 ms total projection time, including 144.869 ms for Q6_K. The corresponding mainline profile in run 51901523257 recorded 200.104 ms total projection time, including 100.754 ms for Q6_K. These are separate hosted runner allocations, so the totals are diagnostic rather than a paired A/B.
+
+The most relevant per-tensor readings were also worse on the candidate: token_embd.weight measured 69.386 ms vs. 52.524 ms on main, and blk.0.attn_qkv.weight measured 2.519 ms vs. 1.813 ms. This supports rejecting the dynamic four-entry vector-accumulator array; the candidate likely caused register spills or extra indexed vector traffic. Do not isolate or merge this implementation.
+
+## Next experiment
+
+Commit c7e4c23 on experiment/q6k-r4-twoacc-20261226 replaces the indexed four-element vector array with two named vector accumulators and a predictable even/odd group split. The Windows matched acceptance run is [51906564741](https://github.com/ThoroughSmile/NEW_1/actions/runs/51906564741). It remains experimental until the correctness suites and full-model ratios complete.
