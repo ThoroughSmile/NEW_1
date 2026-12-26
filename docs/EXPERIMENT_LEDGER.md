@@ -375,3 +375,6 @@ The same main push triggered generic CPU acceptance [51922206244](https://github
 
 
 - Single controlled median repeat workflow: [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191), workflow-only commit `12e3d5d2874edd6972ab04a99eecaf92479a2d1b`; runtime source remains frozen at `ce5fcb4b52e86c49849cbeeecf845a93d630aee5`. It runs three fresh inference trials per engine for both prompt lengths, alternates control/candidate order and verifies identical token IDs and candidate activation markers. This is the only authorized repeat.
+
+
+- Controlled repeat workflow incident: initial run [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191) built both binaries and verified the model, but its short-run shell loop failed before launching either model because `${order[@]}` was escaped literally. No timing samples were collected, so it is not a performance repeat. Workflow-only correction: `cd852326ebc7afb4220ec9a9da38b5f35e2221b0`; the kernel source remains unchanged. The single measurement repeat remains authorized and will run only after this shell fix.

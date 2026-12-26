@@ -432,3 +432,8 @@ This does not meet the +3% acceptance threshold, but falls in the predefined 1â€
 
 
 The single permitted median-based repeat is running in [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191). It changes only the experiment workflow, not runtime code. Three alternating control/candidate process runs will be measured for each prompt length; the median is the final decision input.
+
+
+## Controlled repeat workflow correction
+
+The first median-repeat attempt [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191) successfully built both binaries and verified the model, but the shell loop failed before launching inference because an escaped array variable was treated literally. No model measurements were collected. The workflow-only correction is `cd852326ebc7afb4220ec9a9da38b5f35e2221b0`; the kernel source is unchanged. The one authorized measurement repeat remains pending.
