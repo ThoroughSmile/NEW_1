@@ -2,7 +2,7 @@ name: Current-main Qwen3.5 projection profile
 
 on:
   push:
-    branches: [main]
+    branches: [main, "experiment/q6k-parallel-activation-pack-20261226"]
 
 permissions:
   contents: read
