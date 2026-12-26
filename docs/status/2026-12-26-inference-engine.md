@@ -241,3 +241,14 @@ The previously pending GDN pre-scaled-key A/B is complete. In [run 51913315670](
 The Q4_K streaming-SwiGLU candidate is also closed. Its long paired test improved prefill only 0.50% and regressed decode 1.19%; its short-prompt results were not repeatable. It remains off main. The long llama.cpp reference step had a workflow command-line formatting failure, but that does not change the candidate-vs-main rejection.
 
 The append-only test and experiment record is now maintained at [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md). It contains source/runtime fingerprints, model and prompt hashes, build/thread settings, run IDs, test results, and explicit no-repeat decisions. New tests must be checked against that ledger before launch.
+
+
+## Mixed Q4_K/Q6_K decode scheduler — December 26, 2026 checkpoint
+
+A new experimental candidate has been implemented on `experiment/mixed-q4k-q6k-decode-scheduler-20261226`. It shares the Q8_K activation pack between the recurrent Q6_K QKV projection and Q4_K gate projection, then assigns their row groups to one four-worker queue. The dispatch is guarded to the recurrent six-Q6-groups-per-Q4-group shape; other cases retain the existing fallback. The Q4_K and Q6_K prefill paths and Vulkan dispatch were not changed.
+
+**Validated:** Windows Release/AVX2 build succeeded, all five targeted Qwen3.5 test suites passed, and the new mixed-pair differential test is included. The verified model fingerprint is `fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526`. Full validation run: [51917614832](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917614832).
+
+**Not yet validated:** performance. A separate paired main-vs-candidate workflow is building both runtimes with the same settings and will compare short decode with identical prompt token IDs: [51917821247](https://github.com/ThoroughSmile/NEW_1/actions/runs/51917821247). Do not promote this candidate unless short decode improves by at least 3% and prefill does not regress by more than 1%. It remains experimental and the main runtime is unchanged.
+
+The push trigger on the existing acceptance workflow caused duplicate runs for intermediate per-file commits. The experiment ledger records every run and identifies the final-source run as authoritative. Future multi-file updates will be committed in one Git tree/commit to avoid repeating acceptance on intermediate states. See [docs/EXPERIMENT_LEDGER.md](../EXPERIMENT_LEDGER.md) for the experiment, fingerprints, results, and no-repeat rules.
