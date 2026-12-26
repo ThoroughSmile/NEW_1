@@ -1,4 +1,4 @@
-name: Current-main Qwen3.5 projection profile
+name: Current-main Qwen3.5 four-phase operator profile
 
 on:
   push:
@@ -10,9 +10,9 @@ permissions:
 jobs:
   profile:
     if: contains(github.event.head_commit.message, '[profile]')
-    name: Profile current-main Qwen3.5 CPU projections
+    name: Profile current-main Qwen3.5 short/long prefill and decode
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout NEW_1 and pinned ggml source
         uses: actions/checkout@v4
@@ -59,93 +59,176 @@ jobs:
           cmake --build build --config Release --parallel 4 --target inference_generate
           if ($LASTEXITCODE -ne 0) { throw "Profile build failed." }
 
-      - name: Run current-main prefill and decode profile
+      - name: Capture short and long prompt profiles with decode
         shell: pwsh
         run: |
-          .\build\Release\inference_generate.exe .\Qwen_Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 9 128 9 2>&1 | Tee-Object -FilePath qwen35_projection_profile.log
-          if ($LASTEXITCODE -ne 0) { throw "Projection profile run failed." }
+          .\build\Release\inference_generate.exe .\Qwen_Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 128 32 2>&1 | Tee-Object -FilePath qwen35_short_profile.log
+          if ($LASTEXITCODE -ne 0) { throw "Short-context profile failed." }
+          .\build\Release\inference_generate.exe .\Qwen_Qwen3.5-0.8B-Q4_K_M.gguf "Hello" 32 1024 32 2>&1 | Tee-Object -FilePath qwen35_long_profile.log
+          if ($LASTEXITCODE -ne 0) { throw "Long-context profile failed." }
 
-      - name: Summarize projection hotspots
-        shell: pwsh
+      - name: Validate and summarize all four phases and operator/layer hotspots
+        shell: bash
         run: |
-          @'
+          python - <<'PY'
           import collections
+          import math
           import pathlib
           import re
 
-          log = pathlib.Path("qwen35_projection_profile.log").read_text(
-              encoding="utf-8", errors="replace"
-          )
-          enabled = re.findall(r"^KERNEL_PROFILE_ENABLED=(\d+)$", log, flags=re.MULTILINE)
-          if not enabled or enabled[-1] != "1":
-              raise SystemExit("Profile run did not emit enabled projection timings.")
+          CONFIGS = {
+              "SHORT": ("qwen35_short_profile.log", 140),
+              "LONG": ("qwen35_long_profile.log", 1036),
+          }
 
-          phases = collections.defaultdict(list)
-          phase = None
-          pattern = re.compile(
-              r"KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\S+) "
-              r"CALLS_PER_RUN=(\d+) AVG_US_PER_RUN=([0-9.]+) "
-              r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)"
-          )
-          for line in log.splitlines():
-              if line.startswith("KERNEL_PROFILE_PHASE="):
-                  phase = line.split("=", 1)[1].strip().upper()
-              elif phase and line.startswith("KERNEL_PROFILE_TENSOR="):
-                  match = pattern.fullmatch(line)
-                  if not match:
-                      raise SystemExit(f"Unexpected profile line: {line}")
-                  phases[phase].append(match.groups())
+          def value(log, key):
+              found = re.findall(rf"^{re.escape(key)}=([0-9.]+)$", log, re.M)
+              if not found:
+                  raise SystemExit(f"Missing {key}")
+              return float(found[-1])
 
-          if not phases.get("PREFILL"):
-              raise SystemExit("No prefill projection timings were emitted.")
+          def records(log, marker):
+              return re.findall(rf"^{marker} (.+)$", log, re.M)
 
-          prefill = re.findall(r"^PREFILL_MS=([0-9.]+)$", log, flags=re.MULTILINE)
-          if not prefill:
-              raise SystemExit("No PREFILL_MS metric was emitted.")
+          def rounds(lines, marker):
+              grouped = []
+              current = []
+              previous = -1
+              for line in lines:
+                  fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+                  if "layer" not in fields:
+                      raise SystemExit(f"Malformed {marker} record: {line}")
+                  layer = int(fields["layer"])
+                  if current and layer <= previous:
+                      grouped.append(current)
+                      current = []
+                  current.append(fields)
+                  previous = layer
+              if current:
+                  grouped.append(current)
+              return grouped
 
-          for phase_name in ("PREFILL", "DECODE"):
-              entries = phases.get(phase_name, [])
-              print(f"PROFILE_PHASE={phase_name}")
-              by_type = collections.defaultdict(float)
-              for name, tensor_type, calls, elapsed_us, encoded_mib in entries:
-                  by_type[tensor_type] += float(elapsed_us)
-              total_ms = sum(by_type.values()) / 1000.0
-              if phase_name == "PREFILL":
-                  phase_ms = float(prefill[-1])
-                  print(f"PROFILED_PHASE_MS={phase_ms:.3f}")
-                  print(f"PREFILL_PROJECTION_TIME_SUM_MS={total_ms:.3f}")
-                  print(f"PREFILL_PROJECTION_SHARE={total_ms / phase_ms * 100.0:.2f}%")
-              else:
-                  print(f"DECODE_PROJECTION_TIME_SUM_MS={total_ms:.3f}")
-              print(f"{phase_name}_PROJECTION_TIME_BY_TYPE:")
-              for tensor_type, elapsed_us in sorted(
-                  by_type.items(), key=lambda item: item[1], reverse=True
-              ):
-                  print(f"  {tensor_type}: {elapsed_us / 1000.0:.3f} ms")
-              print(f"TOP_20_{phase_name}_TENSORS:")
-              for name, tensor_type, calls, elapsed_us, encoded_mib in sorted(
-                  entries, key=lambda item: float(item[3]), reverse=True
-              )[:20]:
-                  print(
-                      f"  {name} | {tensor_type} | calls/run={calls} | "
-                      f"{float(elapsed_us) / 1000.0:.3f} ms/run | "
-                      f"{float(encoded_mib):.2f} MiB/run"
+          for label, (filename, expected_tokens) in CONFIGS.items():
+              log = pathlib.Path(filename).read_text(encoding="utf-8", errors="replace")
+              if value(log, "KERNEL_PROFILE_ENABLED") != 1:
+                  raise SystemExit(f"{label}: kernel profiling was not enabled")
+              prompt_tokens = int(value(log, "PROMPT_TOKENS"))
+              repetitions = int(value(log, "PROMPT_REPETITIONS"))
+              steps = int(value(log, "DECODE_FORWARD_STEPS"))
+              workers = int(value(log, "CPU_WORKER_POOL_SIZE"))
+              if prompt_tokens != expected_tokens:
+                  raise SystemExit(
+                      f"{label}: expected {expected_tokens} prompt tokens, got {prompt_tokens}"
                   )
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Profile summary failed." }
+              if repetitions != (128 if label == "SHORT" else 1024):
+                  raise SystemExit(f"{label}: prompt repetition count mismatch")
+              if steps != 32 or workers != 4:
+                  raise SystemExit(f"{label}: expected 32 decode steps and four workers")
 
-      - name: Print Qwen layer operator breakdown
-        shell: pwsh
-        run: |
-          $layerMatches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_LAYER_PROFILE ')
-          $ffnMatches = @(Select-String -Path qwen35_projection_profile.log -Pattern '^QWEN_FFN_PROFILE ')
-          if ($layerMatches.Count -eq 0 -or $ffnMatches.Count -eq 0) { throw "Qwen layer or FFN timing records were not emitted." }
-          $layerMatches | ForEach-Object { Write-Output $_.Line }
-          $ffnMatches | ForEach-Object { Write-Output $_.Line }
+              prefill_ms = value(log, "PREFILL_MS")
+              decode_tps = value(log, "MODEL_DECODE_TOKENS_PER_SECOND")
+              prefill_tps = prompt_tokens * 1000.0 / prefill_ms
+              print(
+                  f"{label}_PROMPT_TOKENS={prompt_tokens} "
+                  f"{label}_PREFILL_MS={prefill_ms:.3f} "
+                  f"{label}_PREFILL_TOKENS_PER_SECOND={prefill_tps:.3f} "
+                  f"{label}_DECODE_32_FORWARD_TOKENS_PER_SECOND={decode_tps:.3f}"
+              )
 
-      - name: Upload profile log
+              profile_phases = collections.defaultdict(list)
+              phase = None
+              tensor_pattern = re.compile(
+                  r"^KERNEL_PROFILE_TENSOR=(.*?) TYPE=(\S+) "
+                  r"CALLS_PER_RUN=(\d+) AVG_US_PER_RUN=([0-9.]+) "
+                  r"LOGICAL_ENCODED_MIB_PER_RUN=([0-9.]+)$"
+              )
+              for line in log.splitlines():
+                  if line.startswith("KERNEL_PROFILE_PHASE="):
+                      phase = line.split("=", 1)[1].strip()
+                  elif line.startswith("KERNEL_PROFILE_TENSOR="):
+                      match = tensor_pattern.fullmatch(line)
+                      if not match:
+                          raise SystemExit(f"Malformed tensor record: {line}")
+                      profile_phases[phase].append(match.groups())
+              for phase_name in ("PREFILL", "DECODE"):
+                  entries = profile_phases.get(phase_name, [])
+                  if not entries:
+                      raise SystemExit(f"{label}: no {phase_name} tensor profile")
+                  by_type = collections.defaultdict(float)
+                  for _, tensor_type, _, elapsed_us, _ in entries:
+                      by_type[tensor_type] += float(elapsed_us)
+                  print(
+                      f"{label}_{phase_name}_PROJECTION_TOTAL_MS="
+                      f"{sum(by_type.values()) / 1000.0:.3f}"
+                  )
+                  for tensor_type, elapsed_us in sorted(
+                      by_type.items(), key=lambda item: item[1], reverse=True
+                  ):
+                      print(
+                          f"{label}_{phase_name}_TYPE_{tensor_type}_MS="
+                          f"{elapsed_us / 1000.0:.3f}"
+                      )
+                  print(f"{label}_{phase_name}_TOP_TENSORS:")
+                  for name, tensor_type, calls, elapsed_us, encoded_mib in entries[:20]:
+                      print(
+                          f"  {name} | {tensor_type} | calls/run={calls} | "
+                          f"{float(elapsed_us) / 1000.0:.3f} ms/run | "
+                          f"{float(encoded_mib):.2f} MiB/run"
+                      )
+
+              layer_lines = records(log, "QWEN_LAYER_PROFILE")
+              ffn_lines = records(log, "QWEN_FFN_PROFILE")
+              layer_rounds = rounds(layer_lines, "QWEN_LAYER_PROFILE")
+              ffn_rounds = rounds(ffn_lines, "QWEN_FFN_PROFILE")
+              if len(layer_rounds) < 6 or len(ffn_rounds) < 6:
+                  raise SystemExit(
+                      f"{label}: expected warmup plus five measured layer/FFN profile rounds; "
+                      f"got {len(layer_rounds)} layer and {len(ffn_rounds)} FFN rounds"
+                  )
+              print(
+                  f"{label}_LAYER_PROFILE_ROUNDS={len(layer_rounds)} "
+                  f"{label}_FFN_PROFILE_ROUNDS={len(ffn_rounds)}"
+              )
+
+              def summarize_rounds(groups, label_prefix, categories):
+                  measured = groups[-5:]
+                  fields = sorted({
+                      key for group in measured for row in group for key in row
+                      if key.endswith("_ms") and key != "layer"
+                  })
+                  for category in categories:
+                      rows = [
+                          [row for row in group if row.get("type") == category]
+                          for group in measured
+                      ]
+                      if not any(rows):
+                          continue
+                      for field in fields:
+                          totals = [
+                              sum(float(row.get(field, 0.0)) for row in round_rows)
+                              for round_rows in rows
+                          ]
+                          mean = sum(totals) / len(totals)
+                          if mean:
+                              print(f"{label_prefix}_{category}_{field}_MEAN_MS={mean:.3f}")
+
+              summarize_rounds(
+                  layer_rounds, f"{label}_LAYER",
+                  ("recurrent", "full_attention")
+              )
+              summarize_rounds(
+                  ffn_rounds, f"{label}_FFN", ("",)
+              )
+
+          print("PROFILE_RESULT=FOUR_PHASE_OPERATOR_AND_LAYER_PROFILE_VALIDATED")
+          PY
+
+      - name: Upload short and long operator profile logs
         uses: actions/upload-artifact@v4
         with:
-          name: current-main-qwen35-projection-profile
-          path: qwen35_projection_profile.log
+          name: current-main-qwen35-four-phase-operator-profile
+          path: |
+            qwen35_short_profile.log
+            qwen35_long_profile.log
           if-no-files-found: error
+          retention-days: 30
