@@ -67,6 +67,15 @@ public:
         std::size_t batch_size,
         std::span<float> output);
 
+    // Fused SwiGLU activation and Q6_K down projection for batched CPU prefill.
+    // Returns false when the selected weight type/backend requires the standard path.
+    [[nodiscard]] bool linear_swiglu(
+        std::string_view weight_name,
+        std::span<const float> gate,
+        std::span<const float> up,
+        std::size_t batch_size,
+        std::span<float> output);
+
     [[nodiscard]] std::uint64_t decoded_bytes() const noexcept { return decoded_bytes_; }
     [[nodiscard]] bool upstream_ggml_cpu_matmul_enabled() const noexcept;
     [[nodiscard]] std::uint64_t q4k_interleaved8_cached_bytes() const noexcept {
