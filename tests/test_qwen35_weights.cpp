@@ -651,7 +651,7 @@ void test_q6k_direct_matvec_matches_decoder() {
 
 void test_q6k_r4_decode_matches_dequantized_reference_and_reuses_cache() {
     constexpr std::size_t columns = 512U;
-    constexpr std::size_t rows = 8U;
+    constexpr std::size_t rows = 16U;
     constexpr std::size_t row_bytes = (columns / 256U) * 210U;
     const auto model = make_q6k_r4_model();
     inference::Qwen35WeightStore weights(model);
