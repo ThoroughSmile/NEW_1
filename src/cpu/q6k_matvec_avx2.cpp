@@ -907,7 +907,6 @@ void q6k_rows_r4_q8k(
     std::size_t group_begin,
     std::size_t group_end) {
     constexpr std::size_t block_elements = 256U;
-    constexpr std::size_t source_block_bytes = 210U;
     const std::size_t blocks_per_row = columns / block_elements;
     const std::size_t r4_group_bytes = blocks_per_row * q6k_r4_block_bytes;
     const std::size_t expected_groups = rows / 4U;
