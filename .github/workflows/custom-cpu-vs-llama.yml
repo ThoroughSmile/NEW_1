@@ -90,8 +90,8 @@ jobs:
               echo "${label}: batch SwiGLU parallel path did not activate" >&2
               exit 1
             fi
-            if [[ "$label" == "long" ]] && ! grep -Fq "NEW1_Q6K_PARALLEL_PACK=active" "${label}_custom.log"; then
-              echo "${label}: Q6_K parallel activation packing did not activate" >&2
+            if [[ "$label" == "long" ]] && ! grep -Fq "NEW1_NATIVE_Q6K_TILED=active" "${label}_custom.log"; then
+              echo "${label}: native Q6_K tiled AVX2 projection did not activate" >&2
               exit 1
             fi
             python - "$label" <<'PY'
