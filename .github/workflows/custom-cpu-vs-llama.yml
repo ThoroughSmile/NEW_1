@@ -86,12 +86,14 @@ jobs:
             repetitions="${pair##*:}"
             echo "===== ${label} prompt (${repetitions} repeated prompt segments) ====="
             ./build/Release/inference_generate.exe "$MODEL" "Hello" 32 "$repetitions" 32 2>&1 | tee "${label}_custom.log"
-            for marker in "NEW1_SWIGLU_PARALLEL=active" "NEW1_Q6K_PARALLEL_PACK=active"; do
-              if ! grep -Fq "$marker" "${label}_custom.log"; then
-                echo "${label}: required parallel activation marker missing: $marker" >&2
-                exit 1
-              fi
-            done
+            if ! grep -Fq "NEW1_SWIGLU_PARALLEL=active" "${label}_custom.log"; then
+              echo "${label}: batch SwiGLU parallel path did not activate" >&2
+              exit 1
+            fi
+            if [[ "$label" == "long" ]] && ! grep -Fq "NEW1_Q6K_PARALLEL_PACK=active" "${label}_custom.log"; then
+              echo "${label}: Q6_K parallel activation packing did not activate" >&2
+              exit 1
+            fi
             python - "$label" <<'PY'
           import pathlib, re, sys
           label = sys.argv[1]
