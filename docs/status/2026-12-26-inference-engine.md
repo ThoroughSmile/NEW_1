@@ -128,3 +128,11 @@ Paired same-run A/B [51909578932](https://github.com/ThoroughSmile/NEW_1/actions
 ## Next experiment: paired R8 output-head kernel
 
 Stop changing the Q8 activation layout. The next candidate keeps the existing compact Q8 block and current R4 weight repack, but processes two adjacent R4 row groups together as one eight-output-row tile. It will load each Q8 activation vector once and reuse that register value in both R4 computations. The expected benefit is fewer activation-load instructions and fewer per-group loop iterations without expanding the weight cache. This remains experimental and must beat a same-run main control by a material margin.
+
+## Q6_K R8 paired-output experiment: paired result rejected
+
+The same-run Windows comparison [51910555670](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910555670) built current main and the R8 candidate with identical flags and verified the same Qwen3.5 model and prompt tokens. Main measured 36.824 t/s short decode; R8 measured 33.426 t/s: **−9.23%**. Prefill was 107.85 t/s on main vs. 104.81 t/s on R8. The candidate is rejected and will not be merged.
+
+The first full correctness run [51910573071](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910573071) exposed a test-fixture sizing mistake after expanding the Q6_K R4 fixture from 8 to 16 output rows: the fixture was 16 rows while the test still allocated an 8-element output span. The fixture consumer was corrected in commit b0295e9; the corrected full acceptance run is [51910890037](https://github.com/ThoroughSmile/NEW_1/actions/runs/51910890037). The corrected run passed the build, recurrent, attention, CPU operator, and expanded Q6_K weight tests, then entered the four-phase matched benchmark.
+
+Decision: the R8 paired-output design is rejected on paired performance. Keep the R4 implementation on main. Do not merge any R8 code.
