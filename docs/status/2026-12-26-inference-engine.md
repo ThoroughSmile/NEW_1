@@ -429,3 +429,6 @@ Full Release correctness passed in [51929734904](https://github.com/ThoroughSmil
 | 1,036 tokens | 137.55 tok/s | 138.42 tok/s | +0.63% | -0.50% |
 
 This does not meet the +3% acceptance threshold, but falls in the predefined 1–3% band. Exactly one controlled repeat is authorized: three fresh engine processes per side and prompt length, alternating control/candidate run order and using median throughput. Kernel source remains frozen at ce5fcb4; no parameter or source variants will be attempted. The candidate stays off main pending this final decision.
+
+
+The single permitted median-based repeat is running in [51932551191](https://github.com/ThoroughSmile/NEW_1/actions/runs/51932551191). It changes only the experiment workflow, not runtime code. Three alternating control/candidate process runs will be measured for each prompt length; the median is the final decision input.
