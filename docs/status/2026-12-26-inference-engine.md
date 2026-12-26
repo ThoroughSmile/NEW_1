@@ -378,3 +378,10 @@ Full Windows correctness: [51926586628](https://github.com/ThoroughSmile/NEW_1/a
 ## Parallel AVX2 SwiGLU — rejected
 
 The candidate compiled and passed all five correctness suites, including its 65,539-value scalar-reference and in-place test. The runtime marker confirmed parallel SwiGLU actually ran. However, the paired same-run benchmark [51926586737](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586737) showed only +0.23% short-prefill and +0.48% long-prefill throughput; decode changed +0.01% and -0.10%. Both prefill gains are below the 1% kill threshold. Candidate is rejected and remains off main; no grain-size variants will be tried. Full correctness run: [51926586628](https://github.com/ThoroughSmile/NEW_1/actions/runs/51926586628).
+
+
+## Experiment selection and current-main profile refresh
+
+The Q4_K AVX2 panel-unpack change is the latest validated runtime promotion. Parallel SwiGLU was fully tested and rejected (+0.23% short and +0.48% long prefill). Historical Q6_K output-head variants are closed, and prior Q4_K direct-panel variants regressed long prefill. The old Q6_K “parallel activation pack” branch had explicitly reverted its panel-pack regression, so it is not a new candidate.
+
+I am refreshing the projection profile on current main after the Q4_K promotion. This is a profile-only run to identify the next dominant Q4_K/Q6_K kernel stage; no code change or benchmark result is claimed by this step.
