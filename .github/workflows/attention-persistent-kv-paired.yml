@@ -141,6 +141,11 @@ jobs:
           set -euo pipefail
           mkdir -p tools
           cp candidate/tools/benchmark_llama_cpp_matched.cpp tools/benchmark_llama_cpp_matched.cpp
+          # The restored Actions cache may already contain a Git origin. The helper
+          # initializes this checkout and adds its own origin, so remove the stale one.
+          if [[ -d llama-cpp-baseline/llama.cpp/.git ]]; then
+            git -C llama-cpp-baseline/llama.cpp remote remove origin || true
+          fi
           python candidate/tools/benchmark_llama_cpp.py --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf --work-dir llama-cpp-baseline --token-ids-file short_token_ids.txt --threads 4 --generation-tokens 32 --repetitions 5 2>&1 | tee short-llama_cpp.log
           python candidate/tools/benchmark_llama_cpp.py --model ./Qwen_Qwen3.5-0.8B-Q4_K_M.gguf --work-dir llama-cpp-baseline --token-ids-file long_token_ids.txt --threads 4 --generation-tokens 32 --repetitions 5 --reuse-existing 2>&1 | tee long-llama_cpp.log
       - name: Compare median throughput and enforce KV-panel gate

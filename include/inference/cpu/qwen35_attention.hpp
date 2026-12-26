@@ -37,7 +37,6 @@ struct Qwen35FullAttentionLayerState {
     std::size_t head_dimension{0};
     std::vector<float> keys;
     std::vector<float> values;
-    Qwen35AttentionKeyPanelCache packed_key_cache;
 
     std::vector<float> normalized;
     std::vector<float> qkv;
@@ -56,6 +55,9 @@ struct Qwen35FullAttentionLayerState {
     std::vector<float> rope_cosine;
     std::vector<float> rope_sine;
     Qwen35FeedForwardScratch feed_forward;
+    // Keep the decode-only cache after existing hot prefill scratch members so
+    // adding it does not shift their object offsets in the prefill path.
+    Qwen35AttentionKeyPanelCache packed_key_cache;
 
     Qwen35FullAttentionLayerState(
         std::size_t context_limit = 4096,
