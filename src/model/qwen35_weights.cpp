@@ -586,7 +586,7 @@ void Qwen35WeightStore::linear(
                 input, batch_size, output, 4)) {
             static std::atomic_flag reported_q6_output_head = ATOMIC_FLAG_INIT;
             if (!reported_q6_output_head.test_and_set(std::memory_order_relaxed)) {
-                std::fputs("NEW1_GGML_Q6K_OUTPUT_HEAD=active\\n", stderr);
+                std::fputs("NEW1_GGML_Q6K_OUTPUT_HEAD=active\n", stderr);
             }
             return;
         }
