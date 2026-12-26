@@ -75,3 +75,18 @@ The corrected same-run A/B workflow [51907391506](https://github.com/ThoroughSmi
 ## Next experiment: recurrent decode work scheduling
 
 Stop tuning the Q6_K R4 accumulator chain. The next isolated candidate changes only Gated DeltaNet decode scheduling from one task per head (16 tasks for the target shape) to one task per independent four-value-row tile (512 tasks). The kernel math remains unchanged. This exposes more scheduling granularity but may add overhead; paired full-model short-decode measurement is required before promotion.
+
+## Paired A/B: four-row Gated DeltaNet decode scheduling
+
+Workflow [51907947224](https://github.com/ThoroughSmile/NEW_1/actions/runs/51907947224) compared current main with the isolated scheduler candidate on the same Windows runner, same verified GGUF, same prompt token IDs, same four-thread AVX2/FMA configuration, and the same pinned llama.cpp reference.
+
+| Engine | Short prefill | vs llama.cpp | Short decode | vs llama.cpp |
+|---|---:|---:|---:|---:|
+| Main control | 107.58 t/s | 63.13% | 37.784 t/s | 84.67% |
+| Four-row-tile scheduler | 106.55 t/s | 62.53% | 36.704 t/s | 82.25% |
+
+**Paired short-decode change: -2.86%.** The finer task partition regressed both prefill and decode. Decision: reject `experiment/gdn-4row-tile-decode-20261226`; do not merge the scheduler change.
+
+## Next direction
+
+The last two paired experiments both regressed or were effectively neutral: Q6_K R4 named accumulators (+0.42%, rejected as immaterial) and GDN four-row task partitioning (-2.86%). Do not continue changing task granularity without profile evidence. Reassess the quantized projection kernels, which account for nearly all measured decode projection time, and select a structurally different Q4_K/Q6_K path with a plausible double-digit improvement before running another full acceptance cycle.
