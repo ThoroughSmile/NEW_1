@@ -1,19 +1,24 @@
-# 2026-12-31 — Native Q4-only runtime cleanup
+# 2026-12-31 — Native Q4-only runtime enforcement
 
-## Approved contract
+## Required execution contract
 
-NEW_1 has one production execution engine: `new1-native-q4-cpu`. The previous dual-route package could select a bundled llama.cpp server when the Native Q4 profile did not match. That made performance-test provenance ambiguous.
+NEW_1 has exactly one production inference implementation: its own Native Q4 CPU engine. The daemon accepts only the mandatory Native Q4 model directory and weights. There is no llama.cpp server bridge, no llama.cpp model route, no model-mismatch retry, and no alternate CPU fallback. Production CMake requires Native Q4 and prevents a runtime build from enabling the separate llama.cpp reference-benchmark option.
 
-The source changes remove the llama.cpp execution route from the daemon and HTTP server; require Native Q4 model-directory and weights at startup; make Native Q4 mandatory in production CMake builds; and keep llama.cpp only as an explicit CPU benchmark baseline in a separate build directory. Workspace rejects fallback-bearing NEW_1 manifests and displays the active execution engine.
+The pinned llama.cpp source is retained only for explicit comparison benchmarks in a separate build configuration. It is not linked into `inference_core`, the daemon, or the runtime package. The reference benchmark configuration cannot be combined with a production runtime build.
 
-The runtime manifest no longer declares a fallback or references a bundled llama server. The packaging script only assembles Native Q4 runtime files and refuses a build configured with the reference benchmark option.
+## Corrective changes in this commit
 
-## Verification and blocker
+- Restored `src/model/qwen35_weights.cpp`, which CMake requires. Removed its upstream ggml CPU-matmul delegation so that the restored weight store uses NEW_1's own CPU kernels and native quantization/dequantization paths.
+- Deleted the old `bin/inference_server.exe` and `bin/inference_daemon.exe` from the repository. Their hashes matched the executables from the previous dual-route build; retaining them would have left a runnable path to the old fallback-capable code.
+- Updated the root manifests to mark the repository checkout as source-only and requiring a native rebuild. The old executable entries are removed. A checkout ZIP is not a runnable/importable runtime package until the Windows build script produces fresh executables.
+- Kept all changes confined to NEW_1. UNIFIED_APP was not changed.
 
-Focused Native Q4-only Python server/package tests were prepared. The earlier local pass results from the first cleanup draft were 21 server tests and 5 package tests; the replacement tests in this commit are narrower. A new full C++ build was not completed.
+## Verification and remaining build step
 
-The current GitHub `main` tree is missing `src/model/qwen35_weights.cpp` while CMake references it. This pre-existing missing source prevents certifying a clean Windows runtime rebuild. The embedded Windows server/daemon executables therefore have not yet been rebuilt from the native-only source in this change.
+The restored C++ source passed a local C++20 syntax-only compile with the ggml CPU delegation removed. The production source and CMake configuration contain no NEW_1 llama.cpp execution path. The old pre-cleanup Windows executables are no longer in the repository tree.
 
-No performance benchmark was run during cleanup. Old local Workspace speed comparisons are not valid Native Q4 measurements because the previous package could silently fall back. Do not repeat the full historical matrix. Once the missing source and binary rebuild are fixed, do one targeted Native Q4 startup/generation check and record the active engine identity.
+A fresh Windows Release build and packaged startup/generation check have **not** been completed here. The Windows build script is `tools/build_windows_runtime.ps1`; it builds with Native Q4 enabled and llama.cpp reference benchmarks disabled, runs the targeted correctness/package checks, and generates a new package manifest from the freshly built binaries. Until that build and its package verification succeed, do not import or benchmark a NEW_1 runtime.
+
+No performance benchmark was run in this correction. Previously supplied 21.78 and 22.09 tok/s readings remain backend-unverified and must not be recorded as Native Q4 results.
 
 GPU work remains deferred.

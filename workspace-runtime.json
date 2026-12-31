@@ -2,7 +2,7 @@
   "format_version": 1,
   "engine_id": "new1",
   "name": "NEW_1 Native Q4",
-  "version": "0.1.0-preview.16",
+  "version": "0.1.0-preview.17",
   "platform": "windows-x64",
   "protocol": "workspace_runtime_v1",
   "executable": "bin/inference_server.exe",
@@ -91,14 +91,6 @@
       "size": 314912,
       "sha256": "06bc74259454db08501c3edcb9226e79ac0e222ffc8db30a6b54ddf313fefa03"
     },
-    "bin/inference_daemon.exe": {
-      "size": 6768640,
-      "sha256": "b6d3cc78ab510fdf4f2a820d42fd9f62f9c0596668d55e68cbc31cd57a02bfe0"
-    },
-    "bin/inference_server.exe": {
-      "size": 9095358,
-      "sha256": "7fdde7f0845304e949ffab4dcce40615043bf476fa73bc65af44a2aacb171a4f"
-    },
     "bin/licenses/qwen35-cpu-MIT.txt": {
       "size": 1077,
       "sha256": "19a1711e0d30cec987b0067005355f33be20ff48859b13690830e7458db88cdf"
@@ -154,5 +146,7 @@
     "feed_forward_length": 3584,
     "max_optional_nextn_layers": 1
   },
-  "execution_engine": "new1-native-q4-cpu"
+  "execution_engine": "new1-native-q4-cpu",
+  "package_status": "source-only-requires-native-build",
+  "build_required": true
 }
