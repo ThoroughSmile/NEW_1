@@ -1,0 +1,8 @@
+[submodule "third_party/llama.cpp"]
+	path = third_party/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
+	shallow = true
+
+[submodule "third_party/qwen35-cpu"]
+	path = third_party/qwen35-cpu
+	url = https://github.com/Danmoreng/qwen35-cpu.git
