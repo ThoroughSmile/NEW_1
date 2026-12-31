@@ -1,22 +1,18 @@
 # NEW_1 experiment ledger — current runtime contract
 
-**Current state (2026-12-31):** NEW_1 production inference is Native Q4 only (`new1-native-q4-cpu`). The bundled llama.cpp server, launcher, automatic model fallback, and upstream ggml CPU execution switches are removed from the production route. The daemon and HTTP bridge require Native Q4 model assets and fail rather than switching engines. Workspace rejects manifests declaring fallback fields and shows the active execution engine.
+**Current production contract (2026-12-31):** NEW_1 inference is performed by its own Native Q4 implementation (`new1-native-q4-cpu`), built from the pinned `Danmoreng/qwen35-cpu` source plus NEW_1's own CPU model, weight-store, tokenizer, execution, and serving code. The production daemon requires Native Q4 model assets and fails on missing or mismatched assets; it has no llama.cpp bridge, no llama.cpp model route, and no retry or backend fallback. Production CMake links `inference_core` to `qwen35x_core`; it does not link the pinned llama.cpp library. The old fallback-capable Windows server and daemon executables were deleted from the repository in commit `2c23e8498aa2895313965489fd56f19b914b28be`.
 
-Pinned llama.cpp revision `d0a75b311e636c2aee571ba7ef0b555a60370523` remains only as an explicitly selected CPU benchmark baseline. It is not linked into the production daemon or included in runtime packages. Reference benchmarks use a separate build directory with `INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS=ON`, `INFERENCE_BUILD_RUNTIME=OFF`, and `INFERENCE_ENABLE_NATIVE_Q4_BACKEND=OFF`.
+The `third_party/llama.cpp` submodule and `tools/benchmark_llama_cpp*` files remain solely for separately selected CPU reference comparisons. The production build script configures `INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS=OFF`; CMake rejects enabling that reference build together with `INFERENCE_BUILD_RUNTIME=ON`; and the runtime packager rejects a build configured with the reference benchmark option. Thus reference measurements may be used as a comparator, but no llama.cpp code is part of NEW_1 answer generation or production runtime packages.
 
-The previous Workspace runtime package automatically selected llama.cpp when the Native Q4 model profile did not match. Local Workspace timings collected with that package therefore do not establish which engine was executing. Those local timings are not accepted as Native Q4 performance measurements. Preserve valid kernel-correctness and explicitly matched benchmark history; do not rerun the entire historical test matrix.
-
-Earlier hosted Windows AVX2 comparisons on other CPUs measured Native Q4 decode at approximately 148–155% of pinned llama.cpp, with prefill near parity. Those results are hardware-specific and are not a prediction for the target i7-8550U.
-
-**Build blocker:** the current GitHub `main` tree is missing `src/model/qwen35_weights.cpp` although the CMake source list requires it. A clean source build and refreshed embedded runtime cannot be certified until that pre-existing file is restored.
+The older Workspace package allowed a llama.cpp fallback, so outputs and timings observed from that package before the native-only rebuild are backend-unverified and are not accepted as NEW_1-native performance results. After commit `2c23e8498aa2895313965489fd56f19b914b28be`, no old runtime executables remain in the repository; a fresh Windows native build and package acceptance test are required before NEW_1 can be imported or benchmarked again. Historical reference comparisons remain historical; do not rerun the entire benchmark matrix.
 
 ---
 
-## Controlling directive — full pinned CPU runtime adoption (27 December 2026; run timestamps are UTC)
+## Superseded historical directive — full pinned CPU runtime adoption (27 December 2026; run timestamps are UTC)
 
-The user has explicitly directed NEW_1 to reach parity with llama.cpp CPU, even if that requires adopting the complete reference engine. This supersedes the historical planned custom-kernel experiments and the prior requirement to submit individual kernel proposals before implementation. The default CPU model execution path is now the pinned llama.cpp runtime, not NEW_1's experimental recurrent/attention/quantized kernels. Do not reopen the historical kernel candidates or launch speculative sweeps. GPU development remains prohibited until matched end-to-end CPU parity is verified.
+**Obsolete as of 31 December 2026.** The 27 December instruction below was superseded by the later explicit direction that NEW_1 must be an independent engine and must not execute inference through llama.cpp. It is retained only as historical project history and does not describe the current architecture or authorize llama.cpp as a production backend.
 
-The previous measured ratios in the dated status report describe the retired custom executor, not the new default route. The runtime cutover is accepted only after the exact-token-ID, four-phase matched benchmark verifies the implementation selected `pinned-llama.cpp` at revision `d0a75b311e636c2aee571ba7ef0b555a60370523`.
+The user had directed NEW_1 to reach parity with llama.cpp CPU, even if that required adopting the complete reference engine. That direction was superseded. The default production CPU path is Native Q4; pinned llama.cpp is retained only as a separately configured reference benchmark. Do not interpret the old cutover language below as current.
 
 
 ## Repeat-prevention rules
