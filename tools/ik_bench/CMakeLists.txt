@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.24)
+project(NEW1_IK_Matched_Benchmark LANGUAGES C CXX)
+
+if(NOT DEFINED IK_SOURCE_DIR OR NOT EXISTS "${IK_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "Set IK_SOURCE_DIR to a pinned ik_llama.cpp checkout.")
+endif()
+
+set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+# Build both runtimes for the same AVX2/FMA execution profile.
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_AVX ON CACHE BOOL "" FORCE)
+set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+set(GGML_FMA ON CACHE BOOL "" FORCE)
+set(GGML_AVX512 OFF CACHE BOOL "" FORCE)
+set(GGML_AVX512_VNNI OFF CACHE BOOL "" FORCE)
+set(GGML_AVX512_VBMI OFF CACHE BOOL "" FORCE)
+set(GGML_AVXVNNI OFF CACHE BOOL "" FORCE)
+set(GGML_IQK_MUL_MAT ON CACHE BOOL "" FORCE)
+set(GGML_IQK_FLASH_ATTENTION ON CACHE BOOL "" FORCE)
+set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+set(GGML_IQK_MUL_MAT ON CACHE BOOL "" FORCE)
+set(GGML_IQK_FLASH_ATTENTION ON CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_HIPBLAS OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_METAL OFF CACHE BOOL "" FORCE)
+set(GGML_SYCL OFF CACHE BOOL "" FORCE)
+set(GGML_RPC OFF CACHE BOOL "" FORCE)
+set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+
+add_subdirectory("${IK_SOURCE_DIR}" ik_llama)
+
+add_executable(inference_ik_matched_bench
+    "${CMAKE_CURRENT_LIST_DIR}/../benchmark_llama_cpp_ik_matched.cpp")
+target_include_directories(inference_ik_matched_bench PRIVATE
+    "${IK_SOURCE_DIR}/include")
+target_compile_features(inference_ik_matched_bench PRIVATE cxx_std_20)
+target_compile_definitions(inference_ik_matched_bench PRIVATE INFERENCE_IK_LLAMA_API=1)
+target_link_libraries(inference_ik_matched_bench PRIVATE llama)
