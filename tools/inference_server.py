@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only OpenAI-compatible server for the NEW_1 CPU or upstream D3D11 runtime."""
+"""Loopback-only OpenAI-compatible server for the NEW_1 Native Q4 CPU runtime."""
 
 from __future__ import annotations
 
@@ -10,17 +10,13 @@ import json
 import math
 import os
 import queue
-import re
 import secrets
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -40,8 +36,11 @@ class DaemonBridge:
         idle_timeout_seconds: float = 90.0,
         startup_timeout_seconds: float = 30.0,
     ) -> None:
-        self.active_backend = "new1-native-q4-cpu" if "--native-q4-model-dir" in command else "new1-llama.cpp-cpu"
-        self.supports_sampling_options = "--native-q4-model-dir" in command
+        required_flags = {"--native-q4-model-dir", "--native-q4-weights"}
+        if not required_flags.issubset(set(command)):
+            raise ValueError("NEW_1 requires Native Q4 model directory and weight arguments. No alternate execution backend is available.")
+        self.active_backend = "new1-native-q4-cpu"
+        self.supports_sampling_options = True
         self._lock = threading.Lock()
         self._idle_timeout_seconds = max(0.05, float(idle_timeout_seconds))
         self._startup_timeout_seconds = max(0.05, float(startup_timeout_seconds))
@@ -246,443 +245,6 @@ class DaemonBridge:
             reader.join(timeout=1.0)
 
 
-class LlamaServerBridge:
-    """OpenAI-compatible adapter for the complete upstream llama.cpp server."""
-
-    supports_template_options = True
-    supports_sampling_options = True
-    supports_native_timing = False
-
-    def __init__(
-        self,
-        server_executable: str,
-        model_path: str,
-        max_context: int,
-        gpu_device: str = "Radeon",
-        gpu_layers: str = "auto",
-        threads: int = 4,
-        startup_timeout: float = 600.0,
-        require_gpu: bool = False,
-    ) -> None:
-        executable = os.path.abspath(server_executable)
-        model = os.path.abspath(model_path)
-        if not os.path.isfile(executable):
-            raise FileNotFoundError(f"llama-server executable was not found: {executable}")
-        if not os.path.isfile(model):
-            raise FileNotFoundError(f"GGUF model was not found: {model}")
-        if not 1 <= max_context <= MAX_CONTEXT_TOKENS:
-            raise ValueError(f"Context must be between 1 and {MAX_CONTEXT_TOKENS} tokens.")
-        gpu_layers = str(gpu_layers).strip().lower()
-        if gpu_layers not in ("auto", "all") and (
-            not gpu_layers.isdigit() or not 0 <= int(gpu_layers) <= 512
-        ):
-            raise ValueError("GPU layers must be auto, all, or an integer between 0 and 512.")
-        if require_gpu:
-            device_filter = gpu_device.strip()
-            if gpu_layers == "0":
-                raise ValueError("GPU is required, but GPU layer placement is set to CPU-only.")
-            if not device_filter:
-                raise ValueError("GPU is required; provide a physical adapter-name filter such as Radeon.")
-            if any(term in device_filter.casefold() for term in ("warp", "software", "microsoft basic render")):
-                raise ValueError("GPU is required; software WARP adapters are not accepted.")
-        if not 1 <= threads <= 64:
-            raise ValueError("CPU thread count must be between 1 and 64.")
-        if not 5.0 <= startup_timeout <= 900.0:
-            raise ValueError("Startup timeout must be between 5 and 900 seconds.")
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", 0))
-            self._port = int(listener.getsockname()[1])
-        self._base_url = f"http://127.0.0.1:{self._port}"
-        self._request_idle_timeout_seconds = 90.0
-        log_descriptor, self._log_path = tempfile.mkstemp(
-            prefix="new1-llama-server-", suffix=".log"
-        )
-        os.close(log_descriptor)
-        self._log_stream = open(self._log_path, "ab", buffering=0)
-        self._process: subprocess.Popen[bytes] | None = None
-        self.gpu_layers_offloaded: int | None = None
-        self.gpu_layers_total: int | None = None
-        self.gpu_adapter_backend: str | None = None
-        self.gpu_adapter_name: str | None = None
-        self.gpu_driver_version: str | None = None
-        self.gpu_feature_level: int | None = None
-        environment = os.environ.copy()
-        environment["GGML_D3D11_STATS"] = environment.get("GGML_D3D11_STATS", "1")
-        if gpu_device.strip():
-            environment["GGML_D3D11_ONLY"] = gpu_device.strip()
-        else:
-            environment.pop("GGML_D3D11_ONLY", None)
-
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        if gpu_layers == "0":
-            environment["GGML_D3D11_DISABLE"] = "1"
-            environment.pop("GGML_D3D11_ONLY", None)
-            attempts: list[tuple[str, dict[str, str], str]] = [
-                ("cpu", environment, "0")
-            ]
-        else:
-            attempts = [("d3d11", environment, gpu_layers)]
-            if not require_gpu:
-                cpu_environment = environment.copy()
-                cpu_environment["GGML_D3D11_DISABLE"] = "1"
-                cpu_environment.pop("GGML_D3D11_ONLY", None)
-                attempts.append(("cpu-fallback", cpu_environment, "0"))
-
-        try:
-            for mode, attempt_environment, attempt_gpu_layers in attempts:
-                command = [
-                    executable,
-                    "--model", model,
-                    "--ctx-size", str(max_context),
-                    "--n-gpu-layers", attempt_gpu_layers,
-                    "--fit", "on",
-                    "--fit-target", "1024",
-                    "--alias", "local-model",
-                    "--threads", str(threads),
-                    "--host", "127.0.0.1",
-                    "--port", str(self._port),
-                    "--no-webui",
-                    "--verbosity", "3",
-                ]
-                self._process = subprocess.Popen(
-                    command,
-                    cwd=os.path.dirname(executable),
-                    stdin=subprocess.DEVNULL,
-                    stdout=self._log_stream,
-                    stderr=subprocess.STDOUT,
-                    env=attempt_environment,
-                    shell=False,
-                    creationflags=creation_flags,
-                )
-                deadline = time.monotonic() + startup_timeout
-                ready = False
-                while time.monotonic() < deadline:
-                    if self._process.poll() is not None:
-                        break
-                    try:
-                        request = urllib.request.Request(self._base_url + "/health", method="GET")
-                        with urllib.request.urlopen(request, timeout=1.0) as response:
-                            if response.status == 200:
-                                ready = True
-                                break
-                    except (OSError, urllib.error.URLError, TimeoutError):
-                        pass
-                    time.sleep(0.25)
-
-                if ready:
-                    if mode == "d3d11":
-                        adapter = self._read_gpu_adapter_info()
-                        if adapter is not None:
-                            self.gpu_adapter_backend = str(adapter["backend"])
-                            self.gpu_adapter_name = str(adapter["name"])
-                            self.gpu_driver_version = str(adapter["driver_version"])
-                            self.gpu_feature_level = int(adapter["feature_level"])
-                        offload = self._read_gpu_layer_offload()
-                        if offload is not None:
-                            self.gpu_layers_offloaded, self.gpu_layers_total = offload
-                        if require_gpu:
-                            if adapter is None:
-                                raise RuntimeError(
-                                    "D3D11 server became healthy but the startup log did not identify "
-                                    "the selected physical adapter, driver, and feature level. "
-                                    + self._startup_log_excerpt()
-                                )
-                            adapter_name = str(adapter["name"])
-                            if any(term in adapter_name.casefold() for term in (
-                                "warp", "software", "microsoft basic render"
-                            )):
-                                raise RuntimeError(
-                                    f"D3D11 selected software adapter {adapter_name!r}; "
-                                    "strict GPU mode requires a physical adapter."
-                                )
-                            requested_filter = gpu_device.strip().casefold()
-                            if requested_filter not in adapter_name.casefold():
-                                raise RuntimeError(
-                                    f"D3D11 selected adapter {adapter_name!r} does not match "
-                                    f"the required adapter filter {gpu_device!r}. "
-                                    + self._startup_log_excerpt()
-                                )
-                            if int(adapter["feature_level"]) < 0xB000:
-                                raise RuntimeError(
-                                    f"D3D11 adapter {adapter_name!r} reports feature level "
-                                    f"0x{int(adapter['feature_level']):04x}; feature level 11_0 is required."
-                                )
-                            if (
-                                offload is None
-                                or offload[0] <= 0
-                                or offload[1] <= 0
-                                or offload[0] > offload[1]
-                            ):
-                                raise RuntimeError(
-                                    "D3D11 server became healthy but the startup log did not confirm "
-                                    "any model layers offloaded as a valid positive count. "
-                                    + self._startup_log_excerpt()
-                                )
-                    else:
-                        self.gpu_layers_offloaded = 0
-                        self.gpu_layers_total = 0
-                    self.active_backend = mode
-                    return
-
-                if self._process.poll() is None:
-                    self._log_stream.write(
-                        f"\\n[NEW_1] {mode} startup exceeded {startup_timeout:.0f} seconds.\\n".encode("utf-8")
-                    )
-                    self._process.terminate()
-                    try:
-                        self._process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        self._process.kill()
-                        self._process.wait(timeout=5)
-                    self._process = None
-                    if mode == "cpu" or mode == "cpu-fallback" or require_gpu:
-                        message = (
-                            "D3D11 did not become ready and --require-gpu prevents CPU fallback. "
-                            if require_gpu else
-                            f"llama-server did not become ready within {startup_timeout:.0f} seconds. "
-                        )
-                        raise TimeoutError(message + self._startup_log_excerpt())
-                    continue
-
-                exit_code = self._process.returncode
-                self._log_stream.write(
-                    f"\\n[NEW_1] {mode} startup exited with code {exit_code}.\\n".encode("utf-8")
-                )
-                self._process = None
-
-            message = (
-                "D3D11 startup failed; --require-gpu is active, so CPU fallback was not started. "
-                if require_gpu else
-                "D3D11 startup failed and the CPU-only fallback also exited. "
-            )
-            raise RuntimeError(message + self._startup_log_excerpt())
-        except BaseException:
-            self.close()
-            raise
-
-    def _read_gpu_adapter_info(self) -> dict[str, str | int] | None:
-        """Read the pinned D3D11 backend's adapter, driver and feature-level banner."""
-        try:
-            self._log_stream.flush()
-            with open(self._log_path, "rb") as source:
-                source.seek(0, os.SEEK_END)
-                size = source.tell()
-                source.seek(max(0, size - 65536), os.SEEK_SET)
-                log_text = source.read().decode("utf-8", errors="replace")
-            matches = re.findall(
-                r"\b(D3D11\d+)\s*=\s*([^|\r\n]+?)\s*\|\s*Direct3D\s+11"
-                r"\s*\|\s*driver\s+([^|\r\n]+?)\s*\|\s*feature level\s+([0-9a-f]+)\b",
-                log_text,
-                flags=re.IGNORECASE,
-            )
-            if not matches:
-                return None
-            backend, name, driver, feature_level = matches[-1]
-            return {
-                "backend": backend.strip(),
-                "name": name.strip(),
-                "driver_version": driver.strip(),
-                "feature_level": int(feature_level, 16),
-            }
-        except OSError:
-            return None
-
-    def _read_gpu_layer_offload(self) -> tuple[int, int] | None:
-        """Read the pinned llama.cpp model-loader offload summary from its log."""
-        try:
-            self._log_stream.flush()
-            with open(self._log_path, "rb") as source:
-                source.seek(0, os.SEEK_END)
-                size = source.tell()
-                source.seek(max(0, size - 65536), os.SEEK_SET)
-                log_text = source.read().decode("utf-8", errors="replace")
-            matches = re.findall(
-                r"\boffloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU\b",
-                log_text,
-                flags=re.IGNORECASE,
-            )
-            if not matches:
-                return None
-            return int(matches[-1][0]), int(matches[-1][1])
-        except OSError:
-            return None
-
-    def _startup_log_excerpt(self) -> str:
-        try:
-            self._log_stream.flush()
-            with open(self._log_path, "rb") as source:
-                source.seek(0, os.SEEK_END)
-                size = source.tell()
-                source.seek(max(0, size - 12000), os.SEEK_SET)
-                excerpt = source.read().decode("utf-8", errors="replace").strip()
-            return f"Backend log ({self._log_path}):\n{excerpt or '[empty]'}"
-        except OSError:
-            return f"Backend log: {self._log_path}"
-
-    @property
-    def is_alive(self) -> bool:
-        return self._process is not None and self._process.poll() is None
-
-    def request(
-        self,
-        messages: list[dict[str, str]],
-        max_tokens: int,
-        temperature: float,
-        top_p: float,
-        top_k: int,
-        seed: int,
-        on_chunk=None,
-        *,
-        presence_penalty: float = 0.0,
-        repeat_penalty: float = 1.0,
-        chat_template_kwargs: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if not self.is_alive:
-            raise RuntimeError("llama-server is not running.")
-
-        streaming = on_chunk is not None
-        payload: dict[str, Any] = {
-            "model": "local-model",
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-            "top_k": top_k,
-            "seed": seed,
-            "presence_penalty": presence_penalty,
-            "repeat_penalty": repeat_penalty,
-            "stream": streaming,
-        }
-        if chat_template_kwargs is not None:
-            if (
-                not isinstance(chat_template_kwargs, dict)
-                or len(chat_template_kwargs) > 32
-                or any(not isinstance(key, str) or len(key) > 128 for key in chat_template_kwargs)
-            ):
-                raise ValueError("chat_template_kwargs must be a bounded JSON object with string keys.")
-            payload["chat_template_kwargs"] = chat_template_kwargs
-        if streaming:
-            payload["stream_options"] = {"include_usage": True}
-        request = urllib.request.Request(
-            self._base_url + "/v1/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-        try:
-            request_timeout = getattr(self, "_request_idle_timeout_seconds", 90.0)
-            response = urllib.request.urlopen(request, timeout=request_timeout)
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"llama-server returned HTTP {error.code}: {detail}") from error
-        except urllib.error.URLError as error:
-            if isinstance(error.reason, TimeoutError):
-                self.close()
-                raise RuntimeError(
-                    "llama-server made no streaming progress for "
-                    f"{getattr(self, '_request_idle_timeout_seconds', 90.0):.0f} seconds. "
-                    "The stalled server was stopped; reload the model before retrying."
-                ) from error
-            raise RuntimeError(f"Could not reach llama-server: {error.reason}") from error
-        except TimeoutError as error:
-            self.close()
-            raise RuntimeError(
-                "llama-server made no streaming progress for "
-                f"{getattr(self, '_request_idle_timeout_seconds', 90.0):.0f} seconds. "
-                "The stalled server was stopped; reload the model before retrying."
-            ) from error
-
-        with response:
-            if not streaming:
-                result = json.loads(response.read().decode("utf-8"))
-                if isinstance(result.get("error"), dict):
-                    raise RuntimeError(result["error"].get("message", "llama-server request failed."))
-                choices = result.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    raise RuntimeError("llama-server returned no completion choices.")
-                choice = choices[0]
-                message = choice.get("message", {})
-                content = message.get("content", "") if isinstance(message, dict) else ""
-                if not isinstance(content, str):
-                    raise RuntimeError("llama-server returned a non-text completion.")
-                usage = result.get("usage") or {}
-                return {
-                    "content": content,
-                    "finish_reason": choice.get("finish_reason") or "length",
-                    "completion_tokens": int(usage.get("completion_tokens", 0)),
-                    "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                }
-
-            content_parts: list[str] = []
-            callback_error: Exception | None = None
-            finish_reason = "length"
-            prompt_tokens = 0
-            completion_tokens = 0
-            for raw_line in response:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data:
-                    continue
-                if data == "[DONE]":
-                    break
-                try:
-                    event = json.loads(data)
-                except json.JSONDecodeError as error:
-                    raise RuntimeError("llama-server emitted malformed streaming JSON.") from error
-                if isinstance(event.get("error"), dict):
-                    raise RuntimeError(event["error"].get("message", "llama-server streaming failed."))
-                usage = event.get("usage")
-                if isinstance(usage, dict):
-                    prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens))
-                    completion_tokens = int(usage.get("completion_tokens", completion_tokens))
-                choices = event.get("choices", [])
-                if not isinstance(choices, list):
-                    continue
-                for choice in choices:
-                    if not isinstance(choice, dict):
-                        continue
-                    reason = choice.get("finish_reason")
-                    if reason:
-                        finish_reason = str(reason)
-                    delta = choice.get("delta", {})
-                    piece = delta.get("content") if isinstance(delta, dict) else None
-                    if not isinstance(piece, str) or not piece:
-                        continue
-                    content_parts.append(piece)
-                    if callback_error is None:
-                        try:
-                            on_chunk(piece)
-                        except Exception as error:
-                            # Drain the response so the backend finishes this request cleanly.
-                            callback_error = error
-            if callback_error is not None:
-                raise RuntimeError("Streaming callback failed after the backend response was drained.") from callback_error
-            return {
-                "content": "".join(content_parts),
-                "finish_reason": finish_reason,
-                "completion_tokens": completion_tokens,
-                "prompt_tokens": prompt_tokens,
-            }
-
-    def close(self) -> None:
-        process = self._process
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-        self._process = None
-        stream = getattr(self, "_log_stream", None)
-        if stream is not None and not stream.closed:
-            stream.close()
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "LocalInference/0.1"
     protocol_version = "HTTP/1.1"
@@ -727,24 +289,6 @@ class Handler(BaseHTTPRequestHandler):
             runtime_mode = getattr(self.bridge, "active_backend", None)
             if runtime_mode:
                 health["runtime_mode"] = runtime_mode
-            offloaded = getattr(self.bridge, "gpu_layers_offloaded", None)
-            total = getattr(self.bridge, "gpu_layers_total", None)
-            if offloaded is not None:
-                health["gpu_layers_offloaded"] = offloaded
-            if total is not None:
-                health["gpu_layers_total"] = total
-            adapter_backend = getattr(self.bridge, "gpu_adapter_backend", None)
-            adapter_name = getattr(self.bridge, "gpu_adapter_name", None)
-            driver_version = getattr(self.bridge, "gpu_driver_version", None)
-            feature_level = getattr(self.bridge, "gpu_feature_level", None)
-            if adapter_backend is not None:
-                health["gpu_adapter_backend"] = adapter_backend
-            if adapter_name is not None:
-                health["gpu_adapter_name"] = adapter_name
-            if driver_version is not None:
-                health["gpu_driver_version"] = driver_version
-            if feature_level is not None:
-                health["gpu_feature_level"] = f"0x{feature_level:04x}"
             if self.path == "/workspace/v1/health":
                 health["protocol"] = "workspace_runtime_v1"
                 health["protocol_version"] = 1
@@ -896,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("seed must be a non-negative signed 64-bit integer.")
             presence_penalty = body.get("presence_penalty")
             if presence_penalty is None:
-                presence_penalty = 2.0 if getattr(self.bridge, "active_backend", "") == "new1-native-q4-cpu" else 0.0
+                presence_penalty = 2.0
             repeat_penalty = body.get("repeat_penalty", 1.0)
             if isinstance(presence_penalty, bool) or not isinstance(presence_penalty, (int, float)) or not math.isfinite(presence_penalty) or not 0.0 <= presence_penalty <= 2.0:
                 raise ValueError("presence_penalty must be finite and between 0 and 2.")
@@ -1125,116 +669,61 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="OpenAI-compatible local inference runtime.")
-    backend = parser.add_mutually_exclusive_group(required=True)
-    backend.add_argument("--daemon", help="Path to the NEW_1 inference_daemon executable.")
-    backend.add_argument("--llama-server", help="Path to the complete upstream llama-server executable.")
-    parser.add_argument("--model", required=True, help="Path to a GGUF model.")
-    parser.add_argument("--model-id", default=None, help="Model ID advertised to OpenAI-compatible clients.")
+    parser = argparse.ArgumentParser(description="NEW_1 Native Q4 CPU inference server.")
+    parser.add_argument("--daemon", required=True, help="Path to the NEW_1 Native Q4 inference_daemon executable.")
+    parser.add_argument("--model", required=True, help="Path to the supported Qwen3.5 0.8B GGUF model.")
+    parser.add_argument("--model-id", default=MODEL_ID, help="Model ID advertised to OpenAI-compatible clients.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=4096)
-    parser.add_argument("--native-q4-model-dir", default=None,
-                        help="Optional pinned Qwen3.5 native H128/Q4-G32-DOT4 model directory.")
-    parser.add_argument("--native-q4-weights", default=None,
-                        help="Native Q4 model.q35h path; defaults to <model-dir>/model.q35h.")
-    parser.add_argument("--gpu-device", default="Radeon",
-                        help="D3D11 adapter-name filter; default selects the Radeon adapter.")
-    parser.add_argument("--gpu-layers", default="auto",
-                        help="GPU layer placement: auto (fit VRAM), all, or a fixed layer count.")
-    parser.add_argument("--require-gpu", action="store_true",
-                        help="Fail startup if D3D11 cannot start; never silently fall back to CPU.")
-    parser.add_argument("--threads", type=int, default=4,
-                        help="CPU threads used by the upstream runtime.")
-    parser.add_argument("--startup-timeout", type=float, default=600.0,
-                        help="Maximum seconds to wait for model loading.")
+    parser.add_argument("--native-q4-model-dir", required=True, help="Pinned Qwen3.5 native H128/Q4-G32-DOT4 model directory.")
+    parser.add_argument("--native-q4-weights", required=True, help="Pinned Native Q4 model.q35h weight file.")
+    parser.add_argument("--threads", type=int, default=4, help="CPU threads used by NEW_1 Native Q4.")
     args = parser.parse_args()
-
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("The first-release server is restricted to loopback addresses.")
+        parser.error("The server is restricted to loopback addresses.")
     if not (1 <= args.port <= 65535):
         parser.error("Port must be between 1 and 65535.")
     if not (1 <= args.max_context <= MAX_CONTEXT_TOKENS):
-        parser.error(f"max-context must be between 1 and {MAX_CONTEXT_TOKENS} tokens in this runtime build.")
-    model_id = args.model_id
-    if model_id is None:
-        model_id = (
-            MODEL_ID if args.daemon
-            else os.path.splitext(os.path.basename(args.model))[0]
-        )
-    if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 4096:
+        parser.error(f"max-context must be between 1 and {MAX_CONTEXT_TOKENS} tokens.")
+    if not (1 <= args.threads <= 64):
+        parser.error("threads must be between 1 and 64.")
+    if not isinstance(args.model_id, str) or not args.model_id.strip() or len(args.model_id) > 4096:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
-
-    if not os.path.isfile(args.model):
-        parser.error(f"Model file was not found: {args.model}")
-    if (args.native_q4_model_dir or args.native_q4_weights) and not args.daemon:
-        parser.error("The native Q4 backend requires --daemon.")
-    if args.native_q4_model_dir:
-        if not os.path.isdir(args.native_q4_model_dir):
-            parser.error(f"Native Q4 model directory was not found: {args.native_q4_model_dir}")
-        if not args.native_q4_weights:
-            args.native_q4_weights = os.path.join(args.native_q4_model_dir, "model.q35h")
-        if not os.path.isfile(args.native_q4_weights):
-            parser.error(f"Native Q4 weights were not found: {args.native_q4_weights}")
-    elif args.native_q4_weights:
-        parser.error("--native-q4-weights requires --native-q4-model-dir.")
-
-    if args.daemon:
-        if args.require_gpu:
-            parser.error("--require-gpu is available only with --llama-server.")
-        daemon_command = [
-            os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)
-        ]
-        if args.native_q4_model_dir:
-            daemon_command.extend([
-                "--native-q4-model-dir", os.path.abspath(args.native_q4_model_dir),
-                "--native-q4-weights", os.path.abspath(args.native_q4_weights),
-                "--threads", str(args.threads),
-            ])
-        bridge = DaemonBridge(daemon_command)
-    else:
-        try:
-            bridge = LlamaServerBridge(
-                args.llama_server,
-                args.model,
-                args.max_context,
-                gpu_device=args.gpu_device,
-                gpu_layers=args.gpu_layers,
-                threads=args.threads,
-                startup_timeout=args.startup_timeout,
-                require_gpu=args.require_gpu,
-            )
-        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-            parser.error(str(error))
-    runtime_mode = getattr(bridge, "active_backend", "new1-llama.cpp-cpu")
-    print(f"Inference backend: {runtime_mode}", flush=True)
-    gpu_offloaded = getattr(bridge, "gpu_layers_offloaded", None)
-    gpu_total = getattr(bridge, "gpu_layers_total", None)
-    if gpu_offloaded is not None and gpu_total is not None:
-        print(f"GPU model layers offloaded: {gpu_offloaded}/{gpu_total}", flush=True)
-    gpu_adapter = getattr(bridge, "gpu_adapter_name", None)
-    gpu_driver = getattr(bridge, "gpu_driver_version", None)
-    gpu_feature = getattr(bridge, "gpu_feature_level", None)
-    if gpu_adapter is not None:
-        feature_text = f"0x{gpu_feature:04x}" if gpu_feature is not None else "unknown"
-        print(
-            f"GPU adapter: {gpu_adapter}; driver: {gpu_driver or 'unknown'}; "
-            f"D3D11 feature level: {feature_text}",
-            flush=True,
-        )
-    if args.require_gpu:
-        print("Strict GPU qualification: CPU fallback disabled.", flush=True)
+    for path, description in (
+        (args.daemon, "Native Q4 inference daemon"),
+        (args.model, "GGUF model"),
+        (args.native_q4_model_dir, "Native Q4 model directory"),
+        (args.native_q4_weights, "Native Q4 weights"),
+    ):
+        if not os.path.exists(path):
+            parser.error(f"{description} was not found: {path}")
+    if not os.path.isfile(args.daemon) or not os.path.isfile(args.model) or not os.path.isfile(args.native_q4_weights):
+        parser.error("The daemon, GGUF model, and Native Q4 weights must be files.")
+    if not os.path.isdir(args.native_q4_model_dir):
+        parser.error("Native Q4 model directory must be a directory.")
+    if os.path.commonpath((os.path.abspath(args.native_q4_model_dir), os.path.abspath(args.native_q4_weights))) != os.path.abspath(args.native_q4_model_dir):
+        parser.error("Native Q4 weights must be inside the pinned Native Q4 model directory.")
+    command = [
+        os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context),
+        "--native-q4-model-dir", os.path.abspath(args.native_q4_model_dir),
+        "--native-q4-weights", os.path.abspath(args.native_q4_weights),
+        "--threads", str(args.threads),
+    ]
+    try:
+        bridge = DaemonBridge(command)
+    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+        parser.error(str(error))
+    print("Inference backend: new1-native-q4-cpu", flush=True)
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except BaseException:
-        # Do not orphan the already-started model process if the port is busy
-        # or HTTP server construction fails for another reason.
         bridge.close()
         raise
     server.bridge = bridge  # type: ignore[attr-defined]
-    server.model_id = model_id
+    server.model_id = args.model_id
     server.max_context_tokens = args.max_context
-    print(f"Local inference runtime ready at http://{args.host}:{args.port}/v1", flush=True)
+    print(f"NEW_1 Native Q4 ready at http://{args.host}:{args.port}/v1", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:

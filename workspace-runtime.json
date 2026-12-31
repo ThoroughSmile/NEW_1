@@ -103,10 +103,6 @@
       "size": 1077,
       "sha256": "19a1711e0d30cec987b0067005355f33be20ff48859b13690830e7458db88cdf"
     },
-    "bin/llama-server.exe": {
-      "size": 16139776,
-      "sha256": "5b9ee5cff70bee60d9f40281f1d0ba81c68f125315791e93b03bab03c7480462"
-    },
     "bin/msvcp140.dll": {
       "size": 548408,
       "sha256": "c6bb606467944047baa3d5175954222796bd3e8e14e36101475edeea53db6611"
@@ -126,10 +122,6 @@
     "bin/msvcp140_codecvt_ids.dll": {
       "size": 21560,
       "sha256": "bfa07ffadd1cc001b209458e903b7e52fb512a3f74afe80337fed6d77932312d"
-    },
-    "bin/START-LLAMA-CPU.cmd": {
-      "size": 851,
-      "sha256": "54f09c641e69758c88ff8a8d8bd402ecb4ce286e4b37287562d430d4d5f37d5e"
     },
     "bin/vccorlib140.dll": {
       "size": 345144,
@@ -162,23 +154,5 @@
     "feed_forward_length": 3584,
     "max_optional_nextn_layers": 1
   },
-  "fallback_engine": "llama.cpp",
-  "fallback_arguments": [
-    "--llama-server",
-    "{package}/bin/llama-server.exe",
-    "--model",
-    "{model_path}",
-    "--model-id",
-    "{model_id}",
-    "--host",
-    "{host}",
-    "--port",
-    "{port}",
-    "--max-context",
-    "{context_length}",
-    "--gpu-layers",
-    "0",
-    "--threads",
-    "{threads}"
-  ]
+  "execution_engine": "new1-native-q4-cpu"
 }

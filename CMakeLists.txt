@@ -17,31 +17,16 @@ option(INFERENCE_ENABLE_Q6K_CONV_FUSION "Fuse recurrent Q6_K QKV projection with
 option(INFERENCE_ENABLE_PARALLEL_CONV_SILU "Parallelize recurrent decode convolution and SiLU over AVX2 channel groups" OFF)
 option(INFERENCE_ENABLE_PARALLEL_ATTENTION_HEAD_GROUPS "Split grouped attention decode into four two-query-head CPU tasks" OFF)
 option(INFERENCE_ENABLE_PARALLEL_PREFILL_ATTENTION_PIPELINE "Parallelize independent full-attention prefill preparation and pair query positions for KV reuse" OFF)
-option(INFERENCE_USE_GGML_CPU_MATMUL "Use upstream ggml CPU kernels for quantized projections in the custom Qwen3.5 graph" OFF)
-option(INFERENCE_USE_GGML_CPU_GDN "Use upstream ggml CPU Gated DeltaNet for Qwen3.5 prompt prefill" OFF)
-option(INFERENCE_BUILD_LLAMA_CPP_BACKEND "Build and use the pinned upstream llama.cpp CPU runtime" ON)
-option(INFERENCE_BUILD_LLAMA_CPP_SERVER "Build the general GGUF-compatible upstream llama-server for model fallback" OFF)
-option(INFERENCE_ENABLE_NATIVE_Q4_BACKEND "Build the optional Qwen3.5 native H128/Q4-G32-DOT4 CPU runtime" OFF)
+option(INFERENCE_ENABLE_NATIVE_Q4_BACKEND "Build the mandatory NEW_1 Qwen3.5 H128/Q4-G32-DOT4 CPU runtime" ON)
+option(INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS "Build pinned llama.cpp only for explicit CPU reference benchmarks" OFF)
+if(INFERENCE_BUILD_RUNTIME AND INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS)
+    message(FATAL_ERROR "The NEW_1 runtime and llama.cpp reference benchmarks must use separate build directories. The production runtime never links or packages the reference engine.")
+endif()
 option(INFERENCE_ENABLE_NATIVE_Q4_NL_PROFILE "Instrument IQ4_NL weight decode versus DOT4 compute in diagnostic builds only" OFF)
 if(INFERENCE_ENABLE_NATIVE_Q4_NL_PROFILE AND NOT INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
     message(FATAL_ERROR "INFERENCE_ENABLE_NATIVE_Q4_NL_PROFILE requires INFERENCE_ENABLE_NATIVE_Q4_BACKEND=ON.")
 endif()
-option(INFERENCE_ENABLE_LLAMA_CPP_VULKAN "Build upstream ggml Vulkan for AMD Radeon / Intel GPU execution" OFF)
-option(INFERENCE_LLAMA_CPP_D3D11 "Use the pinned Direct3D 11 llama.cpp backend on Windows instead of Vulkan" OFF)
-option(INFERENCE_LLAMA_CPP_NATIVE "Build llama.cpp for the host-native CPU ISA" ON)
-option(INFERENCE_LLAMA_CPP_CPU_REPACK "Enable upstream llama.cpp CPU weight repacking" ON)
 
-if(INFERENCE_LLAMA_CPP_D3D11)
-    if(NOT WIN32)
-        message(FATAL_ERROR "INFERENCE_LLAMA_CPP_D3D11 is available only on Windows.")
-    endif()
-    if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
-        message(FATAL_ERROR "Select one GPU backend: D3D11 or Vulkan, not both.")
-    endif()
-    if(NOT INFERENCE_BUILD_LLAMA_CPP_BACKEND)
-        message(FATAL_ERROR "INFERENCE_LLAMA_CPP_D3D11 requires INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON.")
-    endif()
-endif()
 
 set(Vulkan_FOUND FALSE)
 if(INFERENCE_ENABLE_VULKAN)
@@ -150,12 +135,6 @@ if(INFERENCE_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|
     endif()
 endif()
 
-set(INFERENCE_HAS_GGML_VULKAN 0)
-if(INFERENCE_BUILD_LLAMA_CPP_BACKEND AND INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
-    set(INFERENCE_HAS_GGML_VULKAN 1)
-elseif(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
-    message(FATAL_ERROR "INFERENCE_ENABLE_LLAMA_CPP_VULKAN requires INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON")
-endif()
 
 add_library(inference_core
     src/cpu/operators_f32.cpp
@@ -163,7 +142,6 @@ add_library(inference_core
     src/cpu/qwen35_layer.cpp
     src/cpu/qwen35_attention.cpp
     src/cpu/qwen35_executor.cpp
-    src/cpu/llama_cpp_runtime.cpp
     src/cpu/native_q4_runtime.cpp
     src/cpu/qwen35_mtp.cpp
     src/core/device.cpp
@@ -192,17 +170,18 @@ add_library(inference::core ALIAS inference_core)
 
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-# Optional CPU-first Qwen3.5 runtime. The pinned llama.cpp CPU runtime remains
-# the standard fallback; this candidate consumes NEW_1's exact prompt token IDs.
+# Mandatory NEW_1 CPU inference runtime. No alternate backend or fallback is built.
+if(INFERENCE_BUILD_RUNTIME AND NOT INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
+    message(FATAL_ERROR "NEW_1 runtime builds require INFERENCE_ENABLE_NATIVE_Q4_BACKEND=ON.")
+endif()
 if(INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
     set(QWEN35_BUILD_SERVER OFF CACHE BOOL "Do not build the upstream standalone server" FORCE)
     set(QWEN35_BUILD_WASM OFF CACHE BOOL "Do not build the upstream browser runtime" FORCE)
     set(_native_q4_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qwen35-cpu")
     if(NOT EXISTS "${_native_q4_source_dir}/CMakeLists.txt")
-        message(FATAL_ERROR "Missing pinned qwen35-cpu submodule. Run git submodule update --init --recursive.")
+        message(FATAL_ERROR "Missing pinned qwen35-cpu submodule. Initialize the pinned third_party/qwen35-cpu submodule.")
     endif()
-    # Apply a checked, exact-anchor source transformation only to this optional
-    # pinned native backend. The default llama.cpp build remains untouched.
+    # Apply checked, exact-anchor source transformations to the pinned native engine.
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(_native_q4_prefill_script
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/apply_native_q4_prefill_panel_reuse.py")
@@ -245,7 +224,7 @@ if(INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
         target_compile_definitions(inference_core PRIVATE INFERENCE_HAS_NATIVE_Q4_NL_PROFILE=1)
         message(STATUS "Native IQ4_NL weight-decode/DOT4 subprofiling enabled (diagnostic build only)")
     endif()
-    message(STATUS "Optional CPU backend: native Qwen3.5 H128/Q4-G32-DOT4 enabled")
+    message(STATUS "NEW_1 execution backend: native Qwen3.5 H128/Q4-G32-DOT4 CPU")
 
     # The upstream project is intentionally added EXCLUDE_FROM_ALL. Visual
     # Studio omits its subdirectory test projects from the top-level solution,
@@ -272,9 +251,7 @@ target_compile_definitions(inference_core PRIVATE
     INFERENCE_HAS_VULKAN=$<BOOL:${Vulkan_FOUND}>
     INFERENCE_HAS_AVX2_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
     INFERENCE_HAS_AVX2_FMA_KERNEL=${INFERENCE_HAS_AVX2_KERNEL}
-    INFERENCE_HAS_LLAMA_CPP_RUNTIME=$<BOOL:${INFERENCE_BUILD_LLAMA_CPP_BACKEND}>
     INFERENCE_HAS_VULKAN_MATMUL=${INFERENCE_HAS_VULKAN_MATMUL}
-    INFERENCE_HAS_GGML_VULKAN=${INFERENCE_HAS_GGML_VULKAN}
     INFERENCE_ENABLE_WEIGHT_PROFILING=$<BOOL:${INFERENCE_ENABLE_WEIGHT_PROFILING}>
     INFERENCE_ENABLE_Q6K_CONV_FUSION=$<BOOL:${INFERENCE_ENABLE_Q6K_CONV_FUSION}>
     INFERENCE_ENABLE_PARALLEL_CONV_SILU=$<BOOL:${INFERENCE_ENABLE_PARALLEL_CONV_SILU}>
@@ -497,15 +474,6 @@ if(INFERENCE_BUILD_RUNTIME)
         target_compile_options(inference_daemon PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    add_executable(inference_generate tools/inference_generate.cpp)
-    target_link_libraries(inference_generate PRIVATE inference::core)
-    target_compile_features(inference_generate PRIVATE cxx_std_20)
-    if(MSVC)
-        target_compile_options(inference_generate PRIVATE /W4 /permissive- /EHsc)
-    else()
-        target_compile_options(inference_generate PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-
     add_executable(inference_native_q4_bench tools/benchmark_native_q4.cpp)
     target_link_libraries(inference_native_q4_bench PRIVATE inference::core)
     target_compile_features(inference_native_q4_bench PRIVATE cxx_std_20)
@@ -537,7 +505,7 @@ if(INFERENCE_BUILD_RUNTIME)
         endif()
     endif()
 
-    install(TARGETS inference_daemon inference_generate
+    install(TARGETS inference_daemon
         RUNTIME DESTINATION bin
     )
     install(FILES tools/inference_server.py
@@ -564,179 +532,42 @@ if(INFERENCE_BUILD_BENCHMARKS)
 endif()
 
 
-# Default CPU execution backend: complete pinned llama.cpp runtime. It owns
-# the model graph, memory scheduler, quantized kernels and CPU thread execution;
-# NEW_1 supplies prompt, sampling, daemon and package integration.
-if(INFERENCE_BUILD_LLAMA_CPP_BACKEND)
+# Pinned llama.cpp is available only to separately invoked CPU reference benchmarks.
+# It is never linked into inference_core, inference_daemon, or any NEW_1 runtime package.
+if(INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS)
     set(_llama_cpp_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp")
-
-    if(INFERENCE_LLAMA_CPP_D3D11)
-        # This pinned fork adds a full ggml D3D11 compute backend to llama.cpp.
-        # D3D11 feature level 11_0 is the compatibility target for older Windows
-        # GPUs where Vulkan/ROCm are absent or unreliable. The fork is MIT licensed.
-        include(FetchContent)
-        FetchContent_Declare(inference_llama_cpp_d3d11
-            GIT_REPOSITORY https://github.com/koza-coder/llama.cpp-directx11.git
-            GIT_TAG 5c7087e4484287aa795db6ad51e0ce90eb59331a
-        )
-    else()
-        if(NOT EXISTS "${_llama_cpp_source_dir}/CMakeLists.txt")
-            message(FATAL_ERROR
-                "The pinned llama.cpp source is missing. Run: git submodule update --init --recursive")
-        endif()
+    if(NOT EXISTS "${_llama_cpp_source_dir}/CMakeLists.txt")
+        message(FATAL_ERROR "The pinned llama.cpp reference submodule is missing. It is needed only for explicit CPU baseline benchmarks.")
     endif()
-
-    # Match the target machine's available ISA and include upstream CPU
-    # repacking and kernels. D3D11 builds avoid OpenMP's extra runtime DLL.
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build llama.cpp libraries statically" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build reference libraries statically" FORCE)
     set(LLAMA_BUILD_IS_DEV OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
-    if(INFERENCE_LLAMA_CPP_D3D11 OR INFERENCE_BUILD_LLAMA_CPP_SERVER)
-        # The generic GGUF fallback uses the official upstream OpenAI-compatible server.
-        set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
-        set(LLAMA_BUILD_TOOLS ON CACHE BOOL "" FORCE)
-        set(LLAMA_BUILD_SERVER ON CACHE BOOL "" FORCE)
-    else()
-        # Benchmark-only CPU builds link libllama directly and omit the server.
-        set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
-        set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-        set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-    endif()
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
     set(LLAMA_USE_SYSTEM_GGML OFF CACHE BOOL "" FORCE)
-    # The packaged server must not depend on host-installed libllama/ggml DLLs.
-    # Build upstream libraries statically and disable optional HTTPS and
-    # dynamically loaded backend modules; CPU OpenMP remains explicitly enabled.
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
     set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
-
     set(GGML_CPU ON CACHE BOOL "" FORCE)
-    set(GGML_NATIVE ${INFERENCE_LLAMA_CPP_NATIVE} CACHE BOOL "" FORCE)
-    set(GGML_CPU_REPACK ${INFERENCE_LLAMA_CPP_CPU_REPACK} CACHE BOOL "" FORCE)
-    set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
-    if(INFERENCE_LLAMA_CPP_D3D11)
-        set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-        set(GGML_D3D11 ON CACHE BOOL "" FORCE)
-        set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
-    else()
-        set(GGML_OPENMP ON CACHE BOOL "" FORCE)
-        set(GGML_D3D11 OFF CACHE BOOL "" FORCE)
-        set(GGML_VULKAN ${INFERENCE_ENABLE_LLAMA_CPP_VULKAN} CACHE BOOL "" FORCE)
-    endif()
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
     set(GGML_CUDA OFF CACHE BOOL "" FORCE)
     set(GGML_METAL OFF CACHE BOOL "" FORCE)
     set(GGML_SYCL OFF CACHE BOOL "" FORCE)
     set(GGML_BLAS OFF CACHE BOOL "" FORCE)
     set(GGML_RPC OFF CACHE BOOL "" FORCE)
-
-    if(INFERENCE_LLAMA_CPP_D3D11)
-        FetchContent_MakeAvailable(inference_llama_cpp_d3d11)
-        set(_llama_cpp_source_dir "${inference_llama_cpp_d3d11_SOURCE_DIR}")
-        message(STATUS "Inference backend: llama.cpp full-graph D3D11 (Radeon-compatible Windows path)")
-    else()
-        add_subdirectory("${_llama_cpp_source_dir}" EXCLUDE_FROM_ALL)
-
-        # Standard NEW_1 inference is linked to the complete pinned libllama.
-        target_include_directories(inference_core PRIVATE
-            "${_llama_cpp_source_dir}/include")
-        target_link_libraries(inference_core PRIVATE llama)
-    endif()
-
-    # The matched benchmark tools are retained for CPU/Vulkan research, but the
-    # D3D11 runtime uses upstream llama-server and llama-bench directly.
-    set(_llama_cpp_research_targets)
-    if(NOT INFERENCE_LLAMA_CPP_D3D11)
-        add_executable(inference_llama_cpp_matched_bench EXCLUDE_FROM_ALL tools/benchmark_llama_cpp_ik_matched.cpp)
-        target_link_libraries(inference_llama_cpp_matched_bench PRIVATE llama)
-        target_compile_features(inference_llama_cpp_matched_bench PRIVATE cxx_std_20)
-        list(APPEND _llama_cpp_research_targets inference_llama_cpp_matched_bench)
-
-        add_executable(inference_llama_cpp_token_ids_bench EXCLUDE_FROM_ALL tools/benchmark_llama_cpp_matched.cpp)
-        target_link_libraries(inference_llama_cpp_token_ids_bench PRIVATE llama)
-        target_compile_features(inference_llama_cpp_token_ids_bench PRIVATE cxx_std_17)
-        list(APPEND _llama_cpp_research_targets inference_llama_cpp_token_ids_bench)
-
-        add_executable(inference_llama_cpp_vulkan_bench EXCLUDE_FROM_ALL tools/benchmark_llama_cpp_vulkan.cpp)
-        target_link_libraries(inference_llama_cpp_vulkan_bench PRIVATE llama)
-        target_include_directories(inference_llama_cpp_vulkan_bench PRIVATE
-            "${_llama_cpp_source_dir}/ggml/include")
-        target_compile_features(inference_llama_cpp_vulkan_bench PRIVATE cxx_std_17)
-        list(APPEND _llama_cpp_research_targets inference_llama_cpp_vulkan_bench)
-    endif()
-
-    set(_llama_cpp_bin_dir "${CMAKE_BINARY_DIR}/llama_cpp_bin")
-    if(INFERENCE_LLAMA_CPP_D3D11)
-        set(_llama_cpp_runtime_targets llama-cli llama-server llama-bench)
-    else()
-        set(_llama_cpp_runtime_targets ${_llama_cpp_research_targets})
-        if(INFERENCE_BUILD_LLAMA_CPP_SERVER)
-            list(APPEND _llama_cpp_runtime_targets llama-server)
-        endif()
-    endif()
-    foreach(_target IN LISTS _llama_cpp_runtime_targets)
-        if(NOT TARGET ${_target})
-            message(FATAL_ERROR "Expected upstream CPU runtime target '${_target}' was not created")
-        endif()
-        set_target_properties(${_target} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY "${_llama_cpp_bin_dir}")
-        foreach(_config IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-            set_target_properties(${_target} PROPERTIES
-                RUNTIME_OUTPUT_DIRECTORY_${_config} "${_llama_cpp_bin_dir}")
-        endforeach()
-    endforeach()
-
-    if(INFERENCE_LLAMA_CPP_D3D11)
-        add_custom_target(inference_llama_cpp_d3d11_runtime
-            DEPENDS llama-cli llama-server llama-bench)
-    else()
-        add_custom_target(inference_llama_cpp_cpu_runtime
-            DEPENDS llama ${_llama_cpp_research_targets})
-        if(INFERENCE_BUILD_LLAMA_CPP_SERVER)
-            add_custom_target(inference_llama_cpp_server_runtime DEPENDS llama-server)
-        endif()
-    endif()
-
-    if(INFERENCE_ENABLE_LLAMA_CPP_VULKAN)
-        if(NOT TARGET ggml-vulkan)
-            message(FATAL_ERROR
-                "INFERENCE_ENABLE_LLAMA_CPP_VULKAN is ON, but upstream ggml-vulkan was not built")
-        endif()
-        target_include_directories(inference_core PRIVATE
-            "${_llama_cpp_source_dir}/ggml/include")
-        target_link_libraries(inference_core PRIVATE ggml ggml-vulkan)
-        message(STATUS "Hybrid GPU path: upstream quantized ggml Vulkan backend enabled")
-        if(INFERENCE_BUILD_RUNTIME)
-            add_custom_target(inference_hybrid_vulkan_runtime
-                DEPENDS
-                    inference_generate
-                    inference_daemon
-                    inference_llama_cpp_matched_bench
-                    inference_llama_cpp_vulkan_bench
-                    llama-cli
-                    llama-server
-                    llama-bench)
-        endif()
-    endif()
+    set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+    add_subdirectory("${_llama_cpp_source_dir}" EXCLUDE_FROM_ALL)
+    add_executable(inference_llama_cpp_matched_bench EXCLUDE_FROM_ALL tools/benchmark_llama_cpp_ik_matched.cpp)
+    target_link_libraries(inference_llama_cpp_matched_bench PRIVATE llama)
+    target_compile_features(inference_llama_cpp_matched_bench PRIVATE cxx_std_20)
+    add_executable(inference_llama_cpp_token_ids_bench EXCLUDE_FROM_ALL tools/benchmark_llama_cpp_matched.cpp)
+    target_link_libraries(inference_llama_cpp_token_ids_bench PRIVATE llama)
+    target_compile_features(inference_llama_cpp_token_ids_bench PRIVATE cxx_std_17)
+    add_custom_target(inference_llama_cpp_cpu_reference_benchmarks
+        DEPENDS inference_llama_cpp_matched_bench inference_llama_cpp_token_ids_bench)
 endif()
-
-
-# Optional upstream ggml CPU operations embedded under NEW_1's custom graph.
-# Matrix projections and Gated DeltaNet are independent switches so benchmarks
-# can isolate their contribution rather than conflating two unlike code paths.
-if(INFERENCE_USE_GGML_CPU_MATMUL OR INFERENCE_USE_GGML_CPU_GDN)
-    if(NOT INFERENCE_BUILD_LLAMA_CPP_BACKEND OR NOT TARGET ggml-cpu)
-        message(FATAL_ERROR
-            "Upstream ggml CPU operations require INFERENCE_BUILD_LLAMA_CPP_BACKEND=ON with the CPU backend enabled")
-    endif()
-    target_sources(inference_core PRIVATE src/cpu/ggml_cpu_matmul.cpp)
-    target_include_directories(inference_core PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include")
-    target_link_libraries(inference_core PRIVATE ggml ggml-cpu)
-endif()
-target_compile_definitions(inference_core PRIVATE
-    INFERENCE_HAS_GGML_CPU_MATMUL=$<BOOL:${INFERENCE_USE_GGML_CPU_MATMUL}>
-    INFERENCE_HAS_GGML_CPU_GDN=$<BOOL:${INFERENCE_USE_GGML_CPU_GDN}>
-)

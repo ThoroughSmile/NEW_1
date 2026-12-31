@@ -1,6 +1,16 @@
-# NEW_1 inference experiment ledger
+# NEW_1 experiment ledger — current runtime contract
 
-**Purpose:** append-only decision record to prevent repeated benchmarks and rejected implementation variants.
+**Current state (2026-12-31):** NEW_1 production inference is Native Q4 only (`new1-native-q4-cpu`). The bundled llama.cpp server, launcher, automatic model fallback, and upstream ggml CPU execution switches are removed from the production route. The daemon and HTTP bridge require Native Q4 model assets and fail rather than switching engines. Workspace rejects manifests declaring fallback fields and shows the active execution engine.
+
+Pinned llama.cpp revision `d0a75b311e636c2aee571ba7ef0b555a60370523` remains only as an explicitly selected CPU benchmark baseline. It is not linked into the production daemon or included in runtime packages. Reference benchmarks use a separate build directory with `INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS=ON`, `INFERENCE_BUILD_RUNTIME=OFF`, and `INFERENCE_ENABLE_NATIVE_Q4_BACKEND=OFF`.
+
+The previous Workspace runtime package automatically selected llama.cpp when the Native Q4 model profile did not match. Local Workspace timings collected with that package therefore do not establish which engine was executing. Those local timings are not accepted as Native Q4 performance measurements. Preserve valid kernel-correctness and explicitly matched benchmark history; do not rerun the entire historical test matrix.
+
+Earlier hosted Windows AVX2 comparisons on other CPUs measured Native Q4 decode at approximately 148–155% of pinned llama.cpp, with prefill near parity. Those results are hardware-specific and are not a prediction for the target i7-8550U.
+
+**Build blocker:** the current GitHub `main` tree is missing `src/model/qwen35_weights.cpp` although the CMake source list requires it. A clean source build and refreshed embedded runtime cannot be certified until that pre-existing file is restored.
+
+---
 
 ## Controlling directive — full pinned CPU runtime adoption (27 December 2026; run timestamps are UTC)
 

@@ -69,7 +69,7 @@ Unified memory does not make transfers, cache effects, synchronization, or bandw
 
 ## CPU/GPU execution modes
 
-1. **CPU-only:** all operations execute on native CPU kernels. This is the guaranteed fallback and must itself be optimized.
+1. **CPU-only:** production model inference executes through mandatory Native Q4. Unsupported model profiles fail loading; no alternate inference engine is started.
 2. **GPU-assisted:** selected operations or subgraphs execute on a GPU. Keep weights and intermediates resident on that GPU across compatible operations.
 3. **Cooperative:** eligible operations are divided into tiles or partitions executed concurrently by CPU and GPU. Initial candidates are output-channel/row partitions of suitable matrix operations. Reduction partitions must include their merge cost.
 

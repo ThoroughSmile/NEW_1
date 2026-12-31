@@ -1,24 +1,12 @@
 {
   "format_version": 1,
-  "engine": "custom-inference-engine",
-  "cpu_engine": "llama.cpp",
-  "cpu_engine_revision": "d0a75b311e636c2aee571ba7ef0b555a60370523",
+  "engine": "new1-native-q4-cpu",
+  "cpu_engine": "new1-native-q4-cpu",
   "version": "0.1.0-preview.16",
   "platform": "windows-x64",
   "backend": "cpu",
   "model": "gguf",
   "max_context": 32768,
-  "optional_cpu_engines": [
-    {
-      "name": "qwen35-native-q4",
-      "built": true,
-      "source_revision": "940cb16c11ac15ccf7eda855ae82a24d7cdacf67",
-      "model_repository": "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4",
-      "model_revision": "cf942cf357deac8ae012b5936edf9c25e007c0ee",
-      "model_sha256": "6553a4855f7344070e2a835cd30ff04212304e081c89658fe71b78e77164955a",
-      "activation": "explicit --native-q4-model-dir and --native-q4-weights"
-    }
-  ],
   "files": {
     "concrt140.dll": {
       "size": 314912,
@@ -35,10 +23,6 @@
     "licenses/qwen35-cpu-MIT.txt": {
       "size": 1077,
       "sha256": "19a1711e0d30cec987b0067005355f33be20ff48859b13690830e7458db88cdf"
-    },
-    "llama-server.exe": {
-      "size": 16139776,
-      "sha256": "5b9ee5cff70bee60d9f40281f1d0ba81c68f125315791e93b03bab03c7480462"
     },
     "msvcp140.dll": {
       "size": 548408,
@@ -60,10 +44,6 @@
       "size": 21560,
       "sha256": "bfa07ffadd1cc001b209458e903b7e52fb512a3f74afe80337fed6d77932312d"
     },
-    "START-LLAMA-CPU.cmd": {
-      "size": 851,
-      "sha256": "54f09c641e69758c88ff8a8d8bd402ecb4ce286e4b37287562d430d4d5f37d5e"
-    },
     "vccorlib140.dll": {
       "size": 345144,
       "sha256": "9c3f3900cee2986c63612985ff279c35f0fd148d352fe356bff109f3cd1dfaf2"
@@ -84,5 +64,14 @@
       "size": 28216,
       "sha256": "fb526d9f19748c4442a73bdbb86fd71291f8cc2b8262fd0f683fe86cdae2fca8"
     }
+  },
+  "native_cpu_engine": {
+    "name": "qwen35-native-q4",
+    "built": true,
+    "source_revision": "940cb16c11ac15ccf7eda855ae82a24d7cdacf67",
+    "model_repository": "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4",
+    "model_revision": "cf942cf357deac8ae012b5936edf9c25e007c0ee",
+    "model_sha256": "6553a4855f7344070e2a835cd30ff04212304e081c89658fe71b78e77164955a",
+    "gguf_model_sha256": "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
   }
 }

@@ -75,7 +75,7 @@ New-Item -ItemType Directory -Force -Path $BuildRoot, $ResultsRoot | Out-Null
 # Initialize the exact upstream revision already pinned by this NEW_1 checkout.
 $SubmodulePath = Join-Path $RepositoryRoot "third_party\llama.cpp"
 if (-not (Test-Path (Join-Path $SubmodulePath "CMakeLists.txt"))) {
-    Invoke-Checked "git" @("submodule", "update", "--init", "--recursive") $RepositoryRoot
+    Invoke-Checked "git" @("submodule", "update", "--init", "--recursive", "--", "third_party/llama.cpp") $RepositoryRoot
 }
 
 # Use the same exact IK commit as the hosted matched benchmark.
@@ -95,7 +95,9 @@ Invoke-Checked "cmake" @(
     "-B", $UpstreamBuild,
     "-A", "x64",
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DINFERENCE_BUILD_LLAMA_CPP_BACKEND=ON",
+    "-DINFERENCE_BUILD_LLAMA_CPP_BENCHMARKS=ON",
+    "-DINFERENCE_ENABLE_NATIVE_Q4_BACKEND=OFF",
+    "-DINFERENCE_BUILD_RUNTIME=OFF",
     "-DINFERENCE_LLAMA_CPP_NATIVE=OFF",
     "-DINFERENCE_BUILD_TESTS=OFF",
     "-DINFERENCE_BUILD_RUNTIME=OFF",

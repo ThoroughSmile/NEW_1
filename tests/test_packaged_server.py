@@ -81,12 +81,18 @@ def run() -> int:
         root = pathlib.Path(temporary)
         model = root / "placeholder.gguf"
         model.write_bytes(b"GGUF process smoke fixture")
+        native_assets = root / "native-q4-assets"
+        native_assets.mkdir()
+        native_weights = native_assets / "model.q35h"
+        native_weights.write_bytes(b"Native Q4 smoke fixture")
         log_path = root / "server.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             command = ([sys.executable, str(server)] if args.python_server else [str(server)]) + [
                 "--daemon", str(daemon), "--model", str(model),
                 "--model-id", "qwen3.5-0.8b-smoke-test",
                 "--host", "127.0.0.1", "--port", str(port), "--max-context", "4096",
+                "--native-q4-model-dir", str(native_assets),
+                "--native-q4-weights", str(native_weights),
             ]
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             process = subprocess.Popen(

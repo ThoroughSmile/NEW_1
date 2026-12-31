@@ -210,8 +210,8 @@ def run() -> int:
     parser.add_argument("--python-executable", type=pathlib.Path, default=pathlib.Path(sys.executable))
     parser.add_argument("--daemon-executable", required=True, type=pathlib.Path)
     parser.add_argument("--model-path", required=True, type=pathlib.Path)
-    parser.add_argument("--native-q4-model-dir", type=pathlib.Path)
-    parser.add_argument("--native-q4-weights", type=pathlib.Path)
+    parser.add_argument("--native-q4-model-dir", required=True, type=pathlib.Path)
+    parser.add_argument("--native-q4-weights", required=True, type=pathlib.Path)
     parser.add_argument("--context-length", type=int, default=10240)
     parser.add_argument("--startup-timeout", type=float, default=600.0)
     parser.add_argument("--generation-timeout", type=float, default=300.0)
@@ -233,22 +233,13 @@ def run() -> int:
 
     daemon = args.daemon_executable.resolve(strict=True)
     model = args.model_path.resolve(strict=True)
-    native_model_dir = (
-        args.native_q4_model_dir.resolve(strict=True)
-        if args.native_q4_model_dir is not None else None
-    )
-    native_weights = (
-        args.native_q4_weights.resolve(strict=True)
-        if args.native_q4_weights is not None
-        else (native_model_dir / "model.q35h" if native_model_dir is not None else None)
-    )
+    native_model_dir = args.native_q4_model_dir.resolve(strict=True)
+    native_weights = args.native_q4_weights.resolve(strict=True)
+
     if not daemon.is_file() or not model.is_file():
         raise SystemExit("Select an existing daemon and GGUF model file.")
-    if (native_model_dir is None) != (native_weights is None):
-        raise SystemExit("--native-q4-model-dir and --native-q4-weights must be supplied together.")
-    if native_model_dir is not None:
-        if not native_model_dir.is_dir() or not native_weights.is_file():
-            raise SystemExit("Select a complete native-Q4 model folder and model.q35h file.")
+    if not native_model_dir.is_dir() or not native_weights.is_file():
+        raise SystemExit("Select a complete Native Q4 model folder and model.q35h file.")
         digest = hashlib.sha256()
         with native_weights.open("rb") as source:
             for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
@@ -277,12 +268,11 @@ def run() -> int:
                 "--model-id", "qwen3.5-0.8b-acceptance", "--host", "127.0.0.1",
                 "--port", str(port), "--max-context", str(args.context_length),
             ]
-            if native_model_dir is not None:
-                command.extend([
-                    "--native-q4-model-dir", str(native_model_dir),
-                    "--native-q4-weights", str(native_weights),
-                    "--threads", "4",
-                ])
+            command.extend([
+                "--native-q4-model-dir", str(native_model_dir),
+                "--native-q4-weights", str(native_weights),
+                "--threads", "4",
+            ])
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             process = subprocess.Popen(
                 command, cwd=str(server_working_directory), stdin=subprocess.DEVNULL,
@@ -318,8 +308,8 @@ def run() -> int:
                 ):
                     raise RuntimeError(f"Loaded model was not in the runtime inventory: {inventory}")
 
-                mode = "native_q4" if native_model_dir is not None else "llama_cpp"
-                expected_backend = "new1-native-q4-cpu" if native_model_dir is not None else "new1-llama.cpp-cpu"
+                mode = "native_q4"
+                expected_backend = "new1-native-q4-cpu"
                 status, workspace_health = request(port, "GET", "/workspace/v1/health", None, timeout=10)
                 if status != 200 or workspace_health.get("runtime_mode") != expected_backend:
                     raise RuntimeError(f"{mode} backend selection was not confirmed: {status} {workspace_health}")
@@ -330,7 +320,7 @@ def run() -> int:
                     raise RuntimeError(f"Workspace chat capability discovery failed: {capabilities}")
                 if "max_output_tokens" not in capabilities.get("chat_options", []):
                     raise RuntimeError(f"Workspace did not advertise max_output_tokens: {capabilities}")
-                if native_model_dir is not None and "presence_penalty" not in capabilities.get("chat_options", []):
+                if "presence_penalty" not in capabilities.get("chat_options", []):
                     raise RuntimeError(f"Native Q4 did not advertise presence_penalty: {capabilities}")
                 status, inventory = request(port, "GET", "/workspace/v1/models", None, timeout=10)
                 listed = inventory.get("models", [])

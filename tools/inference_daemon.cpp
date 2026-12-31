@@ -1,4 +1,3 @@
-#include "inference/cpu/llama_cpp_runtime.hpp"
 #include "inference/cpu/native_q4_runtime.hpp"
 #include "inference/model/qwen35_model.hpp"
 #include "inference/cpu/sampling.hpp"
@@ -105,7 +104,6 @@ std::string error_record(std::string_view message) {
 
 void process_request(
     inference::Qwen35Model& model,
-    inference::LlamaCppModel* upstream_model,
     inference::NativeQ4Runtime* native_q4_model,
     std::size_t max_context,
     const std::vector<std::string>& request_lines) {
@@ -267,70 +265,14 @@ void process_request(
                   << prefill_ms << '\t' << decode_ms << '\n' << std::flush;
         return;
     }
-    if (upstream_model == nullptr) {
-        throw std::logic_error("The selected daemon backend has no loaded execution model.");
-    }
-    using Clock = std::chrono::steady_clock;
-    inference::LlamaCppExecutionContext context(*upstream_model, max_context);
-    const auto request_started = Clock::now();
-    std::span<const float> logits = context.forward_tokens_view(prompt_tokens);
-    const auto prefill_finished = Clock::now();
-    std::cout << "PREFILL_DONE\n" << std::flush;
 
-    std::mt19937_64 random(seed);
-    std::size_t generated = 0;
-    std::string visible_output;
-    std::vector<std::uint32_t> diagnostic_token_ids;
-    std::string finish_reason = "length";
-    for (; generated < effective_max_new_tokens;) {
-        const auto next = inference::sample_logits_f32(logits, sampling, random);
-        ++generated;
-        if (model.tokenizer().is_end_of_turn(next)) {
-            finish_reason = "stop";
-            break;
-        }
-
-        if (diagnostic_token_ids.size() < 32U) diagnostic_token_ids.push_back(next);
-        const auto decoded = model.tokenizer().decode(
-            std::vector<std::uint32_t>{next}, true);
-        if (!decoded.empty()) {
-            visible_output += decoded;
-            std::cout << "CHUNK\t" << encode_base64(decoded) << '\n' << std::flush;
-        }
-        if (generated >= effective_max_new_tokens) {
-            finish_reason = "length";
-            break;
-        }
-        logits = context.forward_token_view(next);
-    }
-
-    const auto request_finished = Clock::now();
-    if (visible_output.find_first_not_of(" \t\r\n") == std::string::npos) {
-        std::cerr << "LLAMA_CPP_EMPTY_VISIBLE_OUTPUT generated=" << generated
-                  << " prompt=" << prompt_tokens.size() << " first_token_ids/types=";
-        for (std::size_t i = 0; i < diagnostic_token_ids.size(); ++i) {
-            if (i) std::cerr << ',';
-            const auto token = diagnostic_token_ids[i];
-            const auto type = model.tokenizer().token_type(token);
-            std::cerr << token << '/' << (type ? *type : -1);
-        }
-        std::cerr << '\n';
-        throw std::runtime_error("Inference generated tokens but decoded no visible text.");
-    }
-    const double prefill_ms = std::chrono::duration<double, std::milli>(
-        prefill_finished - request_started).count();
-    const double decode_ms = std::chrono::duration<double, std::milli>(
-        request_finished - prefill_finished).count();
-    std::cout << "DONE\t" << finish_reason << '\t' << generated << '\t'
-              << prompt_tokens.size() << '\t' << prefill_ms << '\t'
-              << decode_ms << '\n' << std::flush;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: inference_daemon <model.gguf> [max_context=4096] [--native-q4-model-dir DIR --native-q4-weights FILE] [--threads N]\n";
+        std::cerr << "Usage: inference_daemon <model.gguf> [max_context=4096] --native-q4-model-dir DIR --native-q4-weights FILE [--threads N]\n";
         return 2;
     }
 
@@ -366,26 +308,20 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (native_model_directory.empty() != native_weights_path.empty()) {
-        std::cerr << "Native Q4 requires both --native-q4-model-dir and --native-q4-weights.\n";
+    if (native_model_directory.empty() || native_weights_path.empty()) {
+        std::cerr << "NEW_1 only supports Native Q4. Both --native-q4-model-dir and --native-q4-weights are required; no fallback backend exists.\n";
         return 2;
     }
 
     try {
         auto model = inference::Qwen35Model::load_metadata(argv[1]);
-        std::unique_ptr<inference::LlamaCppModel> upstream_model;
-        std::unique_ptr<inference::NativeQ4Runtime> native_q4_model;
-        if (!native_model_directory.empty()) {
-            native_q4_model = inference::NativeQ4Runtime::load(
-                native_model_directory, native_weights_path, cpu_threads, max_context);
-            std::string tokenizer_diagnostic;
-            if (!native_q4_model->tokenizer_matches(model->tokenizer(), &tokenizer_diagnostic)) {
-                throw std::invalid_argument(
-                    "Native Q4 and GGUF token ID-to-token mappings do not match exactly: "
-                    + tokenizer_diagnostic);
-            }
-        } else {
-            upstream_model = inference::LlamaCppModel::load(argv[1]);
+        auto native_q4_model = inference::NativeQ4Runtime::load(
+            native_model_directory, native_weights_path, cpu_threads, max_context);
+        std::string tokenizer_diagnostic;
+        if (!native_q4_model->tokenizer_matches(model->tokenizer(), &tokenizer_diagnostic)) {
+            throw std::invalid_argument(
+                "Native Q4 and GGUF token ID-to-token mappings do not match exactly: "
+                + tokenizer_diagnostic);
         }
         if (max_context > model->config().context_length) {
             throw std::invalid_argument("Requested daemon context exceeds model metadata context length.");
@@ -417,7 +353,7 @@ int main(int argc, char** argv) {
                 if (!ended) throw std::invalid_argument("Daemon input closed before END record.");
 
                 try {
-                    process_request(*model, upstream_model.get(), native_q4_model.get(), max_context, records);
+                    process_request(*model, native_q4_model.get(), max_context, records);
                 } catch (const std::exception& error) {
                     std::cout << error_record(error.what()) << std::flush;
                 }
