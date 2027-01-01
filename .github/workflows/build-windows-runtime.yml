@@ -329,3 +329,47 @@ jobs:
             }
             throw "The frozen Workspace app could not import, load, and chat with the published NEW_1 runtime."
           }
+
+
+      - name: Download and verify the Qwen3.5 0.8B Q4_K_M acceptance model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $modelDirectory = Join-Path $env:RUNNER_TEMP "new1-real-qwen35-q4km-model"
+          New-Item -ItemType Directory -Force -Path $modelDirectory | Out-Null
+          $model = Join-Path $modelDirectory "Qwen3.5-0.8B-Q4_K_M.gguf"
+          $modelUrl = "https://huggingface.co/lmstudio-community/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
+          & curl.exe --location --fail --retry 3 --retry-delay 3 --output $model $modelUrl
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw "Could not download the real Qwen3.5 0.8B Q4_K_M GGUF acceptance model."
+          }
+          $expectedSha256 = "f5b14da98939b60bbe1019a964eba656407e1e0b64f1fe3003ff6d650e93bfec"
+          $actualSha256 = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "The downloaded Q4_K_M GGUF does not match the pinned acceptance fixture."
+          }
+          Write-Host "PASS: a SHA-256-verified real Qwen3.5 0.8B Q4_K_M GGUF was downloaded."
+
+      - name: Prove frozen Workspace can use Q4_K_M at 32K context
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main-Code.zip"
+          $model = Join-Path (Join-Path $env:RUNNER_TEMP "new1-real-qwen35-q4km-model") "Qwen3.5-0.8B-Q4_K_M.gguf"
+          $dataRoot = Join-Path $env:RUNNER_TEMP "new1-frozen-workspace-q4km-data"
+          $backendLog = Join-Path $env:RUNNER_TEMP "new1-frozen-workspace-q4km-backend.log"
+          $helper = Join-Path $env:GITHUB_WORKSPACE "workspace-app\\backend\\verify_new1_workspace_acceptance.py"
+          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+            throw "The published NEW_1 main Code ZIP is missing."
+          }
+          if (-not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw "The real Q4_K_M GGUF acceptance model is missing."
+          }
+          New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+          & python $helper --runtime-zip $archive --model-file $model --model-sha256 "f5b14da98939b60bbe1019a964eba656407e1e0b64f1fe3003ff6d650e93bfec" --context-length 32768 --start-backend-from (Join-Path $env:GITHUB_WORKSPACE "workspace-app\\backend") --data-root $dataRoot --backend-log $backendLog
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $backendLog -PathType Leaf) {
+              Get-Content -LiteralPath $backendLog -Tail 100 | Write-Host
+            }
+            throw "The frozen Workspace app could not load or chat with the Q4_K_M model at 32K context."
+          }
