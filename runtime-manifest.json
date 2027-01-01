@@ -19,12 +19,12 @@
       "sha256": "f9dedaa5eb76e674ccfa2c1dae6eeee1facee7d892ae258943a46eafc46b1226"
     },
     "inference_daemon.exe": {
-      "size": 1146880,
-      "sha256": "dab63d367469c94abd0735da416fe6795fc895ba00dcb4d218591f8e4b67be07"
+      "size": 1152000,
+      "sha256": "b7703a9f36e317dcc3f30fb9a5d4a366345f6d10a5b5b611010dcb3b75758588"
     },
     "inference_server.exe": {
-      "size": 9011653,
-      "sha256": "ad45446df7dad70dadb9bfb44cc6577cb77edc30da525b40417bef9d54cf6a32"
+      "size": 9012392,
+      "sha256": "58a7c6e3f1b6a78f4a835ae0f26ec40aa3fa7a1442c07d41b5a8a8b42dd2930f"
     },
     "licenses/utf8proc.txt": {
       "size": 5125,
