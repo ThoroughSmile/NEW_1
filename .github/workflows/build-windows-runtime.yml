@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      NEW1_VERSION: 0.1.0-preview.19
+      NEW1_VERSION: 0.1.0-preview.20
 
     steps:
       - name: Checkout NEW_1 source

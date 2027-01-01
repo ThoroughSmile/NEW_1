@@ -33,7 +33,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--version", default="0.1.0-preview.19")
+    parser.add_argument("--version", default="0.1.0-preview.20")
     parser.add_argument("--runtime-dll-dir", type=Path, required=True,
                         help="Directory containing the x64 MSVC runtime DLLs required by the native daemon.")
     args = parser.parse_args()
