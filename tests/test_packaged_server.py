@@ -87,8 +87,6 @@ def run() -> int:
                 "--daemon", str(daemon), "--model", str(model),
                 "--model-id", "qwen3.5-0.8b-smoke-test",
                 "--host", "127.0.0.1", "--port", str(port), "--max-context", "4096",
-                "--native-q4-model-dir", str(native_assets),
-                "--native-q4-weights", str(native_weights),
             ]
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             process = subprocess.Popen(
