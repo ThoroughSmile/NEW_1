@@ -20,11 +20,11 @@
     },
     "inference_daemon.exe": {
       "size": 1146880,
-      "sha256": "71c18cc091af3733f91a38ed3fdd4f50af44e09e5f670f505e2d23e04d0b312a"
+      "sha256": "c194bbe0ab9ed1b48d9bc90c8f2d71e0779272d7e9aabb0b03d352be8caa2c5d"
     },
     "inference_server.exe": {
-      "size": 9012068,
-      "sha256": "196abebb407c33afca58c1a3501f7322a0f83dc27e01c72f563fda0b31591229"
+      "size": 9011548,
+      "sha256": "bd1d39faf510d352f659ffa4b8235f820934ff16526fd810818adf605c613900"
     },
     "licenses/utf8proc.txt": {
       "size": 5125,
