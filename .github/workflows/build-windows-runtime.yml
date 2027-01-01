@@ -110,6 +110,33 @@ jobs:
           }
           Write-Host "Built and tested NEW_1 $env:NEW1_VERSION."
 
+      - name: Load and generate with a real Qwen3.5 0.8B GGUF
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $modelDirectory = Join-Path $env:RUNNER_TEMP "new1-real-qwen35-model"
+          New-Item -ItemType Directory -Force -Path $modelDirectory | Out-Null
+          $model = Join-Path $modelDirectory "Qwen3.5-0.8B-Q4_0.gguf"
+          $modelUrl = "https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_0.gguf"
+          & curl.exe --location --fail --retry 3 --retry-delay 3 --output $model $modelUrl
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw "Could not download the real Qwen3.5 0.8B GGUF acceptance model."
+          }
+          $expectedSha256 = "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf"
+          $actualSha256 = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "The downloaded Qwen3.5 0.8B GGUF does not match the published acceptance fixture."
+          }
+
+          $package = Join-Path (Join-Path $env:RUNNER_TEMP "new1-direct-gguf-package") ("package-windows-x64-" + $env:NEW1_VERSION)
+          $server = Join-Path $package "bin\inference_server.exe"
+          $daemon = Join-Path $package "bin\inference_daemon.exe"
+          & python (Join-Path $env:GITHUB_WORKSPACE "tools\validate_real_model.py") --server-executable $server --daemon-executable $daemon --model-path $model --context-length 2048 --startup-timeout 600 --generation-timeout 300
+          if ($LASTEXITCODE -ne 0) {
+            throw "The packaged NEW_1 runtime failed real Qwen3.5 0.8B model loading or chat generation."
+          }
+          Write-Host "PASS: the packaged NEW_1 direct-GGUF runtime loaded a real Qwen3.5 0.8B GGUF and generated chat responses."
+
       - name: Publish the verified direct-GGUF runtime into the main Code ZIP
         shell: pwsh
         run: |
