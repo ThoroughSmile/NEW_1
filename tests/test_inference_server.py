@@ -32,6 +32,15 @@ class DirectGgufTests(unittest.TestCase):
                 self.assertNotIn("--native-q4-model-dir",actual)
                 self.assertNotIn("--native-q4-weights",actual)
             finally: bridge.close()
+    def test_missing_presence_penalty_uses_neutral_default(self):
+        self.assertEqual(inference_server.resolve_presence_penalty(None), 0.0)
+    def test_explicit_presence_penalty_is_preserved(self):
+        self.assertEqual(inference_server.resolve_presence_penalty(0.75), 0.75)
+    def test_presence_penalty_rejects_values_outside_api_range(self):
+        for value in (-0.01, 2.01, True, "1"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    inference_server.resolve_presence_penalty(value)
     def test_server_has_no_fixed_checkpoint_cli_or_fallback(self):
         source=(TOOLS/"inference_server.py").read_text(encoding="utf-8")
         self.assertNotIn("--native-q4-model-dir",source)

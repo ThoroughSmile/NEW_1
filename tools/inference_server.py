@@ -26,6 +26,20 @@ MAX_BODY_BYTES = 1_048_576
 MAX_CONTEXT_TOKENS = 32_768
 
 
+def resolve_presence_penalty(value: Any) -> float:
+    """Use the standard neutral default when a client omits this option."""
+    if value is None:
+        return 0.0
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0.0 <= value <= 2.0
+    ):
+        raise ValueError("presence_penalty must be finite and between 0 and 2.")
+    return float(value)
+
+
 class DaemonBridge:
     supports_native_timing = True
 
@@ -435,12 +449,8 @@ class Handler(BaseHTTPRequestHandler):
                 seed = secrets.randbits(63)
             if isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed < (1 << 63)):
                 raise ValueError("seed must be a non-negative signed 64-bit integer.")
-            presence_penalty = body.get("presence_penalty")
-            if presence_penalty is None:
-                presence_penalty = 2.0
+            presence_penalty = resolve_presence_penalty(body.get("presence_penalty"))
             repeat_penalty = body.get("repeat_penalty", 1.0)
-            if isinstance(presence_penalty, bool) or not isinstance(presence_penalty, (int, float)) or not math.isfinite(presence_penalty) or not 0.0 <= presence_penalty <= 2.0:
-                raise ValueError("presence_penalty must be finite and between 0 and 2.")
             if isinstance(repeat_penalty, bool) or not isinstance(repeat_penalty, (int, float)) or not math.isfinite(repeat_penalty) or not 1.0 <= repeat_penalty <= 2.0:
                 raise ValueError("repeat_penalty must be finite and between 1 and 2.")
             stream = body.get("stream", False)
