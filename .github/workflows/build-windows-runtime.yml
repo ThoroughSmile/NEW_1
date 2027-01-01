@@ -1,0 +1,223 @@
+name: Build and publish NEW_1 Windows runtime
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-windows-runtime.yml"
+      - ".gitattributes"
+      - ".gitmodules"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "include/**"
+      - "licenses/**"
+      - "src/**"
+      - "tests/**"
+      - "tools/**"
+      - "third_party/qwen35-cpu"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: new1-windows-native-q4-package
+  cancel-in-progress: false
+
+jobs:
+  build-windows-x64:
+    name: Build, test and publish the Native Q4 Windows package
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      NEW1_VERSION: 0.1.0-preview.18
+
+    steps:
+      - name: Checkout NEW_1 source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Confirm native build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python --version
+          git --version
+          cmake --version
+          if (-not (Get-Command cl -ErrorAction SilentlyContinue)) {
+            throw "The Windows runner does not expose the MSVC C++ compiler."
+          }
+
+      - name: Build and test the pinned Native Q4 engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $output = Join-Path $env:RUNNER_TEMP "new1-native-q4-package"
+          & (Join-Path $env:GITHUB_WORKSPACE "tools\build_windows_runtime.ps1") -Version $env:NEW1_VERSION -OutputDirectory $output -Jobs 2
+          if ($LASTEXITCODE -ne 0) {
+            throw "The NEW_1 Native Q4 build and package validation failed."
+          }
+
+          $package = Join-Path $output ("package-windows-x64-" + $env:NEW1_VERSION)
+          $archive = Join-Path $output ("inference-runtime-windows-x64-" + $env:NEW1_VERSION + ".zip")
+          foreach ($required in @(
+            (Join-Path $package "bin\inference_daemon.exe"),
+            (Join-Path $package "bin\inference_server.exe"),
+            (Join-Path $package "runtime-manifest.json"),
+            (Join-Path $package "workspace-runtime.json"),
+            $archive
+          )) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+              throw "The verified Native Q4 package is missing: $required"
+            }
+          }
+          Write-Host "Built and tested NEW_1 $env:NEW1_VERSION."
+
+      - name: Publish the verified runtime into the main Code ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $output = Join-Path $env:RUNNER_TEMP "new1-native-q4-package"
+          $package = Join-Path $output ("package-windows-x64-" + $env:NEW1_VERSION)
+          $repoBin = Join-Path $env:GITHUB_WORKSPACE "bin"
+
+          if (Test-Path -LiteralPath $repoBin) {
+            Remove-Item -LiteralPath $repoBin -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $repoBin | Out-Null
+          Copy-Item -LiteralPath (Join-Path $package "bin") -Destination $repoBin -Recurse -Force
+          Copy-Item -LiteralPath (Join-Path $package "runtime-manifest.json") -Destination (Join-Path $env:GITHUB_WORKSPACE "runtime-manifest.json") -Force
+          Copy-Item -LiteralPath (Join-Path $package "workspace-runtime.json") -Destination (Join-Path $env:GITHUB_WORKSPACE "workspace-runtime.json") -Force
+          Copy-Item -LiteralPath (Join-Path $package "PACKAGE_README.txt") -Destination (Join-Path $env:GITHUB_WORKSPACE "PACKAGE_README.txt") -Force
+
+          $validator = Join-Path $env:RUNNER_TEMP "verify-new1-workspace-package.py"
+          @'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path, PurePosixPath
+
+          root = Path(sys.argv[1]).resolve()
+          expected_version = sys.argv[2]
+
+          def fail(message):
+              raise SystemExit(message)
+
+          def read_json(name):
+              try:
+                  return json.loads((root / name).read_text(encoding="utf-8"))
+              except Exception as error:
+                  fail(f"{name} is missing or invalid: {error}")
+
+          def verify_file(relative, entry):
+              if not isinstance(relative, str) or not isinstance(entry, dict):
+                  fail("Malformed file inventory entry.")
+              posix = PurePosixPath(relative)
+              if posix.is_absolute() or ".." in posix.parts or "\\" in relative:
+                  fail(f"Unsafe package path: {relative!r}")
+              path = root.joinpath(*posix.parts)
+              if not path.is_file():
+                  fail(f"Manifest-declared file is missing: {relative}")
+              data = path.read_bytes()
+              if len(data) != entry.get("size"):
+                  fail(f"File size mismatch: {relative}")
+              if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                  fail(f"SHA-256 mismatch: {relative}")
+
+          workspace = read_json("workspace-runtime.json")
+          runtime = read_json("runtime-manifest.json")
+          if workspace.get("format_version") != 1 or workspace.get("protocol") != "workspace_runtime_v1":
+              fail("Unsupported Workspace runtime manifest.")
+          if workspace.get("platform") != "windows-x64" or workspace.get("version") != expected_version:
+              fail("Workspace runtime platform/version mismatch.")
+          if workspace.get("engine_id") != "new1" or workspace.get("execution_engine") != "new1-native-q4-cpu":
+              fail("The package is not identified as NEW_1 Native Q4.")
+          if "fallback_arguments" in workspace or "fallback_engine" in workspace:
+              fail("Fallback metadata is forbidden in the NEW_1 runtime package.")
+          if "llama-server" in json.dumps(workspace).casefold():
+              fail("The Workspace runtime manifest references llama-server.")
+
+          native = runtime.get("native_cpu_engine")
+          if runtime.get("engine") != "new1-native-q4-cpu" or runtime.get("cpu_engine") != "new1-native-q4-cpu":
+              fail("The runtime manifest does not identify the Native Q4 engine.")
+          if runtime.get("platform") != "windows-x64" or runtime.get("version") != expected_version:
+              fail("The runtime manifest platform/version mismatch.")
+          if not isinstance(native, dict) or native.get("built") is not True:
+              fail("The native CPU engine is not marked as built.")
+
+          workspace_files = workspace.get("files")
+          runtime_files = runtime.get("files")
+          if not isinstance(workspace_files, dict) or not isinstance(runtime_files, dict):
+              fail("The runtime manifests do not contain file inventories.")
+          normalized_runtime = {f"bin/{name}": entry for name, entry in runtime_files.items()}
+          if workspace_files != normalized_runtime:
+              fail("Workspace and runtime SHA-256 inventories differ.")
+
+          required = {"bin/inference_server.exe", "bin/inference_daemon.exe"}
+          if not required.issubset(workspace_files):
+              fail("The package does not declare both Native Q4 executables.")
+          for relative, entry in workspace_files.items():
+              verify_file(relative, entry)
+          for name, entry in runtime_files.items():
+              verify_file(f"bin/{name}", entry)
+              if "llama" in name.casefold():
+                  fail(f"Forbidden llama.cpp runtime file: {name}")
+          for required_path in required:
+              if (root / required_path).read_bytes()[:2] != b"MZ":
+                  fail(f"Invalid Windows executable: {required_path}")
+
+          if workspace.get("executable") != "bin/inference_server.exe":
+              fail("Workspace executable path is incorrect.")
+          print(f"PASS: NEW_1 {expected_version}; {len(workspace_files)} files SHA-256 verified; Native Q4 built; no fallback.")
+          '@ | Set-Content -LiteralPath $validator -Encoding UTF8
+
+          & python $validator $env:GITHUB_WORKSPACE $env:NEW1_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "The staged repository runtime failed Workspace package verification."
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- bin runtime-manifest.json workspace-runtime.json PACKAGE_README.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Publish verified NEW_1 Native Q4 Windows runtime"
+            if ($LASTEXITCODE -ne 0) { throw "Could not commit the verified runtime package." }
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw "Could not publish the runtime package to main." }
+          }
+
+          $commit = (git rev-parse HEAD).Trim()
+          "NEW1_PACKAGE_COMMIT=$commit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify the downloaded main Code ZIP is importable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main-Code.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "NEW_1-main-Code"
+          $uri = "https://github.com/ThoroughSmile/NEW_1/archive/$env:NEW1_PACKAGE_COMMIT.zip"
+          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 180
+          if (Test-Path -LiteralPath $extract) {
+            Remove-Item -LiteralPath $extract -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $sourceRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
+          if (-not $sourceRoot) { throw "The downloaded NEW_1 Code ZIP has no repository root." }
+
+          $validator = Join-Path $env:RUNNER_TEMP "verify-new1-workspace-package.py"
+          if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
+            throw "The NEW_1 package verifier was not preserved during the build."
+          }
+          & python $validator $sourceRoot.FullName $env:NEW1_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "The actual main-branch Code ZIP is not a valid Workspace runtime package."
+          }
+          Write-Host "PASS: the downloaded NEW_1 main Code ZIP contains an importable, SHA-256-verified Native Q4 Windows runtime."

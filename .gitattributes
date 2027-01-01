@@ -1,3 +1,4 @@
 dist/IK-Benchmark-Windows-x64.zip export-ignore
 licenses/*.txt text eol=lf
 bin/licenses/*.txt text eol=lf
+/bin/** -text
