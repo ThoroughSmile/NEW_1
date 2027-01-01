@@ -285,3 +285,47 @@ jobs:
             throw "The actual main-branch Code ZIP is not a valid Workspace runtime package."
           }
           Write-Host "PASS: the downloaded NEW_1 main Code ZIP contains an importable, SHA-256-verified direct-GGUF CPU runtime."
+
+
+      - name: Check out the frozen Workspace source revision
+        uses: actions/checkout@v4
+        with:
+          repository: ThoroughSmile/UNIFIED_APP
+          ref: cddfa051ba861f64a7726c1f385dbb69ba37f8a1
+          path: workspace-app
+          fetch-depth: 1
+
+      - name: Install the frozen Workspace backend requirements
+        shell: pwsh
+        run: |
+          python -m pip install -r workspace-app/backend/requirements.txt
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not install the frozen Workspace backend acceptance dependencies."
+          }
+
+      - name: Prove frozen Workspace can import, load, and chat with the published NEW_1 runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main-Code.zip"
+          $model = Join-Path (Join-Path $env:RUNNER_TEMP "new1-real-qwen35-model") "Qwen3.5-0.8B-Q4_0.gguf"
+          $dataRoot = Join-Path $env:RUNNER_TEMP "new1-frozen-workspace-data"
+          $backendLog = Join-Path $env:RUNNER_TEMP "new1-frozen-workspace-backend.log"
+          $helper = Join-Path $env:GITHUB_WORKSPACE "workspace-app\\backend\\verify_new1_workspace_acceptance.py"
+          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+            throw "The published NEW_1 main Code ZIP is missing."
+          }
+          if (-not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw "The real Qwen3.5 0.8B GGUF acceptance model is missing."
+          }
+          if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+            throw "The frozen Workspace acceptance runner is missing."
+          }
+          New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+          & python $helper --runtime-zip $archive --model-file $model --model-sha256 "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf" --context-length 2048 --start-backend-from (Join-Path $env:GITHUB_WORKSPACE "workspace-app\\backend") --data-root $dataRoot --backend-log $backendLog
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $backendLog -PathType Leaf) {
+              Get-Content -LiteralPath $backendLog -Tail 100 | Write-Host
+            }
+            throw "The frozen Workspace app could not import, load, and chat with the published NEW_1 runtime."
+          }
