@@ -62,7 +62,7 @@ def stop_tree(process: subprocess.Popen[Any]) -> None:
 
 
 def run() -> int:
-    parser = argparse.ArgumentParser(description="Smoke-test the packaged server and its child daemon.")
+    parser = argparse.ArgumentParser(description="Smoke-test the packaged direct-GGUF server and its child daemon.")
     parser.add_argument("--server-executable", required=True, type=pathlib.Path)
     parser.add_argument("--daemon-executable", required=True, type=pathlib.Path)
     parser.add_argument("--startup-timeout", type=float, default=30.0)
@@ -81,10 +81,6 @@ def run() -> int:
         root = pathlib.Path(temporary)
         model = root / "placeholder.gguf"
         model.write_bytes(b"GGUF process smoke fixture")
-        native_assets = root / "native-q4-assets"
-        native_assets.mkdir()
-        native_weights = native_assets / "model.q35h"
-        native_weights.write_bytes(b"Native Q4 smoke fixture")
         log_path = root / "server.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             command = ([sys.executable, str(server)] if args.python_server else [str(server)]) + [

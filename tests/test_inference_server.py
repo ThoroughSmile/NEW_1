@@ -14,26 +14,31 @@ class FakeProcess:
     def wait(self,timeout=None): self.returncode=0;return 0
     def kill(self): self.returncode=-9
 
-class NativeOnlyTests(unittest.TestCase):
-    def test_bridge_rejects_missing_native_arguments_before_spawning(self):
-        with patch.object(inference_server.subprocess,"Popen") as popen:
-            with self.assertRaisesRegex(ValueError,"No alternate execution backend"):
-                inference_server.DaemonBridge(["fake-daemon"])
-            popen.assert_not_called()
-    def test_bridge_identity_is_always_native_q4(self):
-        command=["fake-daemon","--native-q4-model-dir","assets","--native-q4-weights","assets/model.q35h"]
+class DirectGgufTests(unittest.TestCase):
+    def test_bridge_accepts_selected_gguf_without_external_checkpoint_arguments(self):
+        command=["fake-daemon","C:/models/my-qwen.gguf","4096"]
         with patch.object(inference_server.subprocess,"Popen",side_effect=FakeProcess):
             bridge=inference_server.DaemonBridge(command)
             try:
-                self.assertEqual(bridge.active_backend,"new1-native-q4-cpu")
+                self.assertEqual(bridge.active_backend,"new1-gguf-cpu")
                 self.assertTrue(bridge.supports_sampling_options)
             finally: bridge.close()
-    def test_no_llama_server_or_retry_code_remains(self):
+    def test_bridge_does_not_inject_an_alternate_backend(self):
+        with patch.object(inference_server.subprocess,"Popen",side_effect=FakeProcess) as popen:
+            bridge=inference_server.DaemonBridge(["fake-daemon","model.gguf","4096"])
+            try:
+                actual=popen.call_args.args[0]
+                self.assertNotIn("--llama-server",actual)
+                self.assertNotIn("--native-q4-model-dir",actual)
+                self.assertNotIn("--native-q4-weights",actual)
+            finally: bridge.close()
+    def test_server_has_no_fixed_checkpoint_cli_or_fallback(self):
         source=(TOOLS/"inference_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("--native-q4-model-dir",source)
+        self.assertNotIn("--native-q4-weights",source)
         self.assertNotIn("class LlamaServerBridge",source)
         self.assertNotIn("--llama-server",source)
         self.assertNotIn("cpu-fallback",source)
-        self.assertIn('parser.add_argument("--native-q4-model-dir", required=True',source)
-        self.assertIn('parser.add_argument("--native-q4-weights", required=True',source)
+        self.assertIn('parser.add_argument("--model", required=True',source)
 
 if __name__=="__main__": unittest.main()

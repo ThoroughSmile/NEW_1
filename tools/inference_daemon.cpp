@@ -1,4 +1,4 @@
-#include "inference/cpu/native_q4_runtime.hpp"
+#include "inference/cpu/qwen35_executor.hpp"
 #include "inference/model/qwen35_model.hpp"
 #include "inference/cpu/sampling.hpp"
 
@@ -104,7 +104,7 @@ std::string error_record(std::string_view message) {
 
 void process_request(
     inference::Qwen35Model& model,
-    inference::NativeQ4Runtime* native_q4_model,
+    inference::Qwen35ExecutionContext& execution,
     std::size_t max_context,
     const std::vector<std::string>& request_lines) {
     if (request_lines.empty()) throw std::invalid_argument("Daemon request contained no messages.");
@@ -191,175 +191,108 @@ void process_request(
         throw std::length_error("No context space remains for a generated response.");
     }
 
-    if (native_q4_model) {
-        std::vector<std::uint32_t> stop_ids;
-        const auto add_stop_id = [&](std::uint32_t token) {
-            if (std::find(stop_ids.begin(), stop_ids.end(), token) == stop_ids.end()) {
-                stop_ids.push_back(token);
-            }
-        };
-        if (const auto eos = model.tokenizer().eos_token_id()) add_stop_id(*eos);
-        for (const auto token_text : {"<|im_end|>", "<|endoftext|>"}) {
-            if (const auto id = model.tokenizer().token_id(token_text)) add_stop_id(*id);
-        }
-        inference::NativeQ4SamplingOptions native_sampling;
-        native_sampling.temperature = sampling.temperature;
-        native_sampling.top_p = sampling.top_p;
-        native_sampling.top_k = static_cast<int>(std::min<std::size_t>(
-            top_k, static_cast<std::size_t>(model.tokenizer().vocabulary_size())));
-        native_sampling.presence_penalty = presence_penalty;
-        native_sampling.repetition_penalty = repetition_penalty;
-
-        using Clock = std::chrono::steady_clock;
-        const auto request_started = Clock::now();
-        Clock::time_point prefill_finished{};
-        bool prefill_reported = false;
-        std::string visible_output;
-        std::vector<std::uint32_t> diagnostic_token_ids;
-        const auto native_result = native_q4_model->generate(
-            prompt_tokens, effective_max_new_tokens, native_sampling, seed, stop_ids, {},
-            [&](std::uint32_t token) {
-                if (diagnostic_token_ids.size() < 32U) diagnostic_token_ids.push_back(token);
-                const auto decoded = model.tokenizer().decode(
-                    std::vector<std::uint32_t>{token}, true);
-                if (!decoded.empty()) {
-                    visible_output += decoded;
-                    std::cout << "CHUNK\t" << encode_base64(decoded) << '\n' << std::flush;
-                }
-            },
-            [&]() {
-                if (prefill_reported) return;
-                prefill_finished = Clock::now();
-                prefill_reported = true;
-                std::cout << "PREFILL_DONE\n" << std::flush;
-            });
-        const auto request_finished = Clock::now();
-        if (!prefill_reported) {
-            throw std::runtime_error("Native Q4 completed without reporting its prompt-processing boundary.");
-        }
-        if (visible_output.find_first_not_of(" \t\r\n") == std::string::npos) {
-            std::cerr << "NATIVE_Q4_EMPTY_VISIBLE_OUTPUT generated=" << native_result.generated_tokens
-                      << " prompt=" << prompt_tokens.size() << " first_token_ids/types=";
-            for (std::size_t i = 0; i < diagnostic_token_ids.size(); ++i) {
-                if (i) std::cerr << ',';
-                const auto token = diagnostic_token_ids[i];
-                const auto type = model.tokenizer().token_type(token);
-                std::cerr << token << '/' << (type ? *type : -1);
-            }
-            std::cerr << '\n';
-            throw std::runtime_error(
-                "Native Q4 generated tokens but decoded no visible text; token IDs and GGUF token types were written to the runtime log.");
-        }
-        // CpuEngine withholds sampled stop IDs from output_tokens while still
-        // counting them in generated_tokens, including EOS at the output limit.
-        const std::string finish_reason =
-            native_result.generated_tokens > native_result.output_tokens.size()
-                ? "stop" : "length";
-        const double prefill_ms = std::chrono::duration<double, std::milli>(
-            prefill_finished - request_started).count();
-        const double decode_ms = std::chrono::duration<double, std::milli>(
-            request_finished - prefill_finished).count();
-        std::cout << "DONE\t" << finish_reason << '\t'
-                  << native_result.generated_tokens << '\t'
-                  << prompt_tokens.size() << '\t'
-                  << prefill_ms << '\t' << decode_ms << '\n' << std::flush;
-        return;
+    const auto vocabulary = static_cast<std::size_t>(model.tokenizer().vocabulary_size());
+    if (vocabulary == 0U) throw std::runtime_error("The GGUF tokenizer declares an empty vocabulary.");
+    std::vector<std::uint8_t> repetition_history(vocabulary, 0U);
+    std::vector<std::uint8_t> generated_history(vocabulary, 0U);
+    for (const auto token : prompt_tokens) {
+        if (token >= vocabulary) throw std::runtime_error("The prompt tokenizer emitted an out-of-range token ID.");
+        repetition_history[token] = 1U;
     }
 
+    std::vector<std::uint32_t> stop_ids;
+    const auto add_stop_id = [&](std::uint32_t token) {
+        if (std::find(stop_ids.begin(), stop_ids.end(), token) == stop_ids.end()) stop_ids.push_back(token);
+    };
+    if (const auto eos = model.tokenizer().eos_token_id()) add_stop_id(*eos);
+    for (const auto stop_text : {"<|im_end|>", "<|endoftext|>"}) {
+        if (const auto id = model.tokenizer().token_id(stop_text)) add_stop_id(*id);
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto request_started = Clock::now();
+    execution.reset();
+    auto logits = execution.forward_tokens(prompt_tokens);
+    const auto prefill_finished = Clock::now();
+    std::cout << "PREFILL_DONE\n" << std::flush;
+
+    std::mt19937_64 random(seed);
+    std::string visible_output;
+    std::size_t generated_tokens = 0U;
+    bool stopped = false;
+    for (; generated_tokens < effective_max_new_tokens; ) {
+        if (logits.size() != vocabulary) throw std::runtime_error("The GGUF output projection returned an unexpected vocabulary size.");
+        for (std::size_t token = 0; token < vocabulary; ++token) {
+            float& value = logits[token];
+            if (repetition_history[token] != 0U && repetition_penalty != 1.0F)
+                value = value < 0.0F ? value * repetition_penalty : value / repetition_penalty;
+            if (generated_history[token] != 0U && presence_penalty != 0.0F)
+                value -= presence_penalty;
+        }
+        const std::uint32_t token = inference::sample_logits_f32(logits, sampling, random);
+        if (token >= vocabulary) throw std::runtime_error("The sampler emitted an out-of-range token ID.");
+        ++generated_tokens;
+        if (std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end()) {
+            stopped = true;
+            break;
+        }
+        repetition_history[token] = 1U;
+        generated_history[token] = 1U;
+        const std::string piece = model.tokenizer().decode(std::vector<std::uint32_t>{token}, true);
+        if (!piece.empty()) {
+            visible_output += piece;
+            std::cout << "CHUNK\t" << encode_base64(piece) << '\n' << std::flush;
+        }
+        if (generated_tokens < effective_max_new_tokens) logits = execution.forward_token(token);
+    }
+
+    if (visible_output.find_first_not_of(" \t\r\n") == std::string::npos)
+        throw std::runtime_error("The selected GGUF generated tokens but produced no visible assistant text.");
+    const auto request_finished = Clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(prefill_finished - request_started).count();
+    const double decode_ms = std::chrono::duration<double, std::milli>(request_finished - prefill_finished).count();
+    std::cout << "DONE\t" << (stopped ? "stop" : "length") << '\t' << generated_tokens
+              << '\t' << prompt_tokens.size() << '\t' << prefill_ms << '\t' << decode_ms << '\n' << std::flush;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cerr << "Usage: inference_daemon <model.gguf> [max_context=4096] --native-q4-model-dir DIR --native-q4-weights FILE [--threads N]\n";
+    if (argc < 2 || argc > 3) {
+        std::cerr << "Usage: inference_daemon <model.gguf> [max_context=4096]\n";
         return 2;
     }
-
     std::size_t max_context = 4096;
-    std::size_t cpu_threads = 4;
-    std::string native_model_directory;
-    std::string native_weights_path;
-    int argument = 2;
-    if (argument < argc && std::string_view(argv[argument]).rfind("--", 0) != 0) {
-        if (!parse_integer(std::string_view(argv[argument]), max_context)
-            || max_context == 0 || max_context > 262144) {
-            std::cerr << "max_context must be between 1 and 262144.\n";
-            return 2;
-        }
-        ++argument;
-    }
-    while (argument < argc) {
-        const std::string_view option(argv[argument++]);
-        if (argument >= argc) {
-            std::cerr << "Missing value for daemon option " << option << ".\n";
-            return 2;
-        }
-        const std::string value(argv[argument++]);
-        if (option == "--native-q4-model-dir") native_model_directory = value;
-        else if (option == "--native-q4-weights") native_weights_path = value;
-        else if (option == "--threads") {
-            if (!parse_integer(std::string_view(value), cpu_threads) || cpu_threads == 0 || cpu_threads > 64) {
-                std::cerr << "--threads must be between 1 and 64.\n";
-                return 2;
-            }
-        } else {
-            std::cerr << "Unknown daemon option " << option << ".\n";
-            return 2;
-        }
-    }
-    if (native_model_directory.empty() || native_weights_path.empty()) {
-        std::cerr << "NEW_1 only supports Native Q4. Both --native-q4-model-dir and --native-q4-weights are required; no fallback backend exists.\n";
+    if (argc == 3 && (!parse_integer(std::string_view(argv[2]), max_context)
+        || max_context < 256U || max_context > 32768U)) {
+        std::cerr << "max_context must be between 256 and 32768.\n";
         return 2;
     }
-
     try {
-        auto model = inference::Qwen35Model::load_metadata(argv[1]);
-        auto native_q4_model = inference::NativeQ4Runtime::load(
-            native_model_directory, native_weights_path, cpu_threads, max_context);
-        std::string tokenizer_diagnostic;
-        if (!native_q4_model->tokenizer_matches(model->tokenizer(), &tokenizer_diagnostic)) {
-            throw std::invalid_argument(
-                "Native Q4 and GGUF token ID-to-token mappings do not match exactly: "
-                + tokenizer_diagnostic);
-        }
-        if (max_context > model->config().context_length) {
-            throw std::invalid_argument("Requested daemon context exceeds model metadata context length.");
-        }
+        // Load and execute the selected GGUF itself.
+        auto model = inference::Qwen35Model::load(argv[1]);
+        if (max_context > model->config().context_length)
+            throw std::invalid_argument("Requested daemon context exceeds the selected GGUF model context length.");
+        inference::Qwen35ExecutionContext execution(*model, max_context);
         std::cout << "READY\n" << std::flush;
-
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
             try {
                 auto first = split_tabs(line);
-                if (first.size() != 8 || first[0] != "BEGIN") {
-                    throw std::invalid_argument("Expected BEGIN record.");
-                }
-
+                if (first.size() != 8 || first[0] != "BEGIN") throw std::invalid_argument("Expected BEGIN record.");
                 std::vector<std::string> records;
                 records.push_back(std::move(line));
                 bool ended = false;
                 while (std::getline(std::cin, line)) {
-                    if (line == "END") {
-                        ended = true;
-                        break;
-                    }
-                    if (line.size() > 2U * 1024U * 1024U) {
-                        throw std::length_error("Daemon request line exceeds the 2 MiB limit.");
-                    }
+                    if (line == "END") { ended = true; break; }
+                    if (line.size() > 2U * 1024U * 1024U) throw std::length_error("Daemon request line exceeds the 2 MiB limit.");
                     records.push_back(line);
                 }
                 if (!ended) throw std::invalid_argument("Daemon input closed before END record.");
-
-                try {
-                    process_request(*model, native_q4_model.get(), max_context, records);
-                } catch (const std::exception& error) {
-                    std::cout << error_record(error.what()) << std::flush;
-                }
-            } catch (const std::exception& error) {
-                std::cout << error_record(error.what()) << std::flush;
-            }
+                try { process_request(*model, execution, max_context, records); }
+                catch (const std::exception& error) { std::cout << error_record(error.what()) << std::flush; }
+            } catch (const std::exception& error) { std::cout << error_record(error.what()) << std::flush; }
         }
         return 0;
     } catch (const std::exception& error) {

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import http.client
-import hashlib
 import json
 import os
 import pathlib
@@ -203,15 +202,13 @@ def run() -> int:
             except (OSError, ValueError):
                 pass
 
-    parser = argparse.ArgumentParser(description="Validate real Qwen3.5 sampled chat through OpenAI and Workspace APIs.")
+    parser = argparse.ArgumentParser(description="Validate selected-GGUF sampled chat through OpenAI and Workspace APIs.")
     server_group = parser.add_mutually_exclusive_group(required=True)
     server_group.add_argument("--server-executable", type=pathlib.Path)
     server_group.add_argument("--server-script", type=pathlib.Path)
     parser.add_argument("--python-executable", type=pathlib.Path, default=pathlib.Path(sys.executable))
     parser.add_argument("--daemon-executable", required=True, type=pathlib.Path)
     parser.add_argument("--model-path", required=True, type=pathlib.Path)
-    parser.add_argument("--native-q4-model-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--native-q4-weights", required=True, type=pathlib.Path)
     parser.add_argument("--context-length", type=int, default=10240)
     parser.add_argument("--startup-timeout", type=float, default=600.0)
     parser.add_argument("--generation-timeout", type=float, default=300.0)
@@ -233,20 +230,9 @@ def run() -> int:
 
     daemon = args.daemon_executable.resolve(strict=True)
     model = args.model_path.resolve(strict=True)
-    native_model_dir = args.native_q4_model_dir.resolve(strict=True)
-    native_weights = args.native_q4_weights.resolve(strict=True)
 
     if not daemon.is_file() or not model.is_file():
         raise SystemExit("Select an existing daemon and GGUF model file.")
-    if not native_model_dir.is_dir() or not native_weights.is_file():
-        raise SystemExit("Select a complete Native Q4 model folder and model.q35h file.")
-        digest = hashlib.sha256()
-        with native_weights.open("rb") as source:
-            for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
-                digest.update(chunk)
-        expected_native = "6553a4855f7344070e2a835cd30ff04212304e081c89658fe71b78e77164955a"
-        if digest.hexdigest() != expected_native:
-            raise SystemExit(f"Native Q4 model checksum mismatch: {digest.hexdigest()}")
     if model.suffix.casefold() != ".gguf" or model.stat().st_size < 50 * 1024 * 1024:
         raise SystemExit("Select the complete Qwen3.5 0.8B GGUF file, not a folder or partial download.")
     with model.open("rb") as source:
@@ -268,11 +254,6 @@ def run() -> int:
                 "--model-id", "qwen3.5-0.8b-acceptance", "--host", "127.0.0.1",
                 "--port", str(port), "--max-context", str(args.context_length),
             ]
-            command.extend([
-                "--native-q4-model-dir", str(native_model_dir),
-                "--native-q4-weights", str(native_weights),
-                "--threads", "4",
-            ])
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             process = subprocess.Popen(
                 command, cwd=str(server_working_directory), stdin=subprocess.DEVNULL,
@@ -308,8 +289,8 @@ def run() -> int:
                 ):
                     raise RuntimeError(f"Loaded model was not in the runtime inventory: {inventory}")
 
-                mode = "native_q4"
-                expected_backend = "new1-native-q4-cpu"
+                mode = "selected_gguf"
+                expected_backend = "new1-gguf-cpu"
                 status, workspace_health = request(port, "GET", "/workspace/v1/health", None, timeout=10)
                 if status != 200 or workspace_health.get("runtime_mode") != expected_backend:
                     raise RuntimeError(f"{mode} backend selection was not confirmed: {status} {workspace_health}")
@@ -321,13 +302,13 @@ def run() -> int:
                 if "max_output_tokens" not in capabilities.get("chat_options", []):
                     raise RuntimeError(f"Workspace did not advertise max_output_tokens: {capabilities}")
                 if "presence_penalty" not in capabilities.get("chat_options", []):
-                    raise RuntimeError(f"Native Q4 did not advertise presence_penalty: {capabilities}")
+                    raise RuntimeError(f"NEW_1 GGUF CPU did not advertise presence_penalty: {capabilities}")
                 status, inventory = request(port, "GET", "/workspace/v1/models", None, timeout=10)
                 listed = inventory.get("models", [])
                 if status != 200 or not listed or listed[0].get("max_context_length") != args.context_length:
                     raise RuntimeError(f"Workspace model inventory/context is incorrect: {inventory}")
 
-                print(f"Loaded real Qwen3.5 model via {mode}. Testing sampled OpenAI and Workspace chat...")
+                print(f"Loaded selected GGUF model via {mode}. Testing sampled OpenAI and Workspace chat...")
                 openai_cases = (
                     ("OPENAI_DEFAULT_SAMPLED", {
                         "model": "qwen3.5-0.8b-acceptance",

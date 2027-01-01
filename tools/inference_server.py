@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only OpenAI-compatible server for the NEW_1 Native Q4 CPU runtime."""
+"""Loopback-only OpenAI-compatible server for direct NEW_1 GGUF CPU inference."""
 
 from __future__ import annotations
 
@@ -36,10 +36,7 @@ class DaemonBridge:
         idle_timeout_seconds: float = 90.0,
         startup_timeout_seconds: float = 30.0,
     ) -> None:
-        required_flags = {"--native-q4-model-dir", "--native-q4-weights"}
-        if not required_flags.issubset(set(command)):
-            raise ValueError("NEW_1 requires Native Q4 model directory and weight arguments. No alternate execution backend is available.")
-        self.active_backend = "new1-native-q4-cpu"
+        self.active_backend = "new1-gguf-cpu"
         self.supports_sampling_options = True
         self._lock = threading.Lock()
         self._idle_timeout_seconds = max(0.05, float(idle_timeout_seconds))
@@ -669,16 +666,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="NEW_1 Native Q4 CPU inference server.")
-    parser.add_argument("--daemon", required=True, help="Path to the NEW_1 Native Q4 inference_daemon executable.")
-    parser.add_argument("--model", required=True, help="Path to the supported Qwen3.5 0.8B GGUF model.")
+    parser = argparse.ArgumentParser(description="NEW_1 direct GGUF CPU inference server.")
+    parser.add_argument("--daemon", required=True, help="Path to the NEW_1 GGUF inference_daemon executable.")
+    parser.add_argument("--model", required=True, help="Path to the selected GGUF model.")
     parser.add_argument("--model-id", default=MODEL_ID, help="Model ID advertised to OpenAI-compatible clients.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=4096)
-    parser.add_argument("--native-q4-model-dir", required=True, help="Pinned Qwen3.5 native H128/Q4-G32-DOT4 model directory.")
-    parser.add_argument("--native-q4-weights", required=True, help="Pinned Native Q4 model.q35h weight file.")
-    parser.add_argument("--threads", type=int, default=4, help="CPU threads used by NEW_1 Native Q4.")
     args = parser.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         parser.error("The server is restricted to loopback addresses.")
@@ -686,35 +680,18 @@ def main() -> int:
         parser.error("Port must be between 1 and 65535.")
     if not (1 <= args.max_context <= MAX_CONTEXT_TOKENS):
         parser.error(f"max-context must be between 1 and {MAX_CONTEXT_TOKENS} tokens.")
-    if not (1 <= args.threads <= 64):
-        parser.error("threads must be between 1 and 64.")
     if not isinstance(args.model_id, str) or not args.model_id.strip() or len(args.model_id) > 4096:
         parser.error("model-id must be a non-empty string of at most 4096 characters.")
-    for path, description in (
-        (args.daemon, "Native Q4 inference daemon"),
-        (args.model, "GGUF model"),
-        (args.native_q4_model_dir, "Native Q4 model directory"),
-        (args.native_q4_weights, "Native Q4 weights"),
-    ):
-        if not os.path.exists(path):
-            parser.error(f"{description} was not found: {path}")
-    if not os.path.isfile(args.daemon) or not os.path.isfile(args.model) or not os.path.isfile(args.native_q4_weights):
-        parser.error("The daemon, GGUF model, and Native Q4 weights must be files.")
-    if not os.path.isdir(args.native_q4_model_dir):
-        parser.error("Native Q4 model directory must be a directory.")
-    if os.path.commonpath((os.path.abspath(args.native_q4_model_dir), os.path.abspath(args.native_q4_weights))) != os.path.abspath(args.native_q4_model_dir):
-        parser.error("Native Q4 weights must be inside the pinned Native Q4 model directory.")
-    command = [
-        os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context),
-        "--native-q4-model-dir", os.path.abspath(args.native_q4_model_dir),
-        "--native-q4-weights", os.path.abspath(args.native_q4_weights),
-        "--threads", str(args.threads),
-    ]
+    for path, description in ((args.daemon, "NEW_1 inference daemon"), (args.model, "selected GGUF model")):
+        if not os.path.exists(path): parser.error(f"{description} was not found: {path}")
+    if not os.path.isfile(args.daemon) or not os.path.isfile(args.model):
+        parser.error("The daemon and selected GGUF model must be files.")
+    command = [os.path.abspath(args.daemon), os.path.abspath(args.model), str(args.max_context)]
     try:
         bridge = DaemonBridge(command)
     except (OSError, RuntimeError, TimeoutError, ValueError) as error:
         parser.error(str(error))
-    print("Inference backend: new1-native-q4-cpu", flush=True)
+    print("Inference backend: new1-gguf-cpu", flush=True)
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except BaseException:
@@ -723,7 +700,7 @@ def main() -> int:
     server.bridge = bridge  # type: ignore[attr-defined]
     server.model_id = args.model_id
     server.max_context_tokens = args.max_context
-    print(f"NEW_1 Native Q4 ready at http://{args.host}:{args.port}/v1", flush=True)
+    print(f"NEW_1 GGUF CPU ready at http://{args.host}:{args.port}/v1", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:

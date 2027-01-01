@@ -1,4 +1,4 @@
-name: Build and publish NEW_1 Windows runtime
+name: Build and publish NEW_1 direct-GGUF Windows runtime
 
 on:
   workflow_dispatch:
@@ -7,7 +7,6 @@ on:
     paths:
       - ".github/workflows/build-windows-runtime.yml"
       - ".gitattributes"
-      - ".gitmodules"
       - "CMakeLists.txt"
       - "cmake/**"
       - "include/**"
@@ -15,22 +14,21 @@ on:
       - "src/**"
       - "tests/**"
       - "tools/**"
-      - "third_party/qwen35-cpu"
 
 permissions:
   contents: write
 
 concurrency:
-  group: new1-windows-native-q4-package
+  group: new1-windows-direct-gguf-package
   cancel-in-progress: false
 
 jobs:
   build-windows-x64:
-    name: Build, test and publish the Native Q4 Windows package
+    name: Build, test and publish the direct-GGUF Windows package
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      NEW1_VERSION: 0.1.0-preview.18
+      NEW1_VERSION: 0.1.0-preview.19
 
     steps:
       - name: Checkout NEW_1 source
@@ -82,20 +80,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python --version
-          git --version
-          cmake --version
+                    cmake --version
           $compiler = Get-Command cl.exe -ErrorAction Stop
           Write-Host "MSVC compiler: $($compiler.Source)"
           Write-Host "MSVC compiler discovery succeeded."
 
-      - name: Build and test the pinned Native Q4 engine
+      - name: Build and test the direct-GGUF CPU engine
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $output = Join-Path $env:RUNNER_TEMP "new1-native-q4-package"
+          $output = Join-Path $env:RUNNER_TEMP "new1-direct-gguf-package"
           & (Join-Path $env:GITHUB_WORKSPACE "tools\build_windows_runtime.ps1") -Version $env:NEW1_VERSION -OutputDirectory $output -Jobs 2
           if ($LASTEXITCODE -ne 0) {
-            throw "The NEW_1 Native Q4 build and package validation failed."
+            throw "The NEW_1 direct-GGUF build and package validation failed."
           }
 
           $package = Join-Path $output ("package-windows-x64-" + $env:NEW1_VERSION)
@@ -108,16 +105,16 @@ jobs:
             $archive
           )) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-              throw "The verified Native Q4 package is missing: $required"
+              throw "The verified direct-GGUF package is missing: $required"
             }
           }
           Write-Host "Built and tested NEW_1 $env:NEW1_VERSION."
 
-      - name: Publish the verified runtime into the main Code ZIP
+      - name: Publish the verified direct-GGUF runtime into the main Code ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $output = Join-Path $env:RUNNER_TEMP "new1-native-q4-package"
+          $output = Join-Path $env:RUNNER_TEMP "new1-direct-gguf-package"
           $package = Join-Path $output ("package-windows-x64-" + $env:NEW1_VERSION)
           $repoBin = Join-Path $env:GITHUB_WORKSPACE "bin"
 
@@ -172,20 +169,24 @@ jobs:
               fail("Unsupported Workspace runtime manifest.")
           if workspace.get("platform") != "windows-x64" or workspace.get("version") != expected_version:
               fail("Workspace runtime platform/version mismatch.")
-          if workspace.get("engine_id") != "new1" or workspace.get("execution_engine") != "new1-native-q4-cpu":
-              fail("The package is not identified as NEW_1 Native Q4.")
+          if workspace.get("engine_id") != "new1" or workspace.get("execution_engine") != "new1-gguf-cpu":
+              fail("The package is not identified as NEW_1 direct-GGUF.")
           if "fallback_arguments" in workspace or "fallback_engine" in workspace:
               fail("Fallback metadata is forbidden in the NEW_1 runtime package.")
+          if workspace.get("assets") != []:
+              fail("A production GGUF package must not download or attach a substitute model checkpoint.")
+          if "model_sha256" in workspace.get("model_profile", {}):
+              fail("The GGUF profile must not pin an exact whole-file model hash.")
           if "llama-server" in json.dumps(workspace).casefold():
               fail("The Workspace runtime manifest references llama-server.")
 
-          native = runtime.get("native_cpu_engine")
-          if runtime.get("engine") != "new1-native-q4-cpu" or runtime.get("cpu_engine") != "new1-native-q4-cpu":
-              fail("The runtime manifest does not identify the Native Q4 engine.")
+          gguf = runtime.get("gguf_cpu_engine")
+          if runtime.get("engine") != "new1-gguf-cpu" or runtime.get("cpu_engine") != "new1-gguf-cpu":
+              fail("The runtime manifest does not identify the direct-GGUF CPU engine.")
           if runtime.get("platform") != "windows-x64" or runtime.get("version") != expected_version:
               fail("The runtime manifest platform/version mismatch.")
-          if not isinstance(native, dict) or native.get("built") is not True:
-              fail("The native CPU engine is not marked as built.")
+          if not isinstance(gguf, dict) or gguf.get("built") is not True or gguf.get("model_weights") != "selected_gguf":
+              fail("The direct-GGUF CPU engine is not marked as built.")
 
           workspace_files = workspace.get("files")
           runtime_files = runtime.get("files")
@@ -197,7 +198,7 @@ jobs:
 
           required = {"bin/inference_server.exe", "bin/inference_daemon.exe"}
           if not required.issubset(workspace_files):
-              fail("The package does not declare both Native Q4 executables.")
+              fail("The package does not declare both direct-GGUF executables.")
           for relative, entry in workspace_files.items():
               verify_file(relative, entry)
           for name, entry in runtime_files.items():
@@ -256,4 +257,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "The actual main-branch Code ZIP is not a valid Workspace runtime package."
           }
-          Write-Host "PASS: the downloaded NEW_1 main Code ZIP contains an importable, SHA-256-verified Native Q4 Windows runtime."
+          Write-Host "PASS: the downloaded NEW_1 main Code ZIP contains an importable, SHA-256-verified direct-GGUF CPU runtime."

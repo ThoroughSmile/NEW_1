@@ -17,7 +17,7 @@ option(INFERENCE_ENABLE_Q6K_CONV_FUSION "Fuse recurrent Q6_K QKV projection with
 option(INFERENCE_ENABLE_PARALLEL_CONV_SILU "Parallelize recurrent decode convolution and SiLU over AVX2 channel groups" OFF)
 option(INFERENCE_ENABLE_PARALLEL_ATTENTION_HEAD_GROUPS "Split grouped attention decode into four two-query-head CPU tasks" OFF)
 option(INFERENCE_ENABLE_PARALLEL_PREFILL_ATTENTION_PIPELINE "Parallelize independent full-attention prefill preparation and pair query positions for KV reuse" OFF)
-option(INFERENCE_ENABLE_NATIVE_Q4_BACKEND "Build the mandatory NEW_1 Qwen3.5 H128/Q4-G32-DOT4 CPU runtime" ON)
+option(INFERENCE_ENABLE_NATIVE_Q4_BACKEND "Build the optional legacy external-checkpoint Qwen3.5 backend (not used by production runtime packages)" OFF)
 option(INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS "Build pinned llama.cpp only for explicit CPU reference benchmarks" OFF)
 if(INFERENCE_BUILD_RUNTIME AND INFERENCE_BUILD_LLAMA_CPP_BENCHMARKS)
     message(FATAL_ERROR "The NEW_1 runtime and llama.cpp reference benchmarks must use separate build directories. The production runtime never links or packages the reference engine.")
@@ -170,10 +170,9 @@ add_library(inference::core ALIAS inference_core)
 
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-# Mandatory NEW_1 CPU inference runtime. No alternate backend or fallback is built.
-if(INFERENCE_BUILD_RUNTIME AND NOT INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
-    message(FATAL_ERROR "NEW_1 runtime builds require INFERENCE_ENABLE_NATIVE_Q4_BACKEND=ON.")
-endif()
+# Production packages use the in-house GGUF loader, tensor validators,
+# quantization decoders, and Qwen3.5 CPU executor. The external checkpoint
+# implementation is optional research code and remains disabled in production.
 if(INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
     set(QWEN35_BUILD_SERVER OFF CACHE BOOL "Do not build the upstream standalone server" FORCE)
     set(QWEN35_BUILD_WASM OFF CACHE BOOL "Do not build the upstream browser runtime" FORCE)
