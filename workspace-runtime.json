@@ -3,7 +3,7 @@
   "engine_id": "new1",
   "execution_engine": "new1-gguf-cpu",
   "name": "NEW_1 GGUF CPU",
-  "version": "0.1.0-preview.19",
+  "version": "0.1.0-preview.20",
   "platform": "windows-x64",
   "protocol": "workspace_runtime_v1",
   "executable": "bin/inference_server.exe",
@@ -70,11 +70,11 @@
     },
     "bin/inference_daemon.exe": {
       "size": 1146880,
-      "sha256": "fe025ac7145ba37ec4e75b814eac22a900b5df02dfa9a8632ac4c805b4855252"
+      "sha256": "74cecc382789bf5a23e806007e8f04c106c5abeeeb3f6ace8f786ecbe2f9bc6d"
     },
     "bin/inference_server.exe": {
-      "size": 9012081,
-      "sha256": "be6d0abd7dccb11d915a32c7a14fb61858ddd046ee8ca12650bc25071035ff35"
+      "size": 9011462,
+      "sha256": "7f39ec0831eaf7728e2c6f4ebe3f4665955cb7f2090c66629493b9aaeb62e6c3"
     },
     "bin/licenses/utf8proc.txt": {
       "size": 5125,

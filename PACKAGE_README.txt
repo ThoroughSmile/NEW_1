@@ -1,5 +1,5 @@
 NEW_1 direct-GGUF CPU runtime
-Version: 0.1.0-preview.19
+Version: 0.1.0-preview.20
 Platform: windows-x64
 The engine loads and runs the selected GGUF's own tensor payload.
 Supported model family: structurally compatible Qwen3.5 0.8B GGUF files.
