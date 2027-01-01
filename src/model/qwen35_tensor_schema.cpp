@@ -200,7 +200,7 @@ private:
                 require(qkv, {hidden, hidden * 5U});
             } else {
                 const auto query_width = config_.attention_head_count
-                    * config_.attention_key_length;
+                    * config_.attention_key_length * 2U;
                 const auto kv_width = config_.attention_head_count_kv
                     * config_.attention_key_length;
                 require(n("attn_q.weight"), {hidden, query_width});
@@ -260,7 +260,7 @@ private:
         require(n("attn_norm.weight"), {hidden});
         require(n("post_attention_norm.weight"), {hidden});
         const auto query_width = config_.attention_head_count
-            * config_.attention_key_length;
+            * config_.attention_key_length * 2U;
         const auto kv_key_width = config_.attention_head_count_kv
             * config_.attention_key_length;
         const auto kv_value_width = config_.attention_head_count_kv
