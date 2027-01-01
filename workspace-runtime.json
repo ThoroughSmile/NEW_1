@@ -1,9 +1,9 @@
 {
   "format_version": 1,
   "engine_id": "new1",
-  "execution_engine": "new1-native-q4-cpu",
-  "name": "NEW_1 Native Q4",
-  "version": "0.1.0-preview.18",
+  "execution_engine": "new1-gguf-cpu",
+  "name": "NEW_1 GGUF CPU",
+  "version": "0.1.0-preview.19",
   "platform": "windows-x64",
   "protocol": "workspace_runtime_v1",
   "executable": "bin/inference_server.exe",
@@ -19,13 +19,7 @@
     "--port",
     "{port}",
     "--max-context",
-    "{context_length}",
-    "--native-q4-model-dir",
-    "{asset:native_q4}",
-    "--native-q4-weights",
-    "{asset:native_q4}/model.q35h",
-    "--threads",
-    "{threads}"
+    "{context_length}"
   ],
   "model_formats": [
     "gguf"
@@ -52,46 +46,18 @@
       "presence_penalty"
     ],
     "model_load_options": [
-      "context_length",
-      "threads"
+      "context_length"
     ],
     "tool_calling": false,
     "streaming": true,
     "native_timing": true,
     "timing_precision": "engine_measured"
   },
-  "assets": [
-    {
-      "id": "native_q4",
-      "kind": "huggingface_snapshot",
-      "repository": "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4",
-      "revision": "cf942cf357deac8ae012b5936edf9c25e007c0ee",
-      "checksum_file": "SHA256SUMS",
-      "files": [
-        "model.q35h",
-        "config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "vocab.json",
-        "merges.txt",
-        "chat_template.jinja",
-        "LICENSE",
-        "NOTICE",
-        "README.md",
-        "quantization.json"
-      ],
-      "required_file_sha256": {
-        "model.q35h": "6553a4855f7344070e2a835cd30ff04212304e081c89658fe71b78e77164955a"
-      },
-      "max_file_bytes": 2147483648,
-      "max_total_bytes": 4294967296
-    }
-  ],
+  "assets": [],
   "model_profile": {
     "format": "gguf",
     "name": "Qwen3.5 0.8B",
     "architecture": "qwen35",
-    "model_sha256": "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526",
     "embedding_length": 1024,
     "decoder_blocks": 24,
     "feed_forward_length": 3584,
@@ -99,60 +65,56 @@
   },
   "files": {
     "bin/concrt140.dll": {
-      "size": 314912,
-      "sha256": "06bc74259454db08501c3edcb9226e79ac0e222ffc8db30a6b54ddf313fefa03"
+      "size": 301528,
+      "sha256": "f9dedaa5eb76e674ccfa2c1dae6eeee1facee7d892ae258943a46eafc46b1226"
     },
     "bin/inference_daemon.exe": {
-      "size": 1719808,
-      "sha256": "d7a94441be68dc99c3e1bac3f3fbfec1abe3bd103a3c2e3f748cd47bf4c79c41"
+      "size": 1146880,
+      "sha256": "fe025ac7145ba37ec4e75b814eac22a900b5df02dfa9a8632ac4c805b4855252"
     },
     "bin/inference_server.exe": {
-      "size": 9011849,
-      "sha256": "ca0a9891c8c6bb6cf57f93b84caf459aace1fe49fd7d0635c8184223d18cbbb9"
+      "size": 9012081,
+      "sha256": "be6d0abd7dccb11d915a32c7a14fb61858ddd046ee8ca12650bc25071035ff35"
     },
-    "bin/licenses/qwen35-cpu-MIT.txt": {
-      "size": 1077,
-      "sha256": "19a1711e0d30cec987b0067005355f33be20ff48859b13690830e7458db88cdf"
+    "bin/licenses/utf8proc.txt": {
+      "size": 5125,
+      "sha256": "3b510150d34f248a221bb88e1d811238d6c6c18b51231822c42974c39bb07256"
     },
     "bin/msvcp140.dll": {
-      "size": 548408,
-      "sha256": "c6bb606467944047baa3d5175954222796bd3e8e14e36101475edeea53db6611"
+      "size": 547312,
+      "sha256": "f5f5bbe169466b72a74bc62ab0fcd75cfef78fb808ce2e855248e9d19820b1ea"
     },
     "bin/msvcp140_1.dll": {
-      "size": 25640,
-      "sha256": "a5b722187f1b591008bff21ff884cbb2fbc17151324bc6f2875c841ea0787476"
+      "size": 26080,
+      "sha256": "a6eb4089b1a921386d176e68f6750c835d245fc216fddbe049a569a13c712be1"
     },
     "bin/msvcp140_2.dll": {
-      "size": 271432,
-      "sha256": "6346d89e2c9d204fb71173591bc595b5b447c23d36dec0173cf99a53b28141d5"
+      "size": 271840,
+      "sha256": "1c8b8f716908734cf80e666869736983bc039b5e16d419f487d628dbb6a56a51"
     },
     "bin/msvcp140_atomic_wait.dll": {
-      "size": 40504,
-      "sha256": "7b42389a437dec6f1b2f1a2f8c62918a3eadac2fe8f076dce55b3b061bb054e3"
+      "size": 39904,
+      "sha256": "fba8d902061efbcd9d7c9952ca96e18b204effa1e1ea2364e18ab1c460a190d4"
     },
     "bin/msvcp140_codecvt_ids.dll": {
-      "size": 21560,
-      "sha256": "bfa07ffadd1cc001b209458e903b7e52fb512a3f74afe80337fed6d77932312d"
+      "size": 21984,
+      "sha256": "a42594e14066fe2db273165906385291685c161c34f5ab8fb57a194d5237e74f"
     },
     "bin/vccorlib140.dll": {
-      "size": 345144,
-      "sha256": "9c3f3900cee2986c63612985ff279c35f0fd148d352fe356bff109f3cd1dfaf2"
-    },
-    "bin/vcomp140.dll": {
-      "size": 183336,
-      "sha256": "13ebd31f9bcdc0db57891c7da6399f42cafd208443cc007fb5c26f67815ee789"
+      "size": 346080,
+      "sha256": "8b048c1fb58e59fd0684b8f775d565679f3dad06d03b6bc3bae45f7c6ff7695c"
     },
     "bin/vcruntime140.dll": {
-      "size": 115256,
-      "sha256": "d1013d1ad70af06e0e3df17b153463c3d377d531c0a231269c4866a17df08a15"
+      "size": 114160,
+      "sha256": "641ed1f45ea6958bae96996478309bbc441aec0668c25bec6fb3181e4d0ab66e"
     },
     "bin/vcruntime140_1.dll": {
-      "size": 39456,
-      "sha256": "927c424dd3c759bb71acd618f9ab8e2c56ad37d574666e70806f33130f345e23"
+      "size": 38368,
+      "sha256": "fd46a2eae9325facc6ccb92f7b488fbf5765b50d02b433d0204196dfab92f877"
     },
     "bin/vcruntime140_threads.dll": {
-      "size": 28216,
-      "sha256": "fb526d9f19748c4442a73bdbb86fd71291f8cc2b8262fd0f683fe86cdae2fca8"
+      "size": 29176,
+      "sha256": "b34fdf58031beb1acd0af1b80539ce16fef0b9b16192686823539d8c1bc905a1"
     }
   }
 }
