@@ -43,6 +43,40 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Initialize the MSVC x64 compiler environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "Visual Studio vswhere.exe was not found on the Windows runner."
+          }
+          $installation = (& $vswhere -latest -products "*" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($installation)) {
+            throw "The Visual Studio x64 C++ build tools are not installed."
+          }
+          $developerCommand = Join-Path $installation "Common7\Tools\VsDevCmd.bat"
+          if (-not (Test-Path -LiteralPath $developerCommand)) {
+            throw "Visual Studio developer command setup was not found."
+          }
+          $commandLine = 'call "' + $developerCommand + '" -arch=x64 -host_arch=x64 >nul && set'
+          $environmentLines = & $env:ComSpec /d /c $commandLine
+          if ($LASTEXITCODE -ne 0) {
+            throw "Visual Studio could not initialize the x64 compiler environment."
+          }
+          foreach ($line in $environmentLines) {
+            $separator = $line.IndexOf("=")
+            if ($separator -le 0 -or $line.StartsWith("=")) { continue }
+            $name = $line.Substring(0, $separator)
+            $value = $line.Substring($separator + 1)
+            if ($name -eq "PATH") {
+              $value = $value + ";" + $env:PATH
+            }
+            [Environment]::SetEnvironmentVariable($name, $value, "Process")
+            "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - name: Confirm native build tools
         shell: pwsh
         run: |
@@ -50,8 +84,9 @@ jobs:
           python --version
           git --version
           cmake --version
-          if (-not (Get-Command cl -ErrorAction SilentlyContinue)) {
-            throw "The Windows runner does not expose the MSVC C++ compiler."
+          cl.exe /Bv
+          if ($LASTEXITCODE -ne 0) {
+            throw "The MSVC x64 C++ compiler did not initialize successfully."
           }
 
       - name: Build and test the pinned Native Q4 engine
