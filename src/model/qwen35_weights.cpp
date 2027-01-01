@@ -1,6 +1,7 @@
 #include "inference/model/qwen35_weights.hpp"
 
 #include "inference/cpu/matmul_f32.hpp"
+#include "inference/cpu/q4_0_matvec_avx2.hpp"
 #include "inference/cpu/q6k_matvec_avx2.hpp"
 
 #include "inference/cpu/cpu_features.hpp"
@@ -141,8 +142,9 @@ std::span<const float> Qwen35WeightStore::embedding_row(
     std::string_view weight_name, std::uint32_t token_id) {
     const auto* descriptor = model_.find_tensor(weight_name);
     if (descriptor && descriptor->dimensions.size() == 2
-        && (descriptor->ggml_type == 8 || descriptor->ggml_type == 12
-            || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)) {
+        && (descriptor->ggml_type == 2 || descriptor->ggml_type == 8
+            || descriptor->ggml_type == 12 || descriptor->ggml_type == 13
+            || descriptor->ggml_type == 14)) {
         const auto embedding_length_u64 = descriptor->dimensions[0];
         const auto vocabulary_size_u64 = descriptor->dimensions[1];
         if (embedding_length_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
@@ -652,8 +654,9 @@ void Qwen35WeightStore::linear(
 
     const auto* descriptor = model_.find_tensor(weight_name);
     if (descriptor && descriptor->dimensions.size() == 2
-        && (descriptor->ggml_type == 8 || descriptor->ggml_type == 12
-            || descriptor->ggml_type == 13 || descriptor->ggml_type == 14)) {
+        && (descriptor->ggml_type == 2 || descriptor->ggml_type == 8
+            || descriptor->ggml_type == 12 || descriptor->ggml_type == 13
+            || descriptor->ggml_type == 14)) {
         if (descriptor->dimensions[0] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
             || descriptor->dimensions[1] > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
             throw GGUFError("Quantized linear dimensions exceed this process's address space.");
@@ -678,6 +681,24 @@ void Qwen35WeightStore::linear(
             return;
         }
 #endif
+
+        if (descriptor->ggml_type == 2U) {
+#if INFERENCE_HAS_AVX2_KERNEL
+            static const CpuCapabilities capabilities = detect_cpu_capabilities();
+            if (capabilities.avx2 == FeatureSupport::Supported
+                && capabilities.fma == FeatureSupport::Supported
+                && capabilities.f16c == FeatureSupport::Supported) {
+                if (batch_size == 1U) {
+                    ggml_q4_0_matvec_f32_avx2(
+                        payload, output_features, input_features, input, output);
+                } else {
+                    ggml_q4_0_matmul_f32_avx2(
+                        payload, output_features, input_features, input, batch_size, output);
+                }
+                return;
+            }
+#endif
+        }
 
         if (descriptor->ggml_type == 8) {
 #if INFERENCE_HAS_AVX2_KERNEL
@@ -937,8 +958,9 @@ void Qwen35WeightStore::embedding_rows(
 
     const auto* descriptor = model_.find_tensor(weight_name);
     if (!descriptor || descriptor->dimensions.size() != 2
-        || (descriptor->ggml_type != 8U && descriptor->ggml_type != 12U
-            && descriptor->ggml_type != 13U && descriptor->ggml_type != 14U)) {
+        || (descriptor->ggml_type != 2U && descriptor->ggml_type != 8U
+            && descriptor->ggml_type != 12U && descriptor->ggml_type != 13U
+            && descriptor->ggml_type != 14U)) {
         if (!descriptor) {
             throw GGUFError("Required model embedding tensor was not found: " + std::string(weight_name));
         }

@@ -469,4 +469,197 @@ void ggml_q8_0_matmul_f32_avx2(
 }
 
 
+namespace {
+constexpr std::size_t q4_0_block_elements = 32U;
+constexpr std::size_t q4_0_block_bytes = 18U;
+
+__m256i q4_0_unpack_weight_vector(const std::byte* packed_quants) noexcept {
+    alignas(32) std::array<std::int8_t, q4_0_block_elements> unpacked{};
+    for (std::size_t i = 0; i < 16U; ++i) {
+        const auto packed = std::to_integer<std::uint8_t>(packed_quants[i]);
+        unpacked[i] = static_cast<std::int8_t>(static_cast<int>(packed & 0x0fU) - 8);
+        unpacked[i + 16U] = static_cast<std::int8_t>(static_cast<int>(packed >> 4U) - 8);
+    }
+    return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unpacked.data()));
+}
+
+void q4_0_rows(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const QuantizedQ8ActivationBlock> activations,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    const auto row_bytes = *ggml_storage_size_bytes(2U, columns);
+    const auto blocks_per_row = columns / q4_0_block_elements;
+    for (std::size_t row = row_begin; row < row_end; ++row) {
+        const auto row_data = encoded.subspan(row * row_bytes, row_bytes);
+        __m256 accumulated = _mm256_setzero_ps();
+        for (std::size_t block = 0; block < blocks_per_row; ++block) {
+            const auto packed = row_data.subspan(block * q4_0_block_bytes, q4_0_block_bytes);
+            const auto& activation = activations[block];
+            if (activation.scale == 0.0F) continue;
+            const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
+            if (weight_scale == 0.0F) continue;
+            const __m256i weight = q4_0_unpack_weight_vector(packed.data() + 2U);
+            const __m256i dot = q8_integer_dot_lanes_32(weight, activation);
+            accumulated = _mm256_fmadd_ps(
+                _mm256_set1_ps(weight_scale * activation.scale),
+                _mm256_cvtepi32_ps(dot), accumulated);
+        }
+        output[row] = horizontal_sum_8(accumulated);
+    }
+}
+
+void q4_0_rows_batched(
+    std::span<const std::byte> encoded,
+    std::size_t columns,
+    std::span<const QuantizedQ8ActivationBlock> activations,
+    std::size_t batch_size,
+    std::span<float> output,
+    std::size_t row_begin,
+    std::size_t row_end) {
+    constexpr std::size_t token_tile = 4U;
+    const auto row_bytes = *ggml_storage_size_bytes(2U, columns);
+    const auto blocks_per_token = columns / q4_0_block_elements;
+    for (std::size_t row = row_begin; row < row_end; ++row) {
+        const auto row_data = encoded.subspan(row * row_bytes, row_bytes);
+        for (std::size_t token_start = 0; token_start < batch_size;
+             token_start += token_tile) {
+            const auto actual_tokens = std::min(token_tile, batch_size - token_start);
+            __m256 accumulated0 = _mm256_setzero_ps();
+            __m256 accumulated1 = _mm256_setzero_ps();
+            __m256 accumulated2 = _mm256_setzero_ps();
+            __m256 accumulated3 = _mm256_setzero_ps();
+
+            for (std::size_t block = 0; block < blocks_per_token; ++block) {
+                const auto packed = row_data.subspan(block * q4_0_block_bytes, q4_0_block_bytes);
+                const float weight_scale = q8_half_to_float(q8_u16(packed, 0U));
+                if (weight_scale == 0.0F) continue;
+                const __m256i weight = q4_0_unpack_weight_vector(packed.data() + 2U);
+                const std::size_t activation_base =
+                    token_start * blocks_per_token + block;
+
+                if (actual_tokens > 0U) {
+                    const auto& activation = activations[activation_base];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot = q8_integer_dot_lanes_32(weight, activation);
+                        accumulated0 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot), accumulated0);
+                    }
+                }
+                if (actual_tokens > 1U) {
+                    const auto& activation = activations[activation_base + blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot = q8_integer_dot_lanes_32(weight, activation);
+                        accumulated1 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot), accumulated1);
+                    }
+                }
+                if (actual_tokens > 2U) {
+                    const auto& activation = activations[activation_base + 2U * blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot = q8_integer_dot_lanes_32(weight, activation);
+                        accumulated2 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot), accumulated2);
+                    }
+                }
+                if (actual_tokens > 3U) {
+                    const auto& activation = activations[activation_base + 3U * blocks_per_token];
+                    if (activation.scale != 0.0F) {
+                        const __m256i dot = q8_integer_dot_lanes_32(weight, activation);
+                        accumulated3 = _mm256_fmadd_ps(
+                            _mm256_set1_ps(weight_scale * activation.scale),
+                            _mm256_cvtepi32_ps(dot), accumulated3);
+                    }
+                }
+            }
+
+            output[row * batch_size + token_start] = horizontal_sum_8(accumulated0);
+            if (actual_tokens > 1U) {
+                output[row * batch_size + token_start + 1U] = horizontal_sum_8(accumulated1);
+            }
+            if (actual_tokens > 2U) {
+                output[row * batch_size + token_start + 2U] = horizontal_sum_8(accumulated2);
+            }
+            if (actual_tokens > 3U) {
+                output[row * batch_size + token_start + 3U] = horizontal_sum_8(accumulated3);
+            }
+        }
+    }
+}
+
+void validate_q4_0_matrix(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::size_t batch_size,
+    std::span<const float> input,
+    std::span<float> output) {
+    if (rows == 0U || columns == 0U || columns % q4_0_block_elements != 0U
+        || batch_size == 0U
+        || rows > std::numeric_limits<std::size_t>::max() / columns
+        || columns > std::numeric_limits<std::size_t>::max() / batch_size
+        || rows > std::numeric_limits<std::size_t>::max() / batch_size
+        || input.size() != columns * batch_size
+        || output.size() != rows * batch_size) {
+        throw std::invalid_argument("Q4_0 matrix dimensions are invalid.");
+    }
+    const auto required = ggml_storage_size_bytes(2U, rows * columns);
+    if (!required || encoded.size() != *required) {
+        throw std::invalid_argument("Q4_0 matrix payload size does not match its dimensions.");
+    }
+}
+} // namespace
+
+void ggml_q4_0_matvec_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::span<float> output) {
+    validate_q4_0_matrix(encoded, rows, columns, 1U, input, output);
+    const auto activations = quantize_q8_activations(input);
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    if (operations >= 750'000U && rows >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q4_0_rows(encoded, columns, activations, output, begin, end);
+        });
+        return;
+    }
+    q4_0_rows(encoded, columns, activations, output, 0U, rows);
+}
+
+void ggml_q4_0_matmul_f32_avx2(
+    std::span<const std::byte> encoded,
+    std::size_t rows,
+    std::size_t columns,
+    std::span<const float> input,
+    std::size_t batch_size,
+    std::span<float> output) {
+    validate_q4_0_matrix(encoded, rows, columns, batch_size, input, output);
+    const auto activations = quantize_q8_activations_batched(input, columns, batch_size);
+    auto& pool = CpuThreadPool::instance();
+    const auto available_threads = pool.concurrency();
+    const auto operations = rows * columns;
+    constexpr std::size_t parallel_threshold = 750'000U;
+    if (operations >= parallel_threshold && rows >= available_threads * 2U) {
+        const auto grain = std::max<std::size_t>(
+            8U, (rows + available_threads * 4U - 1U) / (available_threads * 4U));
+        pool.parallel_for(rows, grain, [&](std::size_t begin, std::size_t end) {
+            q4_0_rows_batched(encoded, columns, activations, batch_size, output, begin, end);
+        });
+        return;
+    }
+    q4_0_rows_batched(encoded, columns, activations, batch_size, output, 0U, rows);
+}
+
+
 } // namespace inference

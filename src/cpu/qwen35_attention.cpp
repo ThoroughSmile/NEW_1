@@ -291,8 +291,8 @@ Qwen35FullAttentionLayerState::Qwen35FullAttentionLayerState(
 }
 
 void Qwen35FullAttentionLayerState::reset() noexcept {
-    std::fill(keys.begin(), keys.end(), 0.0F);
-    std::fill(values.begin(), values.end(), 0.0F);
+    // Only [0, position) is live. Future steps overwrite from position zero,
+    // so clearing the unused KV capacity is unnecessary; invalidate packed K.
     packed_key_cache.invalidate();
     position = 0;
 }

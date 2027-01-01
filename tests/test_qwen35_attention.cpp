@@ -340,8 +340,20 @@ void test_zero_weights_preserve_residual_and_cache_position(){
  require(weights.cached_tensor_count()==9,"only the current attention block tensors are materialized");
  inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
  require(state.position==2,"second token extends the same sequence cache");
+ const auto stale_tail = state.keys.size() - 1U;
+ state.keys[stale_tail] = 123.0F;
+ state.values[stale_tail] = -456.0F;
  state.reset();
  require(state.position==0&&!state.packed_key_cache.valid,"sequence reset invalidates persistent K panels");
+ require(state.keys[stale_tail]==123.0F&&state.values[stale_tail]==-456.0F,
+         "sequence reset retains unused KV capacity rather than zero-filling the full cache");
+ inference::qwen35_full_attention_block_step_f32(weights,config(),3,x,state,y);
+ require(state.position==1&&state.packed_key_cache.valid&&state.packed_key_cache.end_position==1U,
+         "the new sequence rebuilds the packed K prefix from its first token");
+ require(state.keys[stale_tail]==123.0F&&state.values[stale_tail]==-456.0F,
+         "stale KV entries beyond the live prefix remain untouched");
+ for(std::size_t i=0;i<x.size();++i)require(std::abs(x[i]-y[i])<1e-5F,
+         "a reused context does not read stale KV entries from the previous sequence");
 }
 void test_cache_limit_and_layer_validation(){
  auto model=make_weights();inference::Qwen35WeightStore weights(model);inference::Qwen35FullAttentionLayerState state(1);
