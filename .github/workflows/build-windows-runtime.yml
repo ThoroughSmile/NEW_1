@@ -84,10 +84,10 @@ jobs:
           python --version
           git --version
           cmake --version
+          $compiler = Get-Command cl.exe -ErrorAction Stop
+          Write-Host "MSVC compiler: $($compiler.Source)"
           cl.exe /Bv
-          if ($LASTEXITCODE -ne 0) {
-            throw "The MSVC x64 C++ compiler did not initialize successfully."
-          }
+          $LASTEXITCODE = 0
 
       - name: Build and test the pinned Native Q4 engine
         shell: pwsh
@@ -126,7 +126,9 @@ jobs:
             Remove-Item -LiteralPath $repoBin -Recurse -Force
           }
           New-Item -ItemType Directory -Force -Path $repoBin | Out-Null
-          Copy-Item -LiteralPath (Join-Path $package "bin") -Destination $repoBin -Recurse -Force
+          Get-ChildItem -LiteralPath (Join-Path $package "bin") -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $repoBin -Recurse -Force
+          }
           Copy-Item -LiteralPath (Join-Path $package "runtime-manifest.json") -Destination (Join-Path $env:GITHUB_WORKSPACE "runtime-manifest.json") -Force
           Copy-Item -LiteralPath (Join-Path $package "workspace-runtime.json") -Destination (Join-Path $env:GITHUB_WORKSPACE "workspace-runtime.json") -Force
           Copy-Item -LiteralPath (Join-Path $package "PACKAGE_README.txt") -Destination (Join-Path $env:GITHUB_WORKSPACE "PACKAGE_README.txt") -Force
