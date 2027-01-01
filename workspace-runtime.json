@@ -1,8 +1,9 @@
 {
   "format_version": 1,
   "engine_id": "new1",
+  "execution_engine": "new1-native-q4-cpu",
   "name": "NEW_1 Native Q4",
-  "version": "0.1.0-preview.17",
+  "version": "0.1.0-preview.18",
   "platform": "windows-x64",
   "protocol": "workspace_runtime_v1",
   "executable": "bin/inference_server.exe",
@@ -86,10 +87,28 @@
       "max_total_bytes": 4294967296
     }
   ],
+  "model_profile": {
+    "format": "gguf",
+    "name": "Qwen3.5 0.8B",
+    "architecture": "qwen35",
+    "model_sha256": "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526",
+    "embedding_length": 1024,
+    "decoder_blocks": 24,
+    "feed_forward_length": 3584,
+    "max_optional_nextn_layers": 1
+  },
   "files": {
     "bin/concrt140.dll": {
       "size": 314912,
       "sha256": "06bc74259454db08501c3edcb9226e79ac0e222ffc8db30a6b54ddf313fefa03"
+    },
+    "bin/inference_daemon.exe": {
+      "size": 1719808,
+      "sha256": "d7a94441be68dc99c3e1bac3f3fbfec1abe3bd103a3c2e3f748cd47bf4c79c41"
+    },
+    "bin/inference_server.exe": {
+      "size": 9011849,
+      "sha256": "ca0a9891c8c6bb6cf57f93b84caf459aace1fe49fd7d0635c8184223d18cbbb9"
     },
     "bin/licenses/qwen35-cpu-MIT.txt": {
       "size": 1077,
@@ -135,18 +154,5 @@
       "size": 28216,
       "sha256": "fb526d9f19748c4442a73bdbb86fd71291f8cc2b8262fd0f683fe86cdae2fca8"
     }
-  },
-  "model_profile": {
-    "format": "gguf",
-    "name": "Qwen3.5 0.8B",
-    "architecture": "qwen35",
-    "model_sha256": "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526",
-    "embedding_length": 1024,
-    "decoder_blocks": 24,
-    "feed_forward_length": 3584,
-    "max_optional_nextn_layers": 1
-  },
-  "execution_engine": "new1-native-q4-cpu",
-  "package_status": "source-only-requires-native-build",
-  "build_required": true
+  }
 }
