@@ -170,6 +170,25 @@ add_library(inference::core ALIAS inference_core)
 
 target_include_directories(inference_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
+# The in-house GGUF tokenizer uses utf8proc for validated UTF-8 iteration and
+# Unicode NFC normalization. Keep this tokenizer dependency available when the
+# optional external-checkpoint runtime is disabled.
+if(NOT INFERENCE_ENABLE_NATIVE_Q4_BACKEND)
+    include(FetchContent)
+    FetchContent_Declare(utf8proc
+        URL https://codeload.github.com/JuliaStrings/utf8proc/tar.gz/refs/tags/v2.10.0
+        URL_HASH SHA256=6f4f1b639daa6dca9f80bc5db1233e9cbaa31a67790887106160b33ef743f136
+        SOURCE_SUBDIR unused)
+    FetchContent_MakeAvailable(utf8proc)
+    add_library(qwen35_utf8proc STATIC ${utf8proc_SOURCE_DIR}/utf8proc.c)
+    target_include_directories(qwen35_utf8proc PUBLIC ${utf8proc_SOURCE_DIR})
+    target_compile_definitions(qwen35_utf8proc PUBLIC UTF8PROC_STATIC PRIVATE UTF8PROC_EXPORTS)
+    target_link_libraries(inference_core PRIVATE qwen35_utf8proc)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licenses")
+    configure_file("${utf8proc_SOURCE_DIR}/LICENSE.md"
+        "${CMAKE_CURRENT_BINARY_DIR}/licenses/utf8proc.txt" COPYONLY)
+endif()
+
 # Production packages use the in-house GGUF loader, tensor validators,
 # quantization decoders, and Qwen3.5 CPU executor. The external checkpoint
 # implementation is optional research code and remains disabled in production.

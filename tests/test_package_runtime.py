@@ -11,6 +11,8 @@ class DirectGgufPackageTests(unittest.TestCase):
     def make_package(self,root:Path):
         build,output,deps=root/"build",root/"output",root/"deps"
         build.mkdir();output.mkdir();deps.mkdir()
+        (build/"licenses").mkdir()
+        (build/"licenses"/"utf8proc.txt").write_text("utf8proc license fixture")
         (build/"inference_daemon.exe").write_bytes(b"MZ direct GGUF daemon")
         (build/"CMakeCache.txt").write_text(
             "INFERENCE_ENABLE_NATIVE_Q4_BACKEND:BOOL=OFF\n"
@@ -46,6 +48,7 @@ class DirectGgufPackageTests(unittest.TestCase):
             self.assertFalse(any("llama" in p.casefold() for p in files))
             self.assertIn("bin/inference_server.exe",files)
             self.assertIn("bin/inference_daemon.exe",files)
+            self.assertIn("bin/licenses/utf8proc.txt",files)
             with zipfile.ZipFile(archive) as zipped:
                 self.assertEqual(set(zipped.namelist()),files)
             for name,entry in manifest["files"].items():
