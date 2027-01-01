@@ -75,7 +75,7 @@ $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
 if ($Manifest.platform -ne "windows-x64" -or $Manifest.backend -ne "cpu" -or $Manifest.cpu_engine -ne "new1-gguf-cpu" -or $Manifest.gguf_cpu_engine.built -ne $true) { throw "The generated package is not identified as NEW_1 direct-GGUF CPU." }
 if ($Manifest.files.PSObject.Properties.Name -match "llama") { throw "A llama.cpp runtime file was found in the NEW_1 package manifest." }
 $WorkspaceManifest = Get-Content -LiteralPath (Join-Path $PackageDirectory "workspace-runtime.json") -Raw | ConvertFrom-Json
-if ($WorkspaceManifest.execution_engine -ne "new1-native-q4-cpu" -or $WorkspaceManifest.fallback_arguments -or $WorkspaceManifest.fallback_engine) { throw "The Workspace package identity or no-fallback requirement failed." }
+if ($WorkspaceManifest.execution_engine -ne "new1-gguf-cpu" -or $WorkspaceManifest.fallback_arguments -or $WorkspaceManifest.fallback_engine -or $WorkspaceManifest.assets.Count -ne 0 -or $WorkspaceManifest.model_profile.model_sha256) { throw "The direct-GGUF package identity, no-substitute-model, or no-fallback requirement failed." }
 foreach ($Name in @("inference_daemon.exe", "inference_server.exe")) {
     $BinaryPath = Join-Path $PackageDirectory "bin\$Name"
     if (-not (Test-Path $BinaryPath)) { throw "Required direct-GGUF runtime executable is missing: $Name" }
@@ -94,7 +94,7 @@ Invoke-Checked $Python @(
     "--server-executable", (Join-Path $PackageDirectory "bin\inference_server.exe"),
     "--daemon-executable", $FakeDaemon
 ) $RepositoryRoot
-Write-Host "NEW_1 Native Q4 CPU package created and SHA-256 verified:"
+Write-Host "NEW_1 direct-GGUF CPU package created and SHA-256 verified:"
 Write-Host "  Package folder: $PackageDirectory"
 Write-Host "  ZIP archive:    $ArchivePath"
-Write-Host "  Execution:      new1-native-q4-cpu only (no fallback)"
+Write-Host "  Execution:      new1-gguf-cpu only; selected GGUF provides weights (no fallback)"
